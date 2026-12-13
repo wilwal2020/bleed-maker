@@ -1,0 +1,40 @@
+[package]
+name = "bleed-maker"
+version = "1.0.0"
+edition = "2024"
+
+[dependencies]
+arboard = { version = "3.7", default-features = false, features = ["image-data"] }
+eframe = { version = "0.37", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "rayon", "tiff", "webp"] }
+jpeg-decoder = "0.3"
+lopdf = { version = "0.48", default-features = false, features = ["rayon"] }
+rayon = "1"
+rfd = { version = "0.18", default-features = false }
+simd-adler32 = "0.3"
+tiff = "0.11"
+tiny-skia = "0.12"
+ttf-parser = "0.25"
+windows-sys = { version = "0.61", features = [
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+jpeg-encoder = "0.6"
+
+[profile.dev]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true

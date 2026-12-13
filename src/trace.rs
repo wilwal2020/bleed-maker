@@ -1,0 +1,729 @@
+//! Turns the outline of the artwork into a path of smooth curves.
+//!
+//! 1. Follow the edge, placed between pixels by how see-through they are.
+//! 2. Find the corners and put them where the two sides would meet.
+//! 3. Between corners, use as few curves as possible while every point of the
+//!    edge stays within a small distance of the path.
+
+use std::collections::HashMap;
+
+use rayon::prelude::*;
+
+use crate::sheet::Sheet;
+
+/// Opacity where the edge is, halfway between empty and solid.
+const EDGE: f64 = 127.5;
+/// Pieces and holes smaller than this many square pixels are specks.
+const SPECK: f64 = 3.0;
+/// How far the path may be from a clean edge, in pixels. One is 0.085 mm.
+const CLOSE: f64 = 0.25;
+/// Extra room on jagged edges, per pixel of jaggedness, and the most in total.
+const JAGGED: f64 = 1.6;
+const FURTHEST: f64 = 0.75;
+/// Pieces shorter than this many pixels are merged with a neighbour if the path
+/// stays within this many times the usual distance.
+const SHORT: f64 = 3.0;
+const SHORT_ROOM: f64 = 1.5;
+/// Corners: how far to look along both sides, and how sharp the turn must be.
+const ARM: f64 = 6.0;
+const SHARP: f64 = 0.65; // radians, 37 degrees
+/// How far along the edge to look for its direction.
+const DIRECTION: f64 = 9.0;
+/// Looks further than that where the edge is this jagged.
+const STEPPED: f64 = 0.12;
+
+pub type Point = [f64; 2];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Segment {
+    Line(Point),
+    Curve(Point, Point, Point),
+}
+
+/// A closed shape, in sheet pixels from the top left. Holes are shapes as well.
+#[derive(Clone, Debug)]
+pub struct Shape {
+    pub start: Point,
+    pub segments: Vec<Segment>,
+}
+
+pub fn trace(sheet: &Sheet) -> Vec<Shape> {
+    trace_values(sheet.width, sheet.height, |at| sheet.pixels[at][4])
+}
+
+/// Traces where a value from 0 to 255 goes past the middle.
+pub fn trace_values(width: usize, height: usize, value: impl Fn(usize) -> u8 + Sync) -> Vec<Shape> {
+    let mut outlines = outlines(width as i64, height as i64, value);
+    outlines.retain(|points| area(points).abs() >= SPECK);
+    outlines.into_par_iter().map(|points| Outline::new(points).fit()).collect()
+}
+
+fn area(points: &[Point]) -> f64 {
+    let next = points.iter().cycle().skip(1);
+    points.iter().zip(next).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum::<f64>() / 2.0
+}
+
+// ------------------------------------------------------------- finding edges
+
+/// Follows every edge all the way round, with the artwork on the same side.
+fn outlines(w: i64, h: i64, value: impl Fn(usize) -> u8 + Sync) -> Vec<Vec<Point>> {
+    let opacity = |x: i64, y: i64| -> f64 {
+        let inside = x >= 0 && y >= 0 && x < w && y < h;
+        if inside { f64::from(value((y * w + x) as usize)) } else { 0.0 }
+    };
+    // Every pair of neighbouring pixels has a number: from a pixel to the one
+    // on its right (even) or below it (odd).
+    let wide = w + 1;
+    let pair = |x: i64, y: i64, down: bool| ((y + 1) * wide + x + 1) * 2 + i64::from(down);
+
+    // Looks at the pixels in blocks of two by two. The edge enters and leaves
+    // a block between neighbours on opposite sides of it.
+    let steps: Vec<(i64, i64)> = (-1..h)
+        .into_par_iter()
+        .flat_map_iter(|y| {
+            let mut found = Vec::new();
+            for x in -1..w {
+                let corners = [opacity(x, y), opacity(x + 1, y), opacity(x + 1, y + 1), opacity(x, y + 1)];
+                let solid = corners.map(|v| v > EDGE);
+                if solid == [true; 4] || solid == [false; 4] {
+                    continue;
+                }
+                let sides = [pair(x, y, false), pair(x + 1, y, true), pair(x, y + 1, false), pair(x, y, true)];
+                // Going round the block: where it turns solid, and where it stops.
+                let enter = |i: usize| !solid[i] && solid[(i + 1) % 4];
+                let leave = |i: usize| solid[i] && !solid[(i + 1) % 4];
+                let joined = corners.iter().sum::<f64>() / 4.0 > EDGE;
+                for i in (0..4).filter(|&i| enter(i)) {
+                    let order = if joined { [3, 2, 1] } else { [1, 2, 3] };
+                    let out = order.into_iter().map(|d| (i + d) % 4).find(|&o| leave(o));
+                    found.push((sides[i], sides[out.expect("what turns solid also stops")]));
+                }
+            }
+            found
+        })
+        .collect();
+
+    let place = |pair: i64| -> Point {
+        let (at, down) = (pair / 2, pair % 2 == 1);
+        let (x, y) = (at % wide - 1, at / wide - 1);
+        let (a, b) = (opacity(x, y), if down { opacity(x, y + 1) } else { opacity(x + 1, y) });
+        let part = (EDGE - a) / (b - a);
+        let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
+        if down { [x, y + part] } else { [x + part, y] }
+    };
+    let mut next: HashMap<i64, i64> = steps.iter().copied().collect();
+    let mut outlines = Vec::new();
+    for (start, _) in steps {
+        let mut points: Vec<Point> = Vec::new();
+        let mut at = start;
+        while let Some(to) = next.remove(&at) {
+            let point = place(at);
+            if points.last().is_none_or(|last| distance(*last, point) > 0.05) {
+                points.push(point);
+            }
+            at = to;
+        }
+        if points.len() > 2 {
+            outlines.push(points);
+        }
+    }
+    outlines
+}
+
+// ----------------------------------------------------------------- the curves
+
+fn distance(a: Point, b: Point) -> f64 {
+    (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+fn minus(a: Point, b: Point) -> Point {
+    [a[0] - b[0], a[1] - b[1]]
+}
+
+fn along(a: Point, direction: Point, length: f64) -> Point {
+    [a[0] + direction[0] * length, a[1] + direction[1] * length]
+}
+
+fn dot(a: Point, b: Point) -> f64 {
+    a[0] * b[0] + a[1] * b[1]
+}
+
+fn unit(a: Point) -> Option<Point> {
+    let length = a[0].hypot(a[1]);
+    (length > 1e-9).then(|| [a[0] / length, a[1] / length])
+}
+
+/// The edge at one place, with pixel steps evened out.
+struct Bend {
+    place: Point,
+    direction: Point,
+    /// How far the points around it are off on average.
+    off: f64,
+}
+
+struct Outline {
+    points: Vec<Point>,
+    /// Distance along the edge to each point, and all the way round.
+    far: Vec<f64>,
+    around: f64,
+    /// How far the path may be from each point.
+    room: Vec<f64>,
+}
+
+impl Outline {
+    fn new(points: Vec<Point>) -> Self {
+        let mut far = Vec::with_capacity(points.len());
+        let mut total = 0.0;
+        for (i, &point) in points.iter().enumerate() {
+            far.push(total);
+            total += distance(point, points[(i + 1) % points.len()]);
+        }
+        let room = vec![CLOSE; points.len()];
+        Self { points, far, around: total, room }
+    }
+
+    fn wrap(&self, i: isize) -> usize {
+        i.rem_euclid(self.points.len() as isize) as usize
+    }
+
+    /// Distance along the edge from one point forward to another.
+    fn between(&self, from: usize, to: usize) -> f64 {
+        (self.far[to] - self.far[from]).rem_euclid(self.around)
+    }
+
+    /// Points on one side of a point, up to a distance along the edge.
+    fn side(&self, from: usize, step: isize, reach: f64) -> Vec<usize> {
+        let mut found = Vec::new();
+        for k in 1..self.points.len() as isize / 2 {
+            let i = self.wrap(from as isize + step * k);
+            let gone = if step > 0 { self.between(from, i) } else { self.between(i, from) };
+            if gone > reach {
+                break;
+            }
+            found.push(i);
+        }
+        found
+    }
+
+    fn fit(mut self) -> Shape {
+        let corners = self.corners();
+        self.measure_jaggedness(&corners);
+        let count = self.points.len();
+        // Corners move to where their sides meet, the rest stays where it is.
+        for &(i, place) in &corners {
+            self.points[i] = place;
+        }
+        let mut stops: Vec<usize> = corners.iter().map(|&(i, _)| i).collect();
+        let smooth = stops.is_empty();
+        if smooth {
+            stops.push(self.calmest());
+        }
+
+        let mut segments = Vec::new();
+        for (k, &from) in stops.iter().enumerate() {
+            let to = stops[(k + 1) % stops.len()];
+            let length = match (to + count - from) % count {
+                0 => count,
+                length => length,
+            };
+            let run: Vec<usize> = (0..=length).map(|k| (from + k) % count).collect();
+            self.fit_run(&run, smooth, &mut segments);
+        }
+        // Round shapes end where the first curve begins.
+        let start = match segments.last() {
+            Some(&Segment::Line(to) | &Segment::Curve(_, _, to)) => to,
+            None => self.points[stops[0]],
+        };
+        Shape { start, segments }
+    }
+
+    /// Where the edge turns sharply, and the exact place of each corner.
+    fn corners(&self) -> Vec<(usize, Point)> {
+        let count = self.points.len();
+        if self.around < 4.0 * ARM {
+            return Vec::new();
+        }
+        let turn = |i: usize, reach: f64| -> f64 {
+            let end = |step| self.side(i, step, reach).last().copied();
+            let (Some(before), Some(after)) = (end(-1), end(1)) else { return 0.0 };
+            let arrive = unit(minus(self.points[i], self.points[before]));
+            let depart = unit(minus(self.points[after], self.points[i]));
+            match (arrive, depart) {
+                (Some(a), Some(b)) => dot(a, b).clamp(-1.0, 1.0).acos(),
+                _ => 0.0,
+            }
+        };
+        let turns: Vec<f64> = (0..count).map(|i| turn(i, ARM)).collect();
+        let mut found = Vec::new();
+        for i in 0..count {
+            if turns[i] < SHARP {
+                continue;
+            }
+            let sharpest = |step| {
+                self.side(i, step, ARM * 0.7)
+                    .into_iter()
+                    .all(|j| turns[j] < turns[i] || (turns[j] == turns[i] && j > i))
+            };
+            // On a curve the turn is spread out, at a corner it is all in one place.
+            if sharpest(-1) && sharpest(1) && turn(i, ARM / 2.0) > turns[i] * 0.62 {
+                found.push((i, self.meeting_point(i).unwrap_or(self.points[i])));
+            }
+        }
+        found
+    }
+
+    /// Where the two sides of a corner would meet if they carried on.
+    fn meeting_point(&self, corner: usize) -> Option<Point> {
+        let line = |step| {
+            let points: Vec<Point> = self
+                .side(corner, step, ARM)
+                .into_iter()
+                .filter(|&i| distance(self.points[i], self.points[corner]) > 1.2)
+                .map(|i| self.points[i])
+                .collect();
+            straight_line(&points)
+        };
+        let ((a, along_a), (b, along_b)) = (line(-1)?, line(1)?);
+        let cross = along_a[0] * along_b[1] - along_a[1] * along_b[0];
+        if cross.abs() < 0.3 {
+            return None;
+        }
+        let gap = minus(b, a);
+        let meet = along(a, along_a, (gap[0] * along_b[1] - gap[1] * along_b[0]) / cross);
+        (distance(meet, self.points[corner]) < 1.2).then_some(meet)
+    }
+
+    /// Straight pixel steps can't be followed exactly without making the path
+    /// jagged too, so they get a little more room.
+    fn measure_jaggedness(&mut self, corners: &[(usize, Point)]) {
+        let mut is_corner = vec![false; self.points.len()];
+        for &(i, _) in corners {
+            is_corner[i] = true;
+        }
+        self.room = (0..self.points.len())
+            .map(|i| {
+                let near = self.near(i, DIRECTION, |j| is_corner[j]);
+                let off = self.curve_through(i, &near).map_or(0.0, |bend| bend.off);
+                (CLOSE + off * JAGGED).min(FURTHEST)
+            })
+            .collect();
+    }
+
+    /// Points on both sides of a point, stopping at `stop`.
+    fn near(&self, i: usize, reach: f64, stop: impl Fn(usize) -> bool) -> Vec<usize> {
+        let mut near: Vec<usize> = self.side(i, -1, reach).into_iter().take_while(|&j| !stop(j)).collect();
+        near.reverse();
+        near.push(i);
+        near.extend(self.side(i, 1, reach).into_iter().take_while(|&j| !stop(j)));
+        near
+    }
+
+    /// Fits a gentle bend through nearby points, which evens out pixel steps.
+    fn curve_through(&self, i: usize, near: &[usize]) -> Option<Bend> {
+        if near.len() < 4 {
+            return None;
+        }
+        let at = |j: usize| {
+            let ahead = self.between(i, j);
+            if ahead > self.around / 2.0 { ahead - self.around } else { ahead }
+        };
+        // Least squares for p(t) = a + b t + c t2, for x and y at once.
+        let mut sums = [[0.0; 3]; 3];
+        let mut right = [[0.0; 3]; 2];
+        for &j in near {
+            let t = at(j);
+            let powers = [1.0, t, t * t];
+            for r in 0..3 {
+                for c in 0..3 {
+                    sums[r][c] += powers[r] * powers[c];
+                }
+                right[0][r] += powers[r] * self.points[j][0];
+                right[1][r] += powers[r] * self.points[j][1];
+            }
+        }
+        let [x, y] = [solve(sums, right[0])?, solve(sums, right[1])?];
+        let off: f64 = near
+            .iter()
+            .map(|&j| {
+                let t = at(j);
+                let place = [x[0] + x[1] * t + x[2] * t * t, y[0] + y[1] * t + y[2] * t * t];
+                distance(place, self.points[j]).powi(2)
+            })
+            .sum();
+        let off = (off / near.len() as f64).sqrt();
+        Some(Bend { place: [x[0], y[0]], direction: unit([x[1], y[1]])?, off })
+    }
+
+    /// A good place to start when there are no corners.
+    fn calmest(&self) -> usize {
+        let bend = |i: usize| {
+            let end = |step| self.side(i, step, ARM).last().map_or(self.points[i], |&j| self.points[j]);
+            let (a, b) = (end(-1), end(1));
+            distance([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0], self.points[i])
+        };
+        (0..self.points.len()).step_by(3).min_by(|&a, &b| bend(a).total_cmp(&bend(b))).unwrap_or(0)
+    }
+
+    /// Covers the edge from corner to corner with curves as long as possible.
+    fn fit_run(&self, run: &[usize], smooth: bool, segments: &mut Vec<Segment>) {
+        let end = run.len() - 1;
+        // Where a curve begins or ends, and its direction if that isn't a corner.
+        let stop = |at: usize| -> (Point, Option<Point>) {
+            let corner = !smooth && (at == 0 || at == end);
+            match self.bend(run, at, smooth).filter(|_| !corner) {
+                Some(bend) => (bend.place, Some(bend.direction)),
+                None => (self.points[run[at]], None),
+            }
+        };
+        // The path from one place to another in one piece, if that is close enough.
+        let piece_within = |from: usize, to: usize, room: f64| -> Option<Segment> {
+            let (begin, finish) = (stop(from), stop(to));
+            let part = &run[from..=to];
+            // Straight from corner to corner stays a line.
+            if begin.1.is_none() && finish.1.is_none() && self.is_straight(part) {
+                return Some(Segment::Line(finish.0));
+            }
+            self.fit_curve(part, begin, finish, room)
+        };
+        let piece = |from, to| piece_within(from, to, 1.0);
+
+        let mut stops = vec![0];
+        let mut from = 0;
+        while from < end {
+            // Double the length while it fits, then close in on the longest one.
+            let (mut good, mut bad) = (from, end + 1);
+            let mut to = (from + 8).min(end);
+            loop {
+                if piece(from, to).is_some() {
+                    good = to;
+                } else {
+                    bad = to;
+                }
+                if good == end || bad - good <= 1 {
+                    break;
+                }
+                to = if bad > end { (good + (good - from) * 2).min(end) } else { (good + bad) / 2 };
+            }
+            from = good.max(from + 1);
+            stops.push(from);
+        }
+
+        // A stop in an awkward place leads to more of them right after it. Leave
+        // out what isn't needed, and try one stop in place of every two.
+        let mut k = 0;
+        while k + 2 < stops.len() {
+            if piece(stops[k], stops[k + 2]).is_some() {
+                stops.remove(k + 1);
+                k = k.saturating_sub(2);
+                continue;
+            }
+            if let Some(&to) = stops.get(k + 3) {
+                let length = to - stops[k];
+                // The middle is tried first, as that gives the most even curves.
+                let middle = [8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14].map(|part| stops[k] + length * part / 16);
+                let works = |&m: &usize| {
+                    m > stops[k] && m < to && piece(stops[k], m).is_some() && piece(m, to).is_some()
+                };
+                if let Some(m) = middle.iter().copied().find(works) {
+                    stops.splice(k + 1..k + 3, [m]);
+                    k = k.saturating_sub(2);
+                    continue;
+                }
+            }
+            k += 1;
+        }
+        // Tiny pieces are only there to follow pixel steps.
+        let loose = |from, to| piece(from, to).or_else(|| piece_within(from, to, SHORT_ROOM));
+        let mut k = 0;
+        while k + 2 < stops.len() {
+            let short = |a: usize, b: usize| distance(stop(stops[a]).0, stop(stops[b]).0) < SHORT;
+            let tiny = short(k, k + 1) || short(k + 1, k + 2);
+            if tiny && loose(stops[k], stops[k + 2]).is_some() {
+                stops.remove(k + 1);
+                k = k.saturating_sub(1);
+            } else {
+                k += 1;
+            }
+        }
+        for pair in stops.windows(2) {
+            segments.push(loose(pair[0], pair[1]).unwrap_or_else(|| Segment::Line(stop(pair[1]).0)));
+        }
+    }
+
+    fn is_straight(&self, part: &[usize]) -> bool {
+        let (a, b) = (self.points[part[0]], self.points[part[part.len() - 1]]);
+        let Some(direction) = unit(minus(b, a)) else { return false };
+        part.iter().all(|&i| {
+            let off = minus(self.points[i], a);
+            (off[0] * direction[1] - off[1] * direction[0]).abs() <= self.room[i]
+        })
+    }
+
+    fn bend(&self, run: &[usize], at: usize, smooth: bool) -> Option<Bend> {
+        let (first, last) = (run[0], run[run.len() - 1]);
+        let look = |reach| {
+            let near = self.near(run[at], reach, |j| !smooth && (j == first || j == last));
+            self.curve_through(run[at], &near)
+        };
+        let close = look(DIRECTION)?;
+        if close.off > STEPPED
+            && let Some(wider) = look(DIRECTION * 2.5)
+            && wider.off < close.off * 1.5
+        {
+            return Some(wider);
+        }
+        Some(close)
+    }
+
+    /// One curve over part of the edge, or nothing if that isn't close enough.
+    /// Without a direction the curve is free to leave or arrive as fits best.
+    fn fit_curve(
+        &self,
+        part: &[usize],
+        (start, leave): (Point, Option<Point>),
+        (end, arrive): (Point, Option<Point>),
+        room: f64,
+    ) -> Option<Segment> {
+        let arrive = arrive.map(|d| [-d[0], -d[1]]);
+        let mut points: Vec<Point> = part.iter().map(|&i| self.points[i]).collect();
+        let last = points.len() - 1;
+        (points[0], points[last]) = (start, end);
+        let mut times = vec![0.0];
+        for pair in points.windows(2) {
+            times.push(times[times.len() - 1] + distance(pair[0], pair[1]));
+        }
+        let length = times[times.len() - 1];
+        if length < 1e-6 {
+            return None;
+        }
+        times.iter_mut().for_each(|t| *t /= length);
+
+        let mut rounds = 0;
+        loop {
+            let curve = best_curve(&points, &times, length, start, end, leave, arrive);
+            let mut worst = 0.0_f64;
+            for ((&point, time), &i) in points.iter().zip(&mut times).zip(part) {
+                *time = nearest_time(&curve, point, *time);
+                worst = worst.max(distance(at_time(&curve, *time), point) / self.room[i]);
+            }
+            if worst <= room {
+                // A curve with a loop or a spike in it is longer than the edge.
+                let places: Vec<Point> = (0..=24).map(|k| at_time(&curve, f64::from(k) / 24.0)).collect();
+                let drawn: f64 = places.windows(2).map(|p| distance(p[0], p[1])).sum();
+                return (drawn < length * 1.05 + 0.5).then_some(Segment::Curve(curve[1], curve[2], curve[3]));
+            }
+            rounds += 1;
+            if rounds == 6 || (rounds == 2 && worst > 4.0) {
+                return None;
+            }
+        }
+    }
+}
+
+/// The line through points by least squares: a point on it and its direction.
+fn straight_line(points: &[Point]) -> Option<(Point, Point)> {
+    if points.len() < 3 {
+        return None;
+    }
+    let count = points.len() as f64;
+    let middle = [0, 1].map(|k| points.iter().map(|p| p[k]).sum::<f64>() / count);
+    let (mut xx, mut xy, mut yy) = (0.0, 0.0, 0.0);
+    for &point in points {
+        let [x, y] = minus(point, middle);
+        (xx, xy, yy) = (xx + x * x, xy + x * y, yy + y * y);
+    }
+    let angle = (2.0 * xy).atan2(xx - yy) / 2.0;
+    let direction = [angle.cos(), angle.sin()];
+    let off = points.iter().map(|&p| {
+        let [x, y] = minus(p, middle);
+        (x * direction[1] - y * direction[0]).abs()
+    });
+    (off.fold(0.0, f64::max) < 0.6).then_some((middle, direction))
+}
+
+/// Solves a small set of equations.
+fn solve<const N: usize>(mut m: [[f64; N]; N], mut right: [f64; N]) -> Option<[f64; N]> {
+    for column in 0..N {
+        let best = (column..N).max_by(|&a, &b| m[a][column].abs().total_cmp(&m[b][column].abs()))?;
+        if m[best][column].abs() < 1e-9 {
+            return None;
+        }
+        m.swap(column, best);
+        right.swap(column, best);
+        for row in 0..N {
+            if row != column {
+                let part = m[row][column] / m[column][column];
+                for k in column..N {
+                    m[row][k] -= part * m[column][k];
+                }
+                right[row] -= part * right[column];
+            }
+        }
+    }
+    Some(std::array::from_fn(|i| right[i] / m[i][i]))
+}
+
+fn at_time(curve: &[Point; 4], t: f64) -> Point {
+    let s = 1.0 - t;
+    let parts = [s * s * s, 3.0 * s * s * t, 3.0 * s * t * t, t * t * t];
+    [0, 1].map(|k| (0..4).map(|i| parts[i] * curve[i][k]).sum())
+}
+
+/// Moves a time on the curve closer to where the curve is nearest to the point.
+fn nearest_time(curve: &[Point; 4], point: Point, t: f64) -> f64 {
+    let s = 1.0 - t;
+    let [a, b, c, d] = *curve;
+    let off = minus(at_time(curve, t), point);
+    let speed = [0, 1].map(|k| {
+        3.0 * (s * s * (b[k] - a[k]) + 2.0 * s * t * (c[k] - b[k]) + t * t * (d[k] - c[k]))
+    });
+    let bend = [0, 1].map(|k| 6.0 * (s * (c[k] - 2.0 * b[k] + a[k]) + t * (d[k] - 2.0 * c[k] + b[k])));
+    let under = dot(speed, speed) + dot(off, bend);
+    if under <= 1e-12 { t } else { (t - dot(off, speed) / under).clamp(0.0, 1.0) }
+}
+
+/// The curve closest to all points at their times, by least squares.
+fn best_curve(
+    points: &[Point],
+    times: &[f64],
+    length: f64,
+    start: Point,
+    end: Point,
+    leave: Option<Point>,
+    arrive: Option<Point>,
+) -> [Point; 4] {
+    // Each handle can move along its direction, or freely if it has none.
+    let ways = |direction: Option<Point>| match direction {
+        Some(d) => [d, [0.0, 0.0]],
+        None => [[1.0, 0.0], [0.0, 1.0]],
+    };
+    let (first, second) = (ways(leave), ways(arrive));
+    let mut sums = [[0.0; 4]; 4];
+    let mut right = [0.0; 4];
+    for (&point, &t) in points.iter().zip(times) {
+        let s = 1.0 - t;
+        let (one, two) = (3.0 * s * s * t, 3.0 * s * t * t);
+        let (from, to) = (s * s * s + one, t * t * t + two);
+        let rest = [0, 1].map(|k| point[k] - start[k] * from - end[k] * to);
+        let moves = [
+            first[0].map(|v| v * one),
+            first[1].map(|v| v * one),
+            second[0].map(|v| v * two),
+            second[1].map(|v| v * two),
+        ];
+        for r in 0..4 {
+            for c in 0..4 {
+                sums[r][c] += dot(moves[r], moves[c]);
+            }
+            right[r] += dot(moves[r], rest);
+        }
+    }
+    // A slight pull towards evenly spaced handles keeps short curves steady.
+    let third = length / 3.0;
+    let chord = unit(minus(end, start)).unwrap_or([1.0, 0.0]);
+    let usual = [
+        if leave.is_some() { [third, 0.0] } else { chord.map(|v| v * third) },
+        if arrive.is_some() { [third, 0.0] } else { chord.map(|v| -v * third) },
+    ];
+    let pull = 1e-4 * points.len() as f64;
+    for i in 0..4 {
+        sums[i][i] += pull;
+        right[i] += pull * usual[i / 2][i % 2];
+    }
+    let mut handles = solve(sums, right).unwrap_or([usual[0][0], usual[0][1], usual[1][0], usual[1][1]]);
+    // Handles that point backwards or are far too long make loops.
+    for (i, direction) in [leave, arrive].into_iter().enumerate() {
+        let size = handles[2 * i].hypot(handles[2 * i + 1]);
+        if (direction.is_some() && handles[2 * i] < length * 0.02) || size > length * 1.2 {
+            [handles[2 * i], handles[2 * i + 1]] = usual[i];
+        }
+    }
+    let one = along(along(start, first[0], handles[0]), first[1], handles[1]);
+    let two = along(along(end, second[0], handles[2]), second[1], handles[3]);
+    [start, one, two, end]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Draws a shape by how much of each pixel is inside it.
+    fn drawn(inside: impl Fn(f64, f64) -> bool) -> Sheet {
+        let mut sheet = Sheet::new(200, 200);
+        for (i, pixel) in sheet.pixels.iter_mut().enumerate() {
+            let (x, y) = ((i % 200) as f64, (i / 200) as f64);
+            let parts = (0..256).filter(|k| {
+                inside(x + (f64::from(k % 16) + 0.5) / 16.0, y + (f64::from(k / 16) + 0.5) / 16.0)
+            });
+            pixel[4] = (parts.count() * 255 / 256) as u8;
+        }
+        sheet
+    }
+
+    /// Places all along a shape.
+    fn places(shape: &Shape) -> Vec<Point> {
+        let mut from = shape.start;
+        let mut out = Vec::new();
+        for segment in &shape.segments {
+            let curve = match *segment {
+                Segment::Line(to) => [from, from, to, to],
+                Segment::Curve(a, b, to) => [from, a, b, to],
+            };
+            out.extend((0..20).map(|k| at_time(&curve, f64::from(k) / 20.0)));
+            from = curve[3];
+        }
+        out
+    }
+
+    #[test]
+    fn a_ring_is_two_smooth_circles() {
+        let sheet = drawn(|x, y| (40.0..70.0).contains(&(x - 100.3).hypot(y - 99.6)));
+        let shapes = trace(&sheet);
+        assert_eq!(shapes.len(), 2);
+        for shape in &shapes {
+            assert!(shape.segments.len() <= 8, "{} curves", shape.segments.len());
+            for [x, y] in places(shape) {
+                let far = (x - 100.3).hypot(y - 99.6);
+                assert!((far - 40.0).abs().min((far - 70.0).abs()) < 0.3, "{far}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_tilted_box_keeps_its_sharp_corners() {
+        let (sin, cos) = 0.3_f64.sin_cos();
+        let turned = |x: f64, y: f64| ((x - 100.0) * cos + (y - 100.0) * sin, (y - 100.0) * cos - (x - 100.0) * sin);
+        let sheet = drawn(|x, y| {
+            let (a, b) = turned(x, y);
+            a.abs() < 60.0 && b.abs() < 35.0
+        });
+        let shapes = trace(&sheet);
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].segments.len(), 4, "{:?}", shapes[0]);
+        for segment in &shapes[0].segments {
+            let Segment::Line([x, y]) = *segment else { panic!("not a line") };
+            let (a, b) = turned(x, y);
+            assert!((a.abs() - 60.0).abs() < 0.2 && (b.abs() - 35.0).abs() < 0.2, "corner at {a} {b}");
+        }
+    }
+
+    #[test]
+    fn pixel_steps_become_a_straight_line() {
+        let mut sheet = Sheet::new(200, 200);
+        for (i, pixel) in sheet.pixels.iter_mut().enumerate() {
+            let (x, y) = (i % 200, i / 200);
+            pixel[4] = if (20..180).contains(&x) && y > 40 + x / 9 && y < 180 { 255 } else { 0 };
+        }
+        let shapes = trace(&sheet);
+        assert_eq!(shapes.len(), 1);
+        assert!(shapes[0].segments.len() <= 6, "{:?}", shapes[0]);
+    }
+
+    #[test]
+    fn specks_are_left_out() {
+        let mut sheet = drawn(|x, y| (x - 100.0).hypot(y - 100.0) < 50.0);
+        sheet.pixels[200 * 10 + 10][4] = 255; // one dot outside
+        sheet.pixels[200 * 100 + 100][4] = 0; // one hole inside
+        assert_eq!(trace(&sheet).len(), 1);
+    }
+}
