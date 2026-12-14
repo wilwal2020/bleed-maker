@@ -5,7 +5,7 @@ use rayon::prelude::*;
 
 use crate::{
     bleed::Patch,
-    sheet::{Pixel, Sheet},
+    sheet::Sheet,
 };
 
 /// Screen colour from ink, as a formula fitted to the FOGRA39 print profile.
@@ -71,16 +71,6 @@ pub fn screen(ink: [u8; 4]) -> [f32; 3] {
     out.map(|v| v.clamp(0.0, 255.0))
 }
 
-/// Red, green and blue already multiplied by the opacity, and the opacity.
-pub fn visible([c, m, y, k, opacity]: Pixel) -> [u8; 4] {
-    if opacity == 0 {
-        return [0; 4];
-    }
-    let part = f32::from(opacity) / 255.0;
-    let [r, g, b] = screen([c, m, y, k]).map(|v| (v * part + 0.5) as u8);
-    [r, g, b, opacity]
-}
-
 /// Something that can be shown on screen at any zoom level.
 pub trait Look: Sync {
     /// Width and height on the sheet.
@@ -119,7 +109,7 @@ impl Preview {
         let (mut w, mut h) = (sheet.width / 2, sheet.height / 2);
         while w > 100 && h > 1 {
             let half = match smaller.last() {
-                None => halve(w, h, sheet.width, |at| visible(sheet.pixels[at])),
+                None => halve(w, h, sheet.width, |at| sheet.visible(at)),
                 Some((wide, pixels)) => halve(w, h, *wide, |at| pixels[at]),
             };
             smaller.push((w, half));
@@ -152,7 +142,7 @@ impl Preview {
             (right, bottom) = (right.div_ceil(2).min(*w), bottom.div_ceil(2).min(half.len() / *w));
             let area = [left, top, right, bottom];
             match larger.last() {
-                None => halve_part(half, *w, area, wide, |at| visible(self.sheet.pixels[at])),
+                None => halve_part(half, *w, area, wide, |at| self.sheet.visible(at)),
                 Some((wide, pixels)) => halve_part(half, *w, area, *wide, |at| pixels[at]),
             }
         }
@@ -181,7 +171,7 @@ impl Look for Preview {
         for y in top..top + size[1] {
             let line = y * wide + left..y * wide + left + size[0];
             match level {
-                0 => out.extend(self.sheet.pixels[line].iter().flat_map(|&pixel| visible(pixel))),
+                0 => out.extend(line.flat_map(|at| self.sheet.visible(at))),
                 n => out.extend_from_slice(self.smaller[n - 1].1[line].as_flattened()),
             }
         }
@@ -272,7 +262,7 @@ mod tests {
         let mut preview = Preview::new(sheet.clone());
         for (left, top) in [(0, 0), (333, 201), (1003 - 121, 701 - 90)] {
             let pixels = (0..121 * 90).map(|i| (i % 3 > 0).then_some([0, 200, (i % 97) as u8, 9, 255])).collect();
-            let patch = Patch { left, top, width: 121, pixels };
+            let patch = Patch { left, top, width: 121, pixels, rgb: false };
             preview.change(&patch);
             for (i, pixel) in patch.pixels.iter().enumerate().filter_map(|(i, p)| Some((i, (*p)?))) {
                 sheet.pixels[(top + i / 121) * 1003 + left + i % 121] = pixel;

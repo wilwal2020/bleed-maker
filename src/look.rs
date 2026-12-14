@@ -274,8 +274,9 @@ pub fn open_button(ui: &Ui, place: Rect, about: &str) -> Response {
     let edge = Stroke::new(1.0, if bright { look.accent } else { look.edge });
     ui.painter().rect(place, 2.0, look.header, edge, egui::StrokeKind::Inside);
     // A box with an arrow out of its corner.
-    let ink = Stroke::new(1.5, if bright { look.accent } else { look.ink });
-    let at = |x: f32, y: f32| place.center() + vec2(x, y);
+    let ink = Stroke::new(2.0, if bright { look.accent } else { look.ink });
+    let grow = place.width() / 26.0;
+    let at = |x: f32, y: f32| place.center() + vec2(x, y) * grow;
     let lines = [
         vec![at(-0.5, -4.5), at(-5.0, -4.5), at(-5.0, 5.0), at(4.5, 5.0), at(4.5, 0.5)],
         vec![at(2.0, -5.5), at(5.5, -5.5), at(5.5, -2.0)],
@@ -294,6 +295,55 @@ pub fn big_number(ui: &mut Ui, field: egui::DragValue) -> Response {
         ui.add(field)
     })
     .inner
+}
+
+/// A thick bar to scroll a list with. Keeps the colours of everything in the list as
+/// they are.
+pub fn wide_scroll_bar(ui: &mut Ui) -> egui::Visuals {
+    let look = look(ui);
+    let before = ui.visuals().clone();
+    ui.spacing_mut().scroll = egui::style::ScrollStyle {
+        bar_width: 14.0,
+        handle_min_length: 56.0,
+        bar_inner_margin: 6.0,
+        ..egui::style::ScrollStyle::solid()
+    };
+    let visuals = ui.visuals_mut();
+    visuals.extreme_bg_color = look.header;
+    for (state, fill) in [
+        (&mut visuals.widgets.inactive, look.rail),
+        (&mut visuals.widgets.hovered, look.soft),
+        (&mut visuals.widgets.active, look.accent),
+    ] {
+        (state.bg_fill, state.corner_radius) = (fill, CornerRadius::same(3));
+    }
+    before
+}
+
+/// Two buttons on top of a picture, to switch between what it shows. Gives whether
+/// the other one was pressed.
+pub fn either(ui: &mut Ui, corner: egui::Pos2, names: [&str; 2], second: bool, about: &str) -> bool {
+    let look = look(ui);
+    let font = TextStyle::Button.resolve(ui.style());
+    let mut pressed = false;
+    let mut left = corner.x;
+    for (i, name) in names.into_iter().enumerate() {
+        let chosen = second == (i == 1);
+        let text = ui.painter().layout_no_wrap(name.into(), font.clone(), Color32::PLACEHOLDER);
+        let place = Rect::from_min_size(egui::pos2(left, corner.y), vec2(text.size().x + 18.0, 26.0));
+        left = place.right();
+        let response = ui.interact(place, ui.scope_id().with(name), Sense::click());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, name));
+        let (fill, ink) = match chosen {
+            true => (look.accent, look.on_accent),
+            false if response.hovered() => (look.row, look.ink),
+            false => (look.header, look.ink),
+        };
+        ui.painter().rect(place, 0.0, fill, Stroke::new(1.0, look.edge), egui::StrokeKind::Inside);
+        ui.painter().galley(place.center() - text.size() / 2.0, text, ink);
+        pressed |= response.on_hover_text(about).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !chosen;
+    }
+    pressed
 }
 
 /// A line across the whole panel.

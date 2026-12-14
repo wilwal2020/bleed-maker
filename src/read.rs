@@ -12,8 +12,9 @@ use tiny_skia::{FillRule, Mask, PathBuilder, Stroke};
 
 use crate::{
     font::Font,
-    image::{Picture, load_picture},
+    image::{Picture, grey_ink, load_picture},
     sheet::{DPI, Pixel, Sheet, paint_over},
+    vector::ink_from_rgb,
 };
 
 /// Registration marks: small shapes in the rich black of the sheet template.
@@ -21,7 +22,12 @@ const MARK_MAX_POINTS: f32 = 36.0;
 
 pub type Result<T> = std::result::Result<T, String>;
 
-pub fn read_sheet(file: &Path) -> Result<Sheet> {
+/// Why something can't go on an RGB sheet.
+pub const HAS_INKS: &str = "It has inks";
+
+/// Red, green and blue become inks. They can also be kept, if nothing on the page
+/// has inks.
+pub fn read_sheet(file: &Path, keep_rgb: bool) -> Result<Sheet> {
     let doc = Document::load(file).map_err(|e| format!("Can't read this PDF ({e})"))?;
     let pages = doc.get_pages();
     if pages.len() != 1 {
@@ -44,21 +50,27 @@ pub fn read_sheet(file: &Path) -> Result<Sheet> {
         return Err("The page size of this PDF is not usable".into());
     }
 
-    let mut sheet = Sheet::new(width, height);
     let resources = inherited(&doc, page, b"Resources").and_then(|r| r.as_dict().ok());
-    sheet.profile = resources.and_then(|r| cmyk_profile(&doc, r));
     let bytes = doc.get_page_content(page_id);
-    let mut painter = Painter { doc: &doc, hidden: hidden_layers(&doc), sheet, depth: 0 };
-    let state = State {
-        matrix: Matrix([scale, 0.0, 0.0, -scale, -left * scale, top * scale]),
-        clip: None,
-        fill: Paint::default(),
-        line: Paint::default(),
-        line_width: 1.0,
-        text: TextState::default(),
+    let matrix = Matrix([scale, 0.0, 0.0, -scale, -left * scale, top * scale]);
+    // Also tells whether there was anything with red, green and blue.
+    let draw = |rgb: bool| -> Result<(Sheet, bool)> {
+        let mut sheet = Sheet::new(width, height);
+        (sheet.rgb, sheet.profile) = (rgb, resources.and_then(|r| profile(&doc, r, rgb)));
+        let mut painter = Painter { doc: &doc, hidden: hidden_layers(&doc), sheet, depth: 0, was_rgb: false };
+        let (fill, line) = (Paint::new(rgb), Paint::new(rgb));
+        let state = State { matrix, clip: None, fill, line, line_width: 1.0, text: TextState::default() };
+        painter.run(&bytes, resources, state)?;
+        Ok((painter.sheet, painter.was_rgb))
     };
-    painter.run(&bytes, resources, state)?;
-    let mut sheet = painter.sheet;
+    if keep_rgb {
+        match draw(true) {
+            Ok((sheet, true)) => return Ok(sheet),
+            Err(why) if why != HAS_INKS => return Err(why),
+            _ => {}
+        }
+    }
+    let (mut sheet, _) = draw(false)?;
     if sheet.marks.is_empty() {
         crate::marks::set_apart(&mut sheet);
     }
@@ -119,8 +131,9 @@ fn resource<'a>(
     get(doc, all?, group)?.as_dict().ok()?.get(name).ok()
 }
 
-fn cmyk_profile(doc: &Document, resources: &Dictionary) -> Option<Vec<u8>> {
-    let space = get(doc, get(doc, resources, b"ColorSpace")?.as_dict().ok()?, b"DefaultCMYK")?;
+fn profile(doc: &Document, resources: &Dictionary, rgb: bool) -> Option<Vec<u8>> {
+    let name: &[u8] = if rgb { b"DefaultRGB" } else { b"DefaultCMYK" };
+    let space = get(doc, get(doc, resources, b"ColorSpace")?.as_dict().ok()?, name)?;
     let stream = resolve(doc, space.as_array().ok()?.get(1)?).as_stream().ok()?;
     stream.get_plain_content().ok()
 }
@@ -188,6 +201,7 @@ impl Matrix {
 enum Space {
     Cmyk,
     Gray,
+    Rgb,
     /// A spot colour, given as the CMYK mix for none and for full ink.
     Spot([f32; 4], [f32; 4]),
     Other,
@@ -198,23 +212,34 @@ struct Paint {
     space: Space,
     ink: [f32; 4],
     opacity: f32,
-}
-
-impl Default for Paint {
-    fn default() -> Self {
-        Self { space: Space::Gray, ink: [0.0, 0.0, 0.0, 255.0], opacity: 1.0 }
-    }
+    /// For an RGB sheet.
+    rgb: bool,
 }
 
 impl Paint {
+    fn new(rgb: bool) -> Self {
+        Self { space: Space::Gray, ink: grey_ink(0, rgb).map(f32::from), opacity: 1.0, rgb }
+    }
+
     fn set(&mut self, values: &[f64]) -> Result<()> {
+        if self.rgb && matches!(self.space, Space::Cmyk | Space::Spot(..)) {
+            return Err(HAS_INKS.into());
+        }
         self.ink = match (self.space, values) {
             (Space::Cmyk, &[c, m, y, k]) => [c, m, y, k].map(|v| v.clamp(0.0, 1.0) as f32 * 255.0),
-            (Space::Gray, &[g]) => [0.0, 0.0, 0.0, (1.0 - g.clamp(0.0, 1.0)) as f32 * 255.0],
+            (Space::Gray, &[g]) => {
+                let dark = (1.0 - g.clamp(0.0, 1.0)) as f32 * 255.0;
+                if self.rgb { [dark, dark, dark, 0.0] } else { [0.0, 0.0, 0.0, dark] }
+            }
+            (Space::Rgb, &[r, g, b]) => {
+                let rgb = [r, g, b].map(|v| v.clamp(0.0, 1.0) as f32);
+                let [c, m, y] = rgb.map(|v| (1.0 - v) * 255.0);
+                if self.rgb { [c, m, y, 0.0] } else { ink_from_rgb(rgb).map(f32::from) }
+            }
             (Space::Spot(none, full), &[t]) => {
                 std::array::from_fn(|i| (none[i] + (full[i] - none[i]) * t as f32) * 255.0)
             }
-            _ => return Err(unsupported("a colour type other than CMYK")),
+            _ => return Err(unsupported("a colour type other than CMYK or RGB")),
         };
         Ok(())
     }
@@ -275,6 +300,8 @@ struct Painter<'a> {
     hidden: HashSet<ObjectId>,
     sheet: Sheet,
     depth: usize,
+    /// Whether anything in it was RGB.
+    was_rgb: bool,
 }
 
 impl<'a> Painter<'a> {
@@ -480,15 +507,16 @@ impl<'a> Painter<'a> {
         match operator {
             "k" => paint.space = Space::Cmyk,
             "g" => paint.space = Space::Gray,
-            "rg" => paint.space = Space::Other,
+            "rg" => paint.space = Space::Rgb,
             "cs" => {
                 paint.space = match name {
                     b"DeviceCMYK" => Space::Cmyk,
                     b"DeviceGray" => Space::Gray,
+                    b"DeviceRGB" => Space::Rgb,
                     _ => resource(self.doc, resources, b"ColorSpace", name)
                         .map_or(Space::Other, |s| self.space(resolve(self.doc, s))),
                 };
-                paint.ink = [0.0, 0.0, 0.0, 255.0];
+                paint.ink = Paint::new(paint.rgb).ink;
                 return Ok(());
             }
             _ => {}
@@ -504,10 +532,12 @@ impl<'a> Painter<'a> {
                 b"ICCBased" => {
                     match get(self.doc, &at(1)?.as_stream().ok()?.dict, b"N").and_then(number)? as i32 {
                         4 => Some(Space::Cmyk),
+                        3 => Some(Space::Rgb),
                         1 => Some(Space::Gray),
                         _ => None,
                     }
                 }
+                b"CalRGB" => Some(Space::Rgb),
                 b"Separation" if at(2)?.as_name().ok()? == b"DeviceCMYK" => {
                     let function = at(3)?.as_dict().ok()?;
                     let value = |key: &[u8]| get(self.doc, function, key).and_then(number);
@@ -562,6 +592,7 @@ impl<'a> Painter<'a> {
         paint: Paint,
         clip: &Option<Arc<Mask>>,
     ) -> Result<()> {
+        self.was_rgb |= matches!(paint.space, Space::Rgb);
         let b = shape.bounds();
         let (w, h) = (self.sheet.width as f32, self.sheet.height as f32);
         let (left, top) = (b.left().floor().clamp(0.0, w), b.top().floor().clamp(0.0, h));
@@ -649,7 +680,11 @@ impl<'a> Painter<'a> {
         }
         match get(self.doc, &stream.dict, b"Subtype").and_then(|o| o.as_name().ok()) {
             Some(b"Image") => {
-                let picture = load_picture(self.doc, stream)?;
+                let mut picture = load_picture(self.doc, stream, self.sheet.rgb)?;
+                self.was_rgb |= picture.was_rgb;
+                if self.sheet.rgb && self.sheet.profile.is_none() {
+                    self.sheet.profile = picture.profile.take();
+                }
                 self.picture(&picture, now);
                 Ok(())
             }

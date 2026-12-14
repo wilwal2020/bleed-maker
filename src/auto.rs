@@ -1,6 +1,6 @@
 //! Finds the settings that fix the bleed of one logo.
 //!
-//! Tries them all, and looks for streaks in what comes out the same way as they
+//! Tries them, and looks for streaks in what comes out the same way as they
 //! were found in the first place. Smoothing hides streaks in the bleed, but what
 //! caused them is still there: a few odd pixels on the edge of the logo. So those
 //! are cleaned away too, unless that only makes the edge more uneven. Of the
@@ -15,21 +15,22 @@ use crate::{
     bleed::{CONTEXT, Fix, Ink, Ring, cut, edge_colours, find_ring, find_shape, lift_marks},
     clean::clean,
     even::Field,
-    judge,
+    judge::Outline,
     logos::Logos,
-    preview::screen,
     sheet::Sheet,
 };
 
 /// How smooth to try to make the bleed. The first ones are enough to find out how
-/// deep to clean the edge, and the rest are only tried with that.
+/// deep to clean the edge. After that a little less and a little more are tried, and
+/// what lies further that way only as long as it keeps getting better.
 const FIRST: [Option<f32>; 2] = [None, Some(0.5)];
-const REST: [Option<f32>; 5] = [Some(0.0), Some(0.2), Some(0.35), Some(0.7), Some(1.0)];
+const LESS: [f32; 3] = [0.35, 0.2, 0.0];
+const MORE: [f32; 2] = [0.7, 1.0];
 /// How deep to try to clean the edge, in pixels. First the one that takes odd
-/// pixels away and nearly always leaves the rest as it was. Further in, it is more
-/// often the artwork that changes.
+/// pixels away and nearly always leaves the rest as it was. Never further in, as
+/// there it is more often the artwork that changes.
 const USUAL: usize = 2;
-const DEPTHS: [usize; 4] = [USUAL, 0, 1, 3];
+const DEPTHS: [usize; 3] = [USUAL, 0, 1];
 /// How much it counts when more of the bleed changes than there were streaks.
 const BLEED: f32 = 0.1;
 /// How much streaks count that are there without smoothing.
@@ -49,6 +50,7 @@ struct Edge {
     /// Which edge pixels are its own, and not those of a logo beside it.
     own: Vec<bool>,
     places: Vec<(u32, u32)>,
+    outline: Outline,
 }
 
 impl Edge {
@@ -58,9 +60,7 @@ impl Edge {
 
     /// How many pixels of streaks there are with these colours.
     fn streaks(&self, sheet: &Sheet, inks: &[Ink]) -> f32 {
-        let found = judge::streaks(sheet, &self.shape, &self.places, inks);
-        let sum = |found: Vec<(usize, f32)>| found.iter().filter(|(i, _)| self.own[*i]).map(|(_, odd)| odd).sum();
-        found.map(sum).into_iter().fold(0.0, f32::max)
+        self.outline.streaks(sheet, &self.shape, &self.places, inks)
     }
 
     /// The colours of the bleed once it is smoothed this much.
@@ -79,11 +79,11 @@ impl Edge {
 }
 
 /// How clearly one colour differs from another, from 0 to 1.
-fn change(from: Ink, to: Ink) -> f32 {
+fn change(sheet: &Sheet, from: Ink, to: Ink) -> f32 {
     if from == to {
         return 0.0;
     }
-    let (from, to) = (screen(from), screen(to));
+    let (from, to) = (sheet.seen(from), sheet.seen(to));
     let far = (0..3).map(|i| (from[i] - to[i]).powi(2)).sum::<f32>().sqrt();
     ((far - 25.0) / 50.0).clamp(0.0, 1.0)
 }
@@ -97,8 +97,10 @@ pub fn auto_fix(sheet: &Sheet, corner: [usize; 2], bleed: f32, logos: &Logos, lo
     let shape = find_shape(&original);
     let ring = find_ring(&original, &shape);
     let places: Vec<(u32, u32)> = ring.places().collect();
-    let own = places.iter().map(|&(x, y)| logos.of(x as usize + left, y as usize + top) == Some(logo)).collect();
-    let edge = Edge { corner: [left, top], shape, ring, own, places };
+    let is_own = |&(x, y): &(u32, u32)| logos.of(x as usize + left, y as usize + top) == Some(logo);
+    let own: Vec<bool> = places.iter().map(is_own).collect();
+    let outline = Outline::new(&original, &shape, &places, &own);
+    let edge = Edge { corner: [left, top], shape, ring, own, places, outline };
 
     let before = edge_colours(&original, &edge.shape, &edge.ring);
     let streaks = edge.streaks(&original, &before);
@@ -111,7 +113,7 @@ pub fn auto_fix(sheet: &Sheet, corner: [usize; 2], bleed: f32, logos: &Logos, lo
         let cost = |&even: &Option<f32>| {
             let smooth = even.map(|amount| edge.smooth(inks, bleed, amount));
             let inks = smooth.as_deref().unwrap_or(inks);
-            let changed: f32 = edge.own().map(|i| change(before[i], inks[i])).sum();
+            let changed: f32 = edge.own().map(|i| change(cleaned, before[i], inks[i])).sum();
             let cost = edge.streaks(cleaned, inks)
                 + BLEED * (changed - streaks).max(0.0)
                 + ANY * changed
@@ -133,7 +135,7 @@ pub fn auto_fix(sheet: &Sheet, corner: [usize; 2], bleed: f32, logos: &Logos, lo
             let pixels = cleaned.pixels.par_iter().zip(&original.pixels);
             painted = pixels
                 .filter(|(new, old)| new != old && old[4] > 127)
-                .map(|(&[c, m, y, k, _], old)| change([old[0], old[1], old[2], old[3]], [c, m, y, k]))
+                .map(|(&[c, m, y, k, _], old)| change(&original, [old[0], old[1], old[2], old[3]], [c, m, y, k]))
                 .sum();
         }
         if depth == USUAL {
@@ -155,9 +157,22 @@ pub fn auto_fix(sheet: &Sheet, corner: [usize; 2], bleed: f32, logos: &Logos, lo
         }
     }
     let (_, clean, found, cleaned, inks) = best?;
-    let mut all = costs(&cleaned, &inks, &REST);
-    all.push(found);
-    Some(Fix { logo, clean, even: least(all).1 })
+    let mut best = found;
+    let next = costs(&cleaned, &inks, &[Some(LESS[0]), Some(MORE[0])]);
+    for (next, further) in next.into_iter().zip([&LESS[1..], &MORE[1..]]) {
+        if next.0 >= best.0 {
+            continue;
+        }
+        best = next;
+        for &amount in further {
+            let next = least(costs(&cleaned, &inks, &[Some(amount)]));
+            if next.0 >= best.0 {
+                break;
+            }
+            best = next;
+        }
+    }
+    Some(Fix { logo, clean, even: best.1 })
 }
 
 #[cfg(test)]
@@ -217,7 +232,7 @@ mod tests {
                     let (x, y) = (i % 700, i / 700);
                     !((101..599).contains(&x) && (102..399).contains(&y))
                 });
-                outer.map(|(_, (a, b))| change([a[0], a[1], a[2], a[3]], [b[0], b[1], b[2], b[3]])).sum::<f32>()
+                outer.map(|(_, (a, b))| change(sheet, [a[0], a[1], a[2], a[3]], [b[0], b[1], b[2], b[3]])).sum::<f32>()
             };
             let (before, after) = (wrong(&made(bad.clone(), &[])), wrong(&made(bad, &[fix])));
             assert!(before > 700.0 && after < 0.15 * before, "line {line}: {before} to {after} with {fix:?}");

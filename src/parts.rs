@@ -84,19 +84,46 @@ pub fn choose_files(title: &str) -> Option<Vec<PathBuf>> {
 /// What was done with the list.
 pub enum Picked {
     Select(PathBuf),
+    /// Save only this one.
+    Save(PathBuf),
     Remove(PathBuf),
 }
 
-/// The files, with a picture of each on a background this bright.
-pub fn list<'a>(ui: &mut Ui, height: f32, backdrop: f32, rows: impl Iterator<Item = Row<'a>>) -> Option<Picked> {
+/// What to take off the list.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Clearing {
+    All,
+    Saved,
+}
+
+/// The files, with a picture of each on a background this bright. They can be saved
+/// one by one if there is something to make, and not while others are being saved.
+pub fn list<'a>(
+    ui: &mut Ui,
+    height: f32,
+    backdrop: f32,
+    can_save: bool,
+    rows: impl Iterator<Item = Row<'a>>,
+) -> Option<Picked> {
     let mut picked = None;
     ScrollArea::vertical().max_height(height).auto_shrink([false, false]).show(ui, |ui| {
         for row in rows {
             let response = draw_row(ui, &row, backdrop);
+            let seen = egui::Id::unique("chosen file");
+            if row.chosen && ui.data(|d| d.get_temp::<PathBuf>(seen)).as_deref() != Some(row.path) {
+                // One that was just added can be below the others.
+                response.scroll_to_me(None);
+                ui.data_mut(|d| d.insert_temp(seen, row.path.to_owned()));
+            }
             if response.clicked() {
                 picked = Some(Picked::Select(row.path.to_owned()));
             }
             response.context_menu(|ui| {
+                let can_save = can_save && !matches!(row.status, Status::Unreadable(_));
+                if ui.add_enabled(can_save, Button::new("Save only this file")).clicked() {
+                    picked = Some(Picked::Save(row.path.to_owned()));
+                    ui.close();
+                }
                 if ui.button("Remove from the list").clicked() {
                     picked = Some(Picked::Remove(row.path.to_owned()));
                     ui.close();
@@ -165,19 +192,29 @@ fn draw_row(ui: &mut Ui, item: &Row, backdrop: f32) -> Response {
 
 /// The number of files, and the button to empty the list. Gives true when the
 /// list should be emptied.
-pub fn list_header(ui: &mut Ui, files: usize, clearing: &mut bool, saving: bool) -> bool {
-    let count = match files {
+pub fn list_header<'a>(
+    ui: &mut Ui,
+    files: impl Iterator<Item = &'a Status>,
+    clearing: &mut bool,
+    saving: bool,
+) -> Option<Clearing> {
+    let (mut all, mut saved) = (0, 0);
+    for status in files {
+        all += 1;
+        saved += usize::from(matches!(status, Status::Saved(_)));
+    }
+    let count = match all {
         0 => "No files".to_string(),
         1 => "1 file".to_string(),
         n => format!("{n} files"),
     };
     let size = vec2(ui.available_width(), 28.0);
-    let mut clear = false;
+    let mut clear = None;
     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
         let text = if *clearing { format!("Clear {count}?") } else { count };
         ui.label(RichText::new(text).weak());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if files == 0 {
+            if all == 0 {
                 return;
             }
             if !*clearing {
@@ -185,12 +222,18 @@ pub fn list_header(ui: &mut Ui, files: usize, clearing: &mut bool, saving: bool)
                 let button = ui.add_enabled(!saving, Button::new("Clear files").frame(false));
                 let button = button.on_hover_text("Empties this list. Nothing is deleted from your computer");
                 *clearing = button.clicked();
+                if saved > 0 {
+                    ui.add_space(6.0);
+                    let button = ui.add_enabled(!saving, Button::new("Clear saved").frame(false));
+                    let about = "Takes the files that are saved off this list. Nothing is deleted from your computer";
+                    clear = button.on_hover_text(about).clicked().then_some(Clearing::Saved);
+                }
                 return;
             }
             if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) || saving {
                 *clearing = false;
             }
-            clear = ui.add(primary(ui, "Yes, clear")).clicked();
+            clear = ui.add(primary(ui, "Yes, clear")).clicked().then_some(Clearing::All);
         });
     });
     clear
@@ -213,8 +256,6 @@ pub struct Footer<'a> {
 #[derive(Default)]
 pub struct Pressed {
     pub save: bool,
-    pub add: bool,
-    pub paste: bool,
     /// Something about what to save was changed.
     pub changed: bool,
     /// What was saved before isn't all that is wanted now.
@@ -231,7 +272,7 @@ const GAP: f32 = 8.0;
 impl Footer<'_> {
     pub fn height(&self) -> f32 {
         let more = f32::from(self.as_image.is_some()) * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP);
-        42.0 + 2.0 * (THIN + GAP) + LINE + GAP + more + 20.0
+        42.0 + 2.0 * (THIN + GAP) + more + 20.0
     }
 
     pub fn show(mut self, ui: &mut Ui) -> Pressed {
@@ -248,8 +289,7 @@ impl Footer<'_> {
                 (_, n) => format!("Save all {n}"),
             };
             ui.spacing_mut().item_spacing.y = GAP;
-            let wanted = self.output.bleed || self.output.mask;
-            let ready = !self.saving && wanted && self.waiting > 0;
+            let ready = !self.saving && self.output.any() && self.waiting > 0;
             line(ui, 42.0, &mut |ui| {
                 let button = primary(ui, &text).min_size(vec2(wide, 42.0));
                 pressed.save = ui.add_enabled(ready, button).clicked();
@@ -261,7 +301,7 @@ impl Footer<'_> {
                 let both = output.bleed && output.mask;
                 ui.add_enabled_ui(!self.saving && both, |ui| tick(ui, &mut output.together, "Both in one file"))
                     .inner
-                    .on_hover_text("One PDF with two layers: the artwork with bleed, and the mask path under it")
+                    .on_hover_text("One PDF with two layers: the artwork with bleed, and the mask path on top")
                     .on_disabled_hover_text("For when both the bleed file and the mask file are ticked");
             });
             line(ui, THIN, &mut |ui| {
@@ -289,11 +329,6 @@ impl Footer<'_> {
             pressed.again |= output.bleed && !before.bleed
                 || output.mask && !before.mask
                 || output.one_file() != before.one_file();
-            line(ui, LINE, &mut |ui| {
-                let half = vec2((wide - ui.spacing().item_spacing.x) / 2.0, LINE);
-                pressed.add = ui.add(Button::new("Add files").min_size(half)).clicked();
-                pressed.paste = ui.add(Button::new("Paste").min_size(half)).on_hover_text(PASTE_HINT).clicked();
-            });
             if let Some(to) = self.saved {
                 line(ui, LINE, &mut |ui| {
                     if ui.add(Button::new("Show in folder").min_size(vec2(wide, LINE))).clicked() {
@@ -306,6 +341,20 @@ impl Footer<'_> {
         });
         pressed
     }
+}
+
+/// The buttons at the very top, for more files. Tells which one was pressed: the one to
+/// choose files, or the one that pastes.
+pub fn add_buttons(ui: &mut Ui) -> [bool; 2] {
+    let half = vec2((ui.available_width() - ui.spacing().item_spacing.x) / 2.0, LINE);
+    let pressed = ui.horizontal(|ui| {
+        let add = ui.add(Button::new("Add files").min_size(half)).clicked();
+        [add, ui.add(Button::new("Paste").min_size(half)).on_hover_text(PASTE_HINT).clicked()]
+    });
+    ui.add_space(8.0);
+    look::divider(ui);
+    ui.add_space(4.0);
+    pressed.inner
 }
 
 /// The width of the bleed, in millimetres: a number to type, and a slider.
@@ -594,6 +643,12 @@ impl Default for Checkers {
 }
 
 impl Checkers {
+    /// Draws the pattern over an area of the window.
+    pub fn fill(&mut self, ui: &Ui, area: Rect) {
+        let squares = area.size() * ui.ctx().pixels_per_point() / CHECKER;
+        ui.painter().image(self.texture(ui), area, Rect::from_min_size(Pos2::ZERO, squares), Color32::WHITE);
+    }
+
     fn texture(&mut self, ui: &Ui) -> egui::TextureId {
         let greys = look::backdrop(self.brightness);
         if self.texture.as_ref().is_none_or(|(made_of, _)| *made_of != greys) {

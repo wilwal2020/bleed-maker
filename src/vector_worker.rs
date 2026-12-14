@@ -88,7 +88,7 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
 
 fn open(file: &Path) -> Result<Source, String> {
     if image_file::is_pdf(file) {
-        Ok(from_sheet(&load(file)?))
+        Ok(from_sheet(&load(file, false)?))
     } else {
         open_image(file)
     }
@@ -141,7 +141,7 @@ mod tests {
         assert_eq!(try_save(Output { together: true, ..apart }, false), ["square bleed and mask.pdf"]);
         assert_eq!(try_save(apart, true), ["square bleed.pdf", "square mask.pdf"]);
 
-        let sheet = read_sheet(&folder.join("square bleed.pdf")).unwrap();
+        let sheet = read_sheet(&folder.join("square bleed.pdf"), false).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!((sheet.width, sheet.height), (300, 200));
         let at = |x: usize, y: usize| sheet.pixels[y * 300 + x];

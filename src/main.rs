@@ -3,6 +3,7 @@
 mod auto;
 mod bad_bar;
 mod bleed;
+mod card;
 mod clean;
 mod colours;
 mod even;
@@ -26,6 +27,7 @@ mod sheet;
 mod theme;
 mod thumb;
 mod trace;
+mod twins;
 mod vector;
 mod vector_mode;
 mod vector_worker;
@@ -45,14 +47,14 @@ use eframe::egui::{
     self, Align, Button, CursorIcon, Frame, Layout, Margin, Pos2, Rect, RichText, Slider, Stroke, Ui, UiBuilder, vec2,
 };
 
-use bad_bar::Card;
+use card::Card;
 use bleed::Fix;
 use image_file::{is_image, is_pdf};
 use logos::Logos;
 use look::{bold, choice, choices, look, number, set_style, slide, tab, tick};
 use page::Page;
 use parts::{
-    Canvas, Checkers, Footer, Picked, Progress, Row, Status, View, WHOLE_SHEET, bleed_field, choose_files, hint, list, list_header,
+    Canvas, Checkers, Footer, Clearing, Picked, Progress, Row, Status, View, WHOLE_SHEET, add_buttons, bleed_field, choose_files, hint, list, list_header,
     PASTE_HINT, message, primary, status_line, view_buttons,
 };
 use paste::{Pasted, paste};
@@ -61,6 +63,12 @@ use settings::{Behind, Hold, SMALLEST_WINDOW, Settings};
 use thumb::Thumb;
 use vector_mode::VectorMode;
 use worker::{Artwork, Command, Event, ForLogo, Mask, Original, ToSave};
+
+/// Bleed of single logos that was made for the sheet, newest last: the file, how much
+/// bleed, the fix, and the pixels. Switching back and forth then takes no time.
+type Patches = Vec<(PathBuf, f32, Fix, bleed::Patch)>;
+/// How many pixels those may have together.
+const KEEP_PATCHES: usize = 12_000_000;
 
 const DEFAULT_BLEED: f32 = 0.6;
 /// How much the bleed of a logo is evened out at first.
@@ -108,7 +116,9 @@ struct Item {
     /// What to do differently for some logos, in order.
     fixes: Vec<Fix>,
     /// What was found automatically, to be able to undo it.
-    found: Vec<Fix>,
+    found: Vec<Found>,
+    /// The logos that are shown as they were before they were fixed.
+    looking_back: Vec<usize>,
     after: Option<After>,
     mask: Option<Mask>,
     /// The logos with bad bleed, once that has been looked into. They stay when
@@ -117,8 +127,20 @@ struct Item {
     /// For the list. It stays too.
     thumb: Option<Thumb>,
     progress: Option<Progress>,
+    /// Whether it is all worked out, or was before it was closed to make room. Only then
+    /// its logos are in the bar.
+    loaded: bool,
+    /// Files that were added together have the same number. Later ones have a higher one.
+    batch: u64,
     /// When it was last looked at.
     used: u64,
+}
+
+/// The settings that were found for a logo, and what it had before.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Found {
+    fix: Fix,
+    before: Fix,
 }
 
 type Stamp = (u64, SystemTime);
@@ -137,7 +159,8 @@ impl Item {
             self.close();
             self.fixes.clear();
             self.found.clear();
-            (self.cards, self.thumb) = (None, None);
+            self.looking_back.clear();
+            (self.cards, self.thumb, self.loaded) = (None, None, false);
         }
     }
 
@@ -146,7 +169,7 @@ impl Item {
     }
 
     fn needs_work(&self, bleed: f32) -> bool {
-        let ready = self.has_bleed(bleed) && self.after.as_ref().is_some_and(|after| after.fixes == self.fixes);
+        let ready = self.has_bleed(bleed) && self.after.as_ref().is_some_and(|after| after.fixes == self.shown_fixes());
         !ready && !matches!(self.status, Status::Unreadable(_))
     }
 
@@ -162,18 +185,55 @@ impl Item {
     /// The fix for a logo that looks different from what is on screen.
     fn next_fix(&self, bleed: f32) -> Option<Fix> {
         let after = self.after.as_ref().filter(|after| after.bleed == bleed)?;
-        let logos = self.fixes.iter().chain(&after.fixes).map(|fix| fix.logo);
-        logos.map(|logo| fix_for(&self.fixes, logo)).find(|fix| *fix != fix_for(&after.fixes, fix.logo))
+        let shown = self.shown_fixes();
+        let logos = shown.iter().chain(&after.fixes).map(|fix| fix.logo);
+        logos.map(|logo| fix_for(&shown, logo)).find(|fix| *fix != fix_for(&after.fixes, fix.logo))
+    }
+
+    /// What a logo had before it was fixed automatically, or before anything was done.
+    fn fix_before(&self, logo: usize) -> Fix {
+        self.found.iter().find(|found| found.fix.logo == logo).map_or(Fix::nothing(logo), |found| found.before)
+    }
+
+    /// Whether a logo looks different from before.
+    fn is_fixed(&self, logo: usize) -> bool {
+        fix_for(&self.fixes, logo) != self.fix_before(logo)
+    }
+
+    fn is_found(&self, logo: usize) -> bool {
+        let fix = fix_for(&self.fixes, logo);
+        self.found.iter().any(|found| found.fix == fix && found.before != fix)
+    }
+
+    /// The fix of a logo to show, which can be the one from before.
+    fn shown_fix(&self, logo: usize) -> Fix {
+        if self.looking_back.contains(&logo) { self.fix_before(logo) } else { fix_for(&self.fixes, logo) }
+    }
+
+    fn shown_fixes(&self) -> Vec<Fix> {
+        let mut fixes = self.fixes.clone();
+        self.looking_back.iter().for_each(|&logo| set_fix(&mut fixes, self.fix_before(logo)));
+        fixes
+    }
+
+    /// Shows these logos as they were before, or as they are now.
+    fn look_back(&mut self, logos: &[usize], back: bool) {
+        self.looking_back.retain(|logo| !logos.contains(logo));
+        if back {
+            let fixed: Vec<usize> = logos.iter().copied().filter(|&logo| self.is_fixed(logo)).collect();
+            self.looking_back.extend(fixed);
+        }
+    }
+
+    /// Does this to a logo from now on, and shows that.
+    fn change(&mut self, fix: Fix) {
+        self.look_back(&[fix.logo], false);
+        set_fix(&mut self.fixes, fix);
     }
 }
 
 fn fix_for(fixes: &[Fix], logo: usize) -> Fix {
     fixes.iter().find(|fix| fix.logo == logo).copied().unwrap_or(Fix::nothing(logo))
-}
-
-/// Whether the fix of a logo is still as it was found automatically.
-fn is_found(fixes: &[Fix], found: &[Fix], logo: usize) -> bool {
-    fixes.iter().any(|fix| fix.logo == logo && found.contains(fix))
 }
 
 fn set_fix(fixes: &mut Vec<Fix>, new: Fix) {
@@ -240,11 +300,18 @@ impl Tool {
 
 struct App {
     commands: Sender<Command>,
-    /// For logos in the bar with bad bleed, and whether one is being made.
+    /// For the pictures of logos in the bar with bad bleed, and whether one is being made.
     cuts: Sender<ForLogo>,
     cutting: bool,
-    /// The logo that is being fixed automatically: its file, and what it has now.
-    fixing: Option<(PathBuf, Fix)>,
+    /// For finding the settings of logos, and the logo that this is being done for.
+    finds: Sender<ForLogo>,
+    finding: Option<(PathBuf, usize)>,
+    /// The logos that are waiting to be fixed automatically: their file, and what each
+    /// has now. The settings are found for the first one.
+    fixing: Option<(PathBuf, Vec<Fix>)>,
+    patches: Patches,
+    /// How often files were added.
+    batch: u64,
     events: Receiver<Event>,
     items: Vec<Item>,
     selected: Option<PathBuf>,
@@ -257,6 +324,11 @@ struct App {
     /// Whether the pointer is on that bar, and how far its list is scrolled.
     on_bar: bool,
     bar_offset: f32,
+    /// Where to scroll that list to.
+    move_to: Option<f32>,
+    /// A logo of that list that has to stay where it is when others are added above it:
+    /// the file, the logo, and its top in the window.
+    anchor: Option<(PathBuf, usize, f32)>,
     /// The logo in that bar that the mouse wheel zooms: the file and the logo. Not
     /// until the pointer moves, if scrolling the list brought it there.
     focus: Option<(PathBuf, usize)>,
@@ -319,12 +391,16 @@ impl App {
         let settings = Settings::load();
         theme::wear(ctx, settings.theme, &settings.own_themes);
         let wake = ctx.clone();
-        let (commands, cuts, events) = worker::start(move || wake.request_repaint());
+        let (commands, [cuts, finds], events) = worker::start(move || wake.request_repaint());
         Self {
             commands,
             cuts,
             cutting: false,
+            finds,
+            finding: None,
             fixing: None,
+            patches: Vec::new(),
+            batch: 0,
             events,
             items: Vec::new(),
             selected: None,
@@ -333,6 +409,8 @@ impl App {
             card: None,
             on_bar: false,
             bar_offset: 0.0,
+            move_to: None,
+            anchor: None,
             focus: None,
             focus_ready: false,
             over_card: false,
@@ -418,6 +496,9 @@ impl App {
 
     fn add(&mut self, files: Vec<PathBuf>) {
         self.clearing = false;
+        // The first new one is shown.
+        let new = files.iter().find(|path| is_image(path) || is_pdf(path)).cloned();
+        self.batch += 1;
         for path in files {
             let status = match is_image(&path) || is_pdf(&path) {
                 true => Status::Waiting,
@@ -428,12 +509,30 @@ impl App {
                 item.status = status;
                 continue;
             }
-            self.items.push(Item { path, status, stamp: None, before: None, logos: None, fixes: Vec::new(), found: Vec::new(), after: None, mask: None, cards: None, thumb: None, progress: None, used: 0 });
+            self.items.push(Item {
+                path,
+                status,
+                stamp: None,
+                before: None,
+                logos: None,
+                fixes: Vec::new(),
+                found: Vec::new(),
+                looking_back: Vec::new(),
+                after: None,
+                mask: None,
+                cards: None,
+                thumb: None,
+                progress: None,
+                loaded: false,
+                batch: self.batch,
+                used: 0,
+            });
+            // Their logos with bad bleed come at the top.
+            (self.move_to, self.anchor) = (Some(0.0), None);
         }
-        if self.selected.is_none()
-            && let Some(first) = self.items.iter().find(|i| !matches!(i.status, Status::Unreadable(_)))
-        {
-            self.select(first.path.clone());
+        let first = || self.items.iter().find(|i| !matches!(i.status, Status::Unreadable(_))).map(|i| i.path.clone());
+        if let Some(path) = new.or_else(|| self.selected.is_none().then(first).flatten()) {
+            self.select(path);
         }
     }
 
@@ -475,13 +574,19 @@ impl App {
         }
         let wanted = self.wanted;
         let mut open = self.items.iter().filter(|i| i.before.is_some()).count();
+        // Asking Windows takes a moment, so only if there is something to open.
+        let wants_room = self.items.iter().any(|i| i.before.is_none() && i.needs_work(wanted));
+        let room = if cfg!(test) || !wants_room { self.room } else { self.room.min(room_now(open)) };
         let on_screen =
             self.items.iter().position(|i| Some(&i.path) == self.selected.as_ref() && i.needs_work(wanted));
         let next = on_screen.or_else(|| {
-            self.items.iter().position(|i| i.needs_work(wanted) && (i.before.is_some() || open < self.room))
+            // Those that were added last first.
+            let can = |i: &&(usize, &Item)| i.1.needs_work(wanted) && (i.1.before.is_some() || open < room);
+            let all: Vec<(usize, &Item)> = self.items.iter().enumerate().collect();
+            all.iter().filter(can).max_by_key(|(at, i)| (i.batch, std::cmp::Reverse(*at))).map(|(at, _)| *at)
         });
         let Some(next) = next else { return self.look_at_next() };
-        while self.items[next].before.is_none() && open >= self.room {
+        while self.items[next].before.is_none() && open >= room {
             // Make room by closing the one that was looked at longest ago.
             let oldest = self.items.iter_mut().filter(|i| i.before.is_some()).min_by_key(|i| i.used);
             if let Some(item) = oldest {
@@ -492,12 +597,20 @@ impl App {
         let item = &mut self.items[next];
         if item.before.is_none() {
             item.stamp = stamp(&item.path);
+            self.patches.retain(|(file, ..)| *file != item.path);
         }
         self.opening = Some(item.path.clone());
         if let Some(fix) = item.next_fix(wanted)
             && let Some(before) = item.original()
         {
             let file = item.path.clone();
+            let made = self.patches.iter().position(|(path, bleed, of, _)| *path == file && *bleed == wanted && *of == fix);
+            if let Some(made) = made {
+                // It was shown a moment ago.
+                let (file, bleed, fix, patch) = self.patches.remove(made);
+                self.show_change(file, bleed, fix, patch);
+                return;
+            }
             let _ = self.commands.send(Command::Change { file, bleed: wanted, before, fix });
             return;
         }
@@ -508,11 +621,31 @@ impl App {
         let _ = self.commands.send(Command::Prepare {
             file: item.path.clone(),
             bleed: wanted,
-            fixes: item.fixes.clone(),
+            fixes: item.shown_fixes(),
             before: item.original(),
             mask: item.mask.clone(),
             look: item.cards.is_none(),
+            keep_rgb: self.settings.saving.keep_rgb,
         });
+    }
+
+    /// Puts the new bleed of a logo on its sheet.
+    fn show_change(&mut self, file: PathBuf, bleed: f32, fix: Fix, patch: bleed::Patch) {
+        self.opening = None;
+        if let Some(after) = self.items.iter_mut().find(|i| i.path == file).and_then(|item| item.after.as_mut())
+            && after.bleed == bleed
+        {
+            after.picture.change(&patch);
+            set_fix(&mut after.fixes, fix);
+        }
+        self.patches.push((file, bleed, fix, patch));
+        let mut total = 0;
+        let size = |patches: &Patches, at: usize| patches[at].3.pixels.len();
+        let first = (0..self.patches.len()).rev().find(|&at| {
+            total += size(&self.patches, at);
+            total > KEEP_PATCHES
+        });
+        self.patches.drain(..first.map_or(0, |at| at + 1));
     }
 
     fn set_status(&mut self, path: &Path, status: Status) {
@@ -538,43 +671,47 @@ impl App {
                         item.logos = Some(original.logos);
                         item.progress = Progress::new("Tracing…", 0.65, 0.8, 0.5);
                         if item.cards.is_none() {
-                            item.cards = bad.map(|bad| bad.into_iter().map(Card::new).collect());
+                            item.cards = bad.map(Card::all);
                         }
                     }
                 }
                 Event::Looked(path, bad, thumb) => {
                     self.opening = None;
                     if let Some(item) = self.items.iter_mut().find(|i| i.path == path) {
-                        item.cards = Some(bad.into_iter().map(Card::new).collect());
+                        item.cards = Some(Card::all(bad));
                         item.thumb = Some(thumb);
+                        (item.loaded, item.progress) = (true, None);
                     }
                 }
-                Event::CutOut { file, bleed, fix, cut_out } => {
+                Event::CutOut { file, bleed, side, cut_out } => {
                     self.cutting = false;
                     if let Some(item) = self.items.iter_mut().find(|i| i.path == file)
-                        && let Some(card) = item.cards.iter_mut().flatten().find(|card| card.logo() == fix.logo)
+                        && let Some(card) = item.cards.iter_mut().flatten().find(|card| card.has(side.logo()))
                     {
-                        card.show_now(bleed, fix, cut_out);
+                        card.take(bleed, side, cut_out);
                     }
                 }
-                Event::AutoFix { file, logo, fix } => self.use_auto_fix(&file, logo, fix),
+                Event::AutoFix { file, bleed, logo, fix } => {
+                    self.finding = None;
+                    if let Some(item) = self.items.iter_mut().find(|i| i.path == file)
+                        && let Some(card) = item.cards.iter_mut().flatten().find(|card| card.has(logo))
+                    {
+                        card.answers.retain(|answer| answer.0 != logo);
+                        card.answers.push((logo, bleed, fix));
+                    }
+                    let wants_it = |(path, all): &(PathBuf, Vec<Fix>)| *path == file && all[0].logo == logo;
+                    if bleed == self.wanted && self.fixing.as_ref().is_some_and(wants_it) {
+                        self.use_auto_fix(fix);
+                    }
+                }
                 Event::After(path, bleed, fixes, preview) => {
                     self.opening = None;
                     if let Some(item) = self.items.iter_mut().find(|i| i.path == path) {
                         item.after = Some(After { bleed, fixes, picture: Picture::new(preview) });
-                        item.progress = None;
+                        (item.loaded, item.progress) = (true, None);
                     }
                 }
-                Event::Changed { file, bleed, fix, patch } => {
-                    self.opening = None;
-                    if let Some(after) =
-                        self.items.iter_mut().find(|i| i.path == file).and_then(|item| item.after.as_mut())
-                        && after.bleed == bleed
-                    {
-                        after.picture.change(&patch);
-                        set_fix(&mut after.fixes, fix);
-                    }
-                }
+                Event::Changed { file, bleed, fix, patch } => self.show_change(file, bleed, fix, patch),
                 Event::Mask(path, mask) => {
                     if let Some(item) = self.items.iter_mut().find(|i| i.path == path) {
                         item.mask = Some(mask);
@@ -593,47 +730,92 @@ impl App {
         }
     }
 
-    /// Looks for the settings that fix a logo, or takes them away again.
-    fn start_auto_fix(&mut self, at: usize, logo: usize) {
+    /// Fixes logos that look the same, or takes that away again.
+    fn start_auto_fix(&mut self, at: usize, logos: &[usize]) {
         if self.fixing.is_some() || self.saving {
             return;
         }
         let item = &mut self.items[at];
-        if is_found(&item.fixes, &item.found, logo) {
-            set_fix(&mut item.fixes, Fix::nothing(logo));
+        if item.is_found(logos[0]) {
+            for &logo in logos {
+                item.change(item.fix_before(logo));
+                item.found.retain(|found| found.fix.logo != logo);
+            }
             if self.settings.saving.bleed.bleed {
                 item.status.save_again();
             }
             return;
         }
-        let card = item.cards.iter().flatten().find(|card| card.logo() == logo);
-        let from = match (item.original(), card) {
-            (Some(original), _) => Artwork::Open(original),
-            (None, Some(card)) => Artwork::Packed(card.suspect()),
-            (None, None) => return,
-        };
-        let file = item.path.clone();
-        self.fixing = Some((file.clone(), fix_for(&item.fixes, logo)));
-        let _ = self.cuts.send(ForLogo::AutoFix { file, bleed: self.wanted, logo, from });
+        let now = logos.iter().map(|&logo| fix_for(&item.fixes, logo)).collect();
+        self.fixing = Some((item.path.clone(), now));
+        // It may have been found already.
+        let card = item.cards.iter().flatten().find(|card| card.has(logos[0]));
+        let known = card.and_then(|card| card.answer(logos[0], self.wanted));
+        if let Some(fix) = known {
+            self.use_auto_fix(fix);
+        }
     }
 
-    fn use_auto_fix(&mut self, file: &Path, logo: usize, new: Option<Fix>) {
-        let Some((_, before)) = self.fixing.take() else { return };
+    /// Finds the settings for the logo that has to be fixed now. If there is none, for
+    /// those in the bar, so that they are ready once they are asked for.
+    fn find_next(&mut self) {
+        if self.finding.is_some() || self.saving {
+            return;
+        }
+        let wanted = self.wanted;
+        let next = match &self.fixing {
+            Some((file, all)) => {
+                let Some(item) = self.items.iter().find(|item| item.path == *file) else {
+                    self.fixing = None;
+                    return;
+                };
+                Some((item, all[0].logo))
+            }
+            None if self.opening.is_some() || self.cutting || !self.settings.bad.shown => None,
+            None => {
+                let cards = self.in_order().map(|(item, card)| (item, card.logo(), card));
+                cards.filter(|(_, logo, card)| card.answer(*logo, wanted).is_none()).map(|(item, logo, _)| (item, logo)).next()
+            }
+        };
+        let Some((item, logo)) = next else { return };
+        let suspect = item.cards.iter().flatten().find_map(|card| card.suspect_of(logo));
+        let from = match (item.original(), suspect) {
+            (Some(original), _) => Artwork::Open(original),
+            (None, Some(suspect)) => Artwork::Packed(suspect),
+            (None, None) => {
+                self.fixing = None;
+                return;
+            }
+        };
+        let file = item.path.clone();
+        self.finding = Some((file.clone(), logo));
+        let _ = self.finds.send(ForLogo::AutoFix { file, bleed: wanted, logo, from });
+    }
+
+    /// Does what was found to the logos that are waiting for it.
+    fn use_auto_fix(&mut self, new: Option<Fix>) {
+        let Some((file, before)) = self.fixing.take() else { return };
         let Some(item) = self.items.iter_mut().find(|item| item.path == file) else { return };
+        let logo = before[0].logo;
         // Not if a slider was moved in the meantime.
-        if self.saving || fix_for(&item.fixes, logo) != before {
+        if self.saving || before.iter().any(|before| fix_for(&item.fixes, before.logo) != *before) {
             return;
         }
         let nothing = match new {
             None => "This logo has no streaks in its bleed",
             Some(fix) if fix == Fix::nothing(logo) => "No setting makes this bleed better",
+            Some(_) if before.iter().all(|before| new == Some(Fix { logo, ..*before })) => {
+                "These are already the best settings for this logo"
+            }
             Some(fix) => {
-                set_fix(&mut item.found, fix);
-                if fix != before {
-                    set_fix(&mut item.fixes, fix);
-                    if self.settings.saving.bleed.bleed {
-                        item.status.save_again();
-                    }
+                for before in before {
+                    let fix = Fix { logo: before.logo, ..fix };
+                    item.found.retain(|found| found.fix.logo != before.logo);
+                    item.found.push(Found { fix, before });
+                    item.change(fix);
+                }
+                if self.settings.saving.bleed.bleed {
+                    item.status.save_again();
                 }
                 return;
             }
@@ -641,21 +823,25 @@ impl App {
         self.message = Some((nothing.into(), Instant::now()));
     }
 
-    /// Whether this logo is being fixed right now.
-    fn is_fixing(fixing: &Option<(PathBuf, Fix)>, file: &Path, logo: usize) -> bool {
-        fixing.as_ref().is_some_and(|(path, fix)| path == file && fix.logo == logo)
+    /// Whether one of these logos is waiting to be fixed.
+    fn is_fixing(fixing: &Option<(PathBuf, Vec<Fix>)>, file: &Path, logo: usize) -> bool {
+        fixing.as_ref().is_some_and(|(path, all)| path == file && all.iter().any(|fix| fix.logo == logo))
     }
 
-    fn save(&mut self) {
+    fn save(&mut self, which: impl Fn(&Item) -> bool) {
         let bleed = self.wanted;
         let mut files = Vec::new();
-        for item in self.items.iter_mut().filter(|item| item.status.can_save()) {
+        for item in self.items.iter_mut().filter(|item| which(item)) {
             item.check_file();
             files.push(ToSave {
                 file: item.path.clone(),
                 fixes: item.fixes.clone(),
                 before: item.original(),
-                after: item.after.as_ref().filter(|_| !item.needs_work(bleed)).map(|after| after.picture.preview()),
+                after: item
+                    .after
+                    .as_ref()
+                    .filter(|after| !item.needs_work(bleed) && after.fixes == item.fixes)
+                    .map(|after| after.picture.preview()),
                 mask: item.mask.clone(),
             });
         }
@@ -696,6 +882,9 @@ impl App {
         let artwork = on_screen.unwrap_or(example).to_owned();
         let close = page.show(ui, &mut self.settings, &artwork, self.problem.as_deref());
         page.unsaved |= self.settings != before;
+        if self.settings.saving.keep_rgb != before.saving.keep_rgb {
+            self.open_again(ui.ctx());
+        }
         // Not for every step of a colour that is being dragged.
         if page.unsaved && (close || !ui.input(|i| i.pointer.any_down())) {
             page.unsaved = false;
@@ -709,6 +898,21 @@ impl App {
         }
     }
 
+    /// Opens every file again, with the other kind of colours. What was done to the
+    /// logos stays.
+    fn open_again(&mut self, ctx: &egui::Context) {
+        // Whatever is still being made has the old colours, and goes nowhere.
+        let wake = ctx.clone();
+        (self.commands, [self.cuts, self.finds], self.events) = worker::start(move || wake.request_repaint());
+        (self.opening, self.cutting, self.finding, self.fixing) = (None, false, None, None);
+        self.patches.clear();
+        for item in &mut self.items {
+            item.close();
+            item.looking_back.clear();
+            (item.cards, item.thumb, item.progress, item.loaded) = (None, None, None, false);
+        }
+    }
+
     /// Puts files that were already saved back in line.
     fn save_again(&mut self) {
         self.items.iter_mut().for_each(|item| item.status.save_again());
@@ -718,6 +922,15 @@ impl App {
     fn clear(&mut self) {
         self.items.clear();
         (self.selected, self.logo, self.clearing, self.view) = (None, None, false, WHOLE_SHEET);
+    }
+
+    /// Takes these off the list. The files themselves stay where they are.
+    fn take_off(&mut self, which: impl Fn(&Item) -> bool) {
+        self.items.retain(|item| !which(item));
+        if self.current().is_none() {
+            (self.selected, self.logo) = (None, None);
+            self.add(Vec::new());
+        }
     }
 
     // --------------------------------------------------------------- screens
@@ -802,6 +1015,13 @@ impl App {
     }
 
     fn side(&mut self, ui: &mut Ui) {
+        let [add, paste] = add_buttons(ui);
+        if add {
+            self.choose();
+        }
+        if paste {
+            self.paste();
+        }
         let field = bleed_field(ui, &mut self.bleed, !self.saving);
         if (self.bleed - self.wanted).abs() > 0.04 && !field.dragged() {
             // Files already saved were made with the old width.
@@ -812,8 +1032,10 @@ impl App {
         }
         ui.add_space(8.0);
         look::divider(ui);
-        if list_header(ui, self.items.len(), &mut self.clearing, self.saving) {
-            self.clear();
+        match list_header(ui, self.items.iter().map(|item| &item.status), &mut self.clearing, self.saving) {
+            Some(Clearing::All) => self.clear(),
+            Some(Clearing::Saved) => self.take_off(|item| matches!(item.status, Status::Saved(_))),
+            None => {}
         }
 
         let saved = self.items.iter().rev().find_map(|i| match &i.status {
@@ -833,20 +1055,16 @@ impl App {
             status: &item.status,
             progress: item.progress.as_ref(),
             chosen: self.selected.as_ref() == Some(&item.path),
-            ready: item.has_bleed(self.wanted) || matches!(item.status, Status::Unreadable(_)),
+            ready: item.loaded || matches!(item.status, Status::Unreadable(_)),
             thumb: item.thumb.as_ref(),
         });
-        let picked = list(ui, room, self.settings.backdrop, rows);
+        let can_save = !self.saving && footer.output.any();
+        let picked = list(ui, room, self.settings.backdrop, can_save, rows);
         let pressed = footer.show(ui);
         match picked {
             Some(Picked::Select(path)) => self.select(path),
-            Some(Picked::Remove(path)) if !self.saving => {
-                self.items.retain(|item| item.path != path);
-                if self.selected.as_ref() == Some(&path) {
-                    (self.selected, self.logo) = (None, None);
-                    self.add(Vec::new());
-                }
-            }
+            Some(Picked::Save(path)) => self.save(|item| item.path == path),
+            Some(Picked::Remove(path)) if !self.saving => self.take_off(|item| item.path == path),
             _ => {}
         }
         if pressed.changed {
@@ -855,14 +1073,8 @@ impl App {
         if pressed.again {
             self.save_again();
         }
-        if pressed.add {
-            self.choose();
-        }
-        if pressed.paste {
-            self.paste();
-        }
         if pressed.save {
-            self.save();
+            self.save(|item| item.status.can_save());
         }
     }
 
@@ -880,6 +1092,7 @@ impl App {
         let Some(item) = self.items.iter_mut().find(|i| Some(&i.path) == self.selected.as_ref()) else {
             return canvas.say(ui, "Drop or paste files here");
         };
+        let is_rgb = item.before.as_ref().is_some_and(|before| before.preview().sheet().rgb);
         let shown = match &mut item.after {
             Some(after) if with_bleed => &mut after.picture,
             _ => match &mut item.before {
@@ -890,7 +1103,8 @@ impl App {
         let sheet = shown.size();
         let wheel_is_taken = self.logo.is_some() && self.wheel.is_some() && shown_now == Shown::Bleed;
         let spot = canvas.look(ui, &mut self.view, sheet, 16.0, !wheel_is_taken);
-        canvas.marks(ui, spot, Rect::from_min_size(Pos2::ZERO, sheet), " · 300 dpi · CMYK");
+        let about = if is_rgb { " · 300 dpi · RGB" } else { " · 300 dpi · CMYK" };
+        canvas.marks(ui, spot, Rect::from_min_size(Pos2::ZERO, sheet), about);
         let painter = canvas.painter(ui, &mut self.checkers, sheet, spot);
         let path_only = shown_now == Shown::Mask && item.mask.is_some() && behind == Behind::Nothing;
         if !path_only {
@@ -939,6 +1153,16 @@ impl App {
             (self.logo, self.wheel, self.card) = (Some(logo), None, None);
             auto = Some(logo);
         }
+        let mut look_back = None;
+        if let Some(logo) = over.or(self.logo).filter(|_| !self.on_bar)
+            && canvas.pressed(ui, self.settings.before)
+        {
+            match item.is_fixed(logo) {
+                true => look_back = Some((logo, !item.looking_back.contains(&logo))),
+                false => self.message = Some((NOT_FIXED.into(), Instant::now())),
+            }
+            self.logo = Some(logo);
+        }
         let around = |logo: usize| {
             let [left, top, right, bottom] = logos.area(logo).map(|v| v as f32);
             let room = self.wanted / 25.4 * sheet::DPI as f32;
@@ -954,6 +1178,7 @@ impl App {
             look::corners(&frame, around(logo), Stroke::new(2.0, chosen));
             let before = fix_for(&item.fixes, logo);
             let mut after = before;
+            let (back, fixed) = (item.looking_back.contains(&logo), item.is_fixed(logo));
             if let Some((tool, on)) = switch
                 && tool.is_on(&after) != on
             {
@@ -964,36 +1189,59 @@ impl App {
                 tool.turn(&mut after, &mut self.notches);
             }
             let fixing = Self::is_fixing(&self.fixing, &item.path, logo);
-            let found = is_found(&item.fixes, &item.found, logo);
+            let found = item.is_found(logo);
             let after = canvas.bar(ui, |ui| {
                 ui.horizontal(|ui| {
+                    let name = |ui: &mut Ui, key: Hold| {
+                        if matches!(key, Hold::Key(_)) {
+                            ui.label(RichText::new(key.name()).weak());
+                        }
+                    };
                     if auto_button(ui, fixing, found, &self.settings) {
                         auto = Some(logo);
                     }
-                    let key = self.settings.auto;
-                    if matches!(key, Hold::Key(_)) {
-                        ui.label(RichText::new(key.name()).weak());
-                    }
+                    name(ui, self.settings.auto);
+                    ui.add_space(8.0);
+                    ui.add_enabled_ui(fixed, |ui| {
+                        for (text, side) in [("Before", true), ("After", false)] {
+                            let button = choice(ui, text, fixed && back == side);
+                            let button = button.on_hover_text(before_hint(&self.settings));
+                            if button.on_disabled_hover_text("For when something was done to this logo").clicked() {
+                                look_back = Some((logo, side));
+                            }
+                        }
+                    });
+                    name(ui, self.settings.before);
                 });
                 ui.add_space(4.0);
                 fix_controls(ui, after, &self.settings, self.wheel, None)
             });
             self.wheel = self.wheel.filter(|tool| tool.is_on(&after));
             if after != before {
-                set_fix(&mut item.fixes, after);
+                item.change(after);
                 if self.settings.saving.bleed.bleed {
                     item.status.save_again();
                 }
                 ui.ctx().request_repaint();
             }
         }
+        if let Some((logo, back)) = look_back {
+            item.look_back(&[logo], back);
+            ui.ctx().request_repaint();
+        }
         canvas.show_cursor(if over.is_some() { CursorIcon::PointingHand } else { CursorIcon::Grab });
         if let Some(logo) = auto
             && let Some(at) = self.items.iter().position(|item| Some(&item.path) == self.selected.as_ref())
         {
-            self.start_auto_fix(at, logo);
+            self.start_auto_fix(at, &[logo]);
         }
     }
+}
+
+const NOT_FIXED: &str = "Nothing was done to this logo yet";
+
+fn before_hint(settings: &Settings) -> String {
+    format!("Shows it before it was fixed, or after. Or press {} on it", settings.before.name())
 }
 
 impl App {
@@ -1047,6 +1295,7 @@ impl eframe::App for App {
         self.take_news();
         self.make_card();
         self.open_next();
+        self.find_next();
         self.vectors.work();
         let dropped: Vec<PathBuf> =
             ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
@@ -1102,7 +1351,7 @@ impl eframe::App for App {
 
 // ---------------------------------------------------------------------- parts
 
-/// The button that finds the settings for a logo, or undoes that.
+/// The button that finds the settings for logos, or undoes that.
 fn auto_button(ui: &mut Ui, fixing: bool, found: bool, settings: &Settings) -> bool {
     let (text, about) = match () {
         () if fixing => ("Fixing…", "Trying the settings"),
@@ -1177,14 +1426,30 @@ fn stamp(file: &Path) -> Option<Stamp> {
     Some((info.len(), info.modified().ok()?))
 }
 
-/// An open 70 x 50 cm sheet takes about 650 MB, with and without bleed together.
-/// Use at most a quarter of the computer's memory for them.
+/// Memory for an open 70 x 50 cm sheet, with and without bleed together.
+const SHEET: u64 = 650_000_000;
+/// Memory to leave for opening the next file, and for other programs.
+const SPARE: u64 = 1_500_000_000;
+
+/// Use at most a quarter of the computer's memory for open files.
 fn files_that_fit() -> usize {
+    (memory().ullTotalPhys / 4 / SHEET).max(2) as usize
+}
+
+/// How many fit right now next to the other programs, when this many are open.
+fn room_now(open: usize) -> usize {
+    let memory = memory();
+    // Windows can run out of what it may hand out before the memory itself is full.
+    let free = memory.ullAvailPhys.min(memory.ullAvailPageFile);
+    open.max(1).max(open + (free.saturating_sub(SPARE) / SHEET) as usize)
+}
+
+fn memory() -> windows_sys::Win32::System::SystemInformation::MEMORYSTATUSEX {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut memory = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
     // SAFETY: the struct is valid and says how big it is.
     unsafe { GlobalMemoryStatusEx(&mut memory) };
-    (memory.ullTotalPhys / 4 / 650_000_000).max(2) as usize
+    memory
 }
 
 #[cfg(test)]
@@ -1221,11 +1486,14 @@ mod tests {
             logos: None,
             fixes: Vec::new(),
             found: Vec::new(),
+            looking_back: Vec::new(),
             after: Some(After { bleed: DEFAULT_BLEED, fixes: Vec::new(), picture: picture() }),
             mask: None,
             cards: None,
             thumb: None,
             progress: None,
+            loaded: true,
+            batch: 1,
             used: 0,
         });
         app.selected = Some("a.pdf".into());
@@ -1408,6 +1676,9 @@ mod tests {
                 app.take_news();
                 app.make_card();
                 app.open_next();
+                app.find_next();
+                // Only what can be used right away is in the list.
+                assert!(app.in_order().all(|(item, _)| item.loaded));
                 app.show_bad_bar(ui);
                 egui::CentralPanel::default().show(ui, |ui| app.preview(ui));
             });
@@ -1420,7 +1691,7 @@ mod tests {
             let mut quiet = 0;
             while quiet < 5 {
                 frame(app, vec![]);
-                quiet = if app.opening.is_none() && !app.cutting && app.fixing.is_none() { quiet + 1 } else { 0 };
+                quiet = if app.opening.is_none() && !app.cutting && app.fixing.is_none() && app.finding.is_none() { quiet + 1 } else { 0 };
                 assert!(start.elapsed().as_secs() < 60);
             }
         };
@@ -1458,7 +1729,7 @@ mod tests {
         };
         let none = egui::Modifiers::NONE;
         let ctrl = egui::Modifiers { ctrl: true, command: true, ..none };
-        let zoom = |app: &App| app.items[0].cards.as_ref().unwrap()[0].zoom();
+        let zoom = |app: &App| app.items[0].cards.as_ref().unwrap()[0].view.zoom;
         (0..3).for_each(|_| low(&mut app, vec![]));
         let first = app.items[0].cards.as_ref().unwrap()[0].place();
         low(&mut app, vec![Input::PointerMoved(first.center())]);
@@ -1484,17 +1755,32 @@ mod tests {
         settle(&mut app);
 
         // So does the automatic fix, and the same key undoes it.
+        let is_auto = |app: &App, at: usize| {
+            let Item { fixes, found, .. } = &app.items[at];
+            fixes.len() == 1 && found.len() == 1 && found[0].fix == fixes[0]
+        };
         let press = |app: &mut App| {
             frame(app, vec![key(egui::Key::A, true)]);
             frame(app, vec![key(egui::Key::A, false)]);
         };
         let place = app.items[2].cards.as_ref().unwrap()[0].place();
         frame(&mut app, vec![Input::PointerMoved(place.center())]);
+        // It was found already, so it doesn't take any time.
         press(&mut app);
-        assert!(app.fixing.is_some());
+        assert!(app.fixing.is_none() && is_auto(&app, 2));
         settle(&mut app);
-        assert!(app.fixing.is_none() && streaks(&app, 2) < 20, "{:?}", app.items[2].fixes);
-        assert_eq!((app.items[2].fixes.len(), &app.items[2].fixes), (1, &app.items[2].found));
+        assert!(streaks(&app, 2) < 20, "{:?}", app.items[2].fixes);
+        // Another key shows it as it was before, without changing anything.
+        let flip = |app: &mut App| {
+            frame(app, vec![key(egui::Key::B, true)]);
+            frame(app, vec![key(egui::Key::B, false)]);
+        };
+        flip(&mut app);
+        settle(&mut app);
+        assert!(streaks(&app, 2) > 150 && is_auto(&app, 2) && app.items[2].looking_back == [0]);
+        flip(&mut app);
+        frame(&mut app, vec![]);
+        assert!(streaks(&app, 2) < 20 && is_auto(&app, 2) && app.items[2].looking_back.is_empty());
         press(&mut app);
         settle(&mut app);
         assert!(app.items[2].fixes.is_empty() && streaks(&app, 2) > 150);
@@ -1528,7 +1814,7 @@ mod tests {
 
         // The button in its corner shows it in its own file.
         let place = app.items[3].cards.as_ref().unwrap()[0].place();
-        let corner = place.right_top() + vec2(-18.0, 18.0);
+        let corner = place.right_top() + vec2(-30.0, 30.0);
         frame(&mut app, vec![Input::PointerMoved(corner)]);
         frame(&mut app, vec![button(corner, PointerButton::Primary, true)]);
         frame(&mut app, vec![button(corner, PointerButton::Primary, false)]);
@@ -1538,17 +1824,210 @@ mod tests {
         assert!(open(&app)[3] && app.items[3].after.as_ref().unwrap().fixes == app.items[3].fixes);
 
         // On the sheet it works too, instead of what was set by hand.
-        let by_hand = app.items[3].fixes.clone();
+        let by_hand = vec![Fix { logo: 0, clean: 1, even: Some(0.9) }];
+        app.items[3].fixes = by_hand.clone();
+        settle(&mut app);
         frame(&mut app, vec![Input::PointerMoved(egui::pos2(400.0, 800.0))]);
         press(&mut app);
         settle(&mut app);
-        assert_eq!((app.items[3].fixes.len(), &app.items[3].fixes), (1, &app.items[3].found));
+        assert!(is_auto(&app, 3) && app.items[3].fix_before(0) == by_hand[0]);
+        let shown = |app: &App| app.items[3].after.as_ref().unwrap().fixes.clone();
+        assert_eq!(shown(&app), app.items[3].fixes);
+        frame(&mut app, vec![key(egui::Key::B, true)]);
+        frame(&mut app, vec![key(egui::Key::B, false)]);
+        settle(&mut app);
+        assert!(shown(&app) == by_hand && is_auto(&app, 3));
+        // What is saved is the fixed one.
+        assert!(!app.items[3].needs_work(app.wanted) && app.items[3].fixes != by_hand);
         // There is nothing to fix on a good one.
         app.select(files[1].clone());
         settle(&mut app);
-        app.start_auto_fix(1, 0);
+        app.start_auto_fix(1, &[0]);
         settle(&mut app);
         assert!(app.items[1].fixes.is_empty() && app.message.is_some(), "{by_hand:?}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_bar_has_new_files_first_and_the_same_logos_together() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx);
+        app.settings = Settings::default();
+        (app.less_clear, app.room) = (true, 1);
+        let folder = std::env::temp_dir().join(format!("bleed-maker-same-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // Three times the same block, and one that is larger.
+        let files: Vec<PathBuf> = (0..4).map(|n| folder.join(format!("{n}.png"))).collect();
+        let blocks = [(100, 200), (500, 200), (900, 200), (1300, 260)];
+        for file in &files {
+            let image = ::image::RgbaImage::from_fn(1700, 400, |x, y| {
+                let block = blocks.iter().find(|(left, size)| (*left..left + size).contains(&x) && (100..100 + size).contains(&y));
+                let Some((left, size)) = block else { return ::image::Rgba([0; 4]) };
+                let (x, y) = (x - left, y - 100);
+                let edge = x.min(size - 1 - x).min(y).min(size - 1 - y);
+                let leftover = (80..110).contains(&x) && y < 2;
+                ::image::Rgba(if leftover { [60, 0, 0, 255] } else if edge < 10 { [250, 150, 200, 255] } else { [20, 10, 10, 255] })
+            });
+            image.save(file).unwrap();
+        }
+        let frame = |app: &mut App, events: Vec<Input>| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1300.0, 700.0)));
+            let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                app.take_news();
+                app.make_card();
+                app.open_next();
+                app.find_next();
+                app.show_bad_bar(ui);
+                egui::CentralPanel::default().show(ui, |ui| app.preview(ui));
+            });
+        };
+        let settle = |app: &mut App| {
+            let (start, mut quiet) = (Instant::now(), 0);
+            while quiet < 5 {
+                frame(app, vec![]);
+                let busy = app.opening.is_some() || app.cutting || app.fixing.is_some() || app.finding.is_some();
+                quiet = if busy { 0 } else { quiet + 1 };
+                assert!(start.elapsed().as_secs() < 60);
+            }
+        };
+        app.add(files[..2].to_vec());
+        settle(&mut app);
+        // They can be opened again as RGB, also while something is being made.
+        app.settings.saving.keep_rgb = true;
+        app.open_again(&ctx);
+        (0..3).for_each(|_| frame(&mut app, vec![]));
+        app.open_again(&ctx);
+        settle(&mut app);
+        assert!(app.items[0].before.as_ref().unwrap().preview().sheet().rgb && app.items[1].loaded);
+        let cards = app.items[0].cards.as_ref().unwrap();
+        let together: Vec<usize> = cards.iter().map(|card| card.suspects.len()).collect();
+        assert_eq!((together, app.count_cards()), (vec![3, 1], 8));
+        // The closed one is done too.
+        assert!(app.items.iter().all(|item| item.loaded && item.progress.is_none()) && app.items[1].before.is_none());
+
+        // What is done to one of them is done to all.
+        let place = app.items[0].cards.as_ref().unwrap()[0].place();
+        frame(&mut app, vec![Input::PointerMoved(place.center())]);
+        let key = |key, pressed| Input::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        for what in [egui::Key::A, egui::Key::B, egui::Key::A] {
+            frame(&mut app, vec![key(what, true)]);
+            frame(&mut app, vec![key(what, false)]);
+            settle(&mut app);
+            let item = &app.items[0];
+            let counts = (item.fixes.len(), item.found.len(), item.looking_back.len());
+            assert_eq!(counts, match what { egui::Key::B => (3, 3, 3), _ if item.fixes.is_empty() => (0, 0, 0), _ => (3, 3, 0) });
+        }
+        assert!(app.items[0].fixes.is_empty());
+
+        // New files come first, and the list goes there.
+        (app.move_to, app.anchor) = (Some(300.0), None);
+        settle(&mut app);
+        assert_eq!(app.bar_offset, 300.0);
+        app.add(files[2..].to_vec());
+        assert_eq!(app.selected.as_ref(), Some(&files[2]));
+        settle(&mut app);
+        let order: Vec<usize> = app.order().iter().map(|(at, _)| *at).collect();
+        assert_eq!((order, app.bar_offset), (vec![2, 2, 3, 3, 0, 0, 1, 1], 0.0));
+        // Their pictures stay, also far out of view.
+        assert!(app.in_order().all(|(_, card)| !card.pictures.is_empty()));
+
+        // What is in view stays there when something is added above it.
+        (app.items[2].loaded, app.opening) = (false, Some(files[2].clone()));
+        (app.move_to, app.anchor) = (Some(900.0), None);
+        (0..5).for_each(|_| frame(&mut app, vec![]));
+        let anchor = app.anchor.clone().unwrap();
+        let top = |app: &App| {
+            let item = app.items.iter().find(|item| item.path == anchor.0).unwrap();
+            item.cards.as_ref().unwrap().iter().find(|card| card.id() == anchor.1).unwrap().place().top()
+        };
+        let (before, offset) = (top(&app), app.bar_offset);
+        (app.items[2].loaded, app.opening) = (true, None);
+        settle(&mut app);
+        let moved = [before, top(&app), offset, app.bar_offset];
+        assert!((moved[1] - moved[0]).abs() < 1.0 && moved[3] > moved[2] + 100.0, "{anchor:?} {moved:?}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_sliders_stay_in_view_with_a_part_of_the_logo() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx);
+        app.settings = Settings::default();
+        app.less_clear = true;
+        let file = std::env::temp_dir().join(format!("bleed-maker-stay-{}.png", std::process::id()));
+        let image = ::image::RgbaImage::from_fn(700, 700, |x, y| {
+            let edge = x.min(699 - x).min(y).min(699 - y);
+            let leftover = (300..330).contains(&x) && (100..102).contains(&y);
+            ::image::Rgba(match edge {
+                0..100 => [0; 4],
+                _ if leftover => [60, 0, 0, 255],
+                100..110 => [250, 150, 200, 255],
+                _ => [20, 10, 10, 255],
+            })
+        });
+        image.save(&file).unwrap();
+        let frame = |app: &mut App, height: f32, events: Vec<Input>| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1300.0, height)));
+            let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
+            let _ = ctx.run_ui(input, |ui| {
+                app.take_news();
+                app.make_card();
+                app.open_next();
+                app.show_bad_bar(ui);
+            });
+        };
+        app.add(vec![file.clone()]);
+        let start = Instant::now();
+        while app.opening.is_some() || app.cutting || app.count_cards() == 0 {
+            frame(&mut app, 900.0, vec![]);
+            assert!(start.elapsed().as_secs() < 60);
+        }
+        (0..5).for_each(|_| frame(&mut app, 900.0, vec![]));
+        let place = app.items[0].cards.as_ref().unwrap()[0].place();
+        // So low that the picture's last part is out of view: the sliders are at the bottom.
+        let low = place.bottom() - 40.0;
+        let click = |app: &mut App, at: Pos2| {
+            (0..3).for_each(|_| frame(app, low, vec![]));
+            frame(app, low, vec![Input::PointerMoved(at)]);
+            frame(app, low, vec![button(at, PointerButton::Primary, true)]);
+            frame(app, low, vec![button(at, PointerButton::Primary, false)]);
+        };
+        // A click there isn't one on the picture, unless it is switched off.
+        let there = egui::pos2(place.center().x, low - 3.0);
+        click(&mut app, there);
+        assert!(app.focus.is_none());
+        app.settings.bad.follow = false;
+        click(&mut app, there);
+        assert!(app.focus.is_some());
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    #[test]
+    fn one_file_can_be_saved_and_then_taken_off() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx);
+        app.settings = Settings::default();
+        let folder = std::env::temp_dir().join(format!("bleed-maker-one-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let files: Vec<PathBuf> = (0..3).map(|n| folder.join(format!("{n}.png"))).collect();
+        let block = |x: u32, y: u32| ::image::Rgba(if (20..80).contains(&x.max(y)) && x.min(y) > 20 { [9, 9, 9, 255] } else { [0; 4] });
+        files.iter().for_each(|file| ::image::RgbaImage::from_fn(100, 100, block).save(file).unwrap());
+        app.add(files.clone());
+        app.save(|item| item.path == files[1]);
+        let start = Instant::now();
+        while app.saving {
+            app.take_news();
+            assert!(start.elapsed().as_secs() < 60);
+        }
+        let saved = |item: &Item| matches!(&item.status, Status::Saved(made) if made.iter().all(|file| file.exists()));
+        assert_eq!(app.items.iter().map(saved).collect::<Vec<_>>(), [false, true, false]);
+        assert!(app.selected.as_ref() == Some(&files[0]) && app.items[0].status.can_save());
+        // The one on screen stays there, unless it is taken off itself.
+        app.take_off(saved);
+        assert_eq!((app.items.len(), app.selected.as_ref()), (2, Some(&files[0])));
+        app.take_off(|item| item.path == files[0]);
+        assert_eq!((app.items.len(), app.selected.as_ref()), (1, Some(&files[2])));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

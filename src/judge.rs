@@ -11,7 +11,7 @@
 
 use rayon::prelude::*;
 
-use crate::{preview::screen, sheet::Sheet};
+use crate::sheet::Sheet;
 
 /// How far along the outline to look to each side, in pixels: close by, and far
 /// enough for leftovers that are so long that they are most of what is close by.
@@ -76,36 +76,86 @@ pub fn worst(streaks: &[([f32; 2], f32)]) -> (f32, [f32; 2]) {
     (score, sum.map(|sum| sum / all))
 }
 
+/// Colours to compare: one for each edge pixel.
+type Colours = Vec<[f32; 3]>;
+
+/// What there is around one of the edge pixels to look at, whatever its colour.
+struct Spot {
+    me: usize,
+    /// How many pixels of edge it stands for, and how well those can be seen.
+    seen: f32,
+    /// For a speck of dust the edge of the logo it lies beside, and else the edge
+    /// pixels up to some way along the outline.
+    near: Vec<u32>,
+    is_dust: bool,
+}
+
+impl Spot {
+    fn new(sheet: &Sheet, shape: &[bool], places: &[(u32, u32)], beside: &[[u32; 8]], me: usize, (along, step): (usize, u32)) -> Option<Self> {
+        if !is_picked(places[me], step) {
+            return None;
+        }
+        let seen = room(sheet, shape, places[me]) * step as f32;
+        if seen == 0.0 {
+            return None;
+        }
+        let near = follow(beside, me, along);
+        let is_dust = near.len() <= SPECK;
+        let near = if is_dust { beside_dust(places, me, &near)? } else { near };
+        Some(Self { me, seen, near, is_dust })
+    }
+
+    /// How many pixels of streaks it stands for with these colours, if any.
+    fn streak(&self, sheet: &Sheet, shape: &[bool], places: &[(u32, u32)], colours: &Colours, agree: f32) -> Option<(usize, f32)> {
+        let odd = stands_out(colours, self.me, &self.near, if self.is_dust { AGREE } else { agree });
+        let is_streak = odd > 0.0 && (self.is_dust || !is_meant(sheet, shape, places, colours, self.me, &self.near));
+        is_streak.then_some((self.me, odd * self.seen))
+    }
+}
+
+/// How far along the edge to look and every how many pixels, and how much of it has
+/// to agree: for what is close by, and for more of the edge.
+const LOOKS: [((usize, u32), f32); 2] = [((ALONG, STEP), AGREE), ((FAR_ALONG, FAR_STEP), FAR_AGREE)];
+
 /// The edge pixels that stand out from the edge around them, and how many pixels of
 /// edge each stands for: compared with what is close by, and with more of the edge.
 /// `places` is in reading order.
 pub fn streaks(sheet: &Sheet, shape: &[bool], places: &[(u32, u32)], inks: &[[u8; 4]]) -> [Vec<(usize, f32)>; 2] {
-    let colours: Vec<[f32; 3]> = inks.par_iter().map(|&ink| screen(ink)).collect();
-    let beside: Vec<[u32; 8]> = places.par_iter().map(|&place| neighbours(places, place)).collect();
-    let look = |along: usize, step: u32, agree: f32| {
-        (0..places.len())
-            .into_par_iter()
-            .filter(|&me| is_picked(places[me], step))
-            .filter_map(|me| {
-                let seen = room(sheet, shape, places[me]) * step as f32;
-                if seen == 0.0 {
-                    return None;
-                }
-                let near = follow(&beside, me, along);
-                if near.len() <= SPECK {
-                    let odd = is_dust(places, &colours, me, &near);
-                    return (odd > 0.0).then_some((me, odd * seen));
-                }
-                let odd = stands_out(&colours, me, &near, agree);
-                (odd > 0.0 && !is_meant(sheet, shape, places, &colours, me, &near)).then_some((me, odd * seen))
-            })
-            .collect()
-    };
-    [look(ALONG, STEP, AGREE), look(FAR_ALONG, FAR_STEP, FAR_AGREE)]
+    let colours: Colours = inks.par_iter().map(|&ink| sheet.seen(ink)).collect();
+    let beside = all_neighbours(places);
+    LOOKS.map(|(look, agree)| {
+        let spots = (0..places.len()).into_par_iter().filter_map(|me| Spot::new(sheet, shape, places, &beside, me, look));
+        spots.filter_map(|spot| spot.streak(sheet, shape, places, &colours, agree)).collect()
+    })
 }
 
-/// How much a loose speck stands out from the edge of the logo it lies beside.
-fn is_dust(places: &[(u32, u32)], colours: &[[f32; 3]], me: usize, speck: &[u32]) -> f32 {
+/// The edge of one logo, to look for streaks in it many times with other colours.
+/// That is much faster than `streaks`, but takes more memory.
+pub struct Outline([Vec<Spot>; 2]);
+
+impl Outline {
+    /// `own` tells which edge pixels belong to the logo.
+    pub fn new(sheet: &Sheet, shape: &[bool], places: &[(u32, u32)], own: &[bool]) -> Self {
+        let beside = all_neighbours(places);
+        Self(LOOKS.map(|(look, _)| {
+            let own = (0..places.len()).into_par_iter().filter(|&me| own[me]);
+            own.filter_map(|me| Spot::new(sheet, shape, places, &beside, me, look)).collect()
+        }))
+    }
+
+    /// How many pixels of streaks there are with these colours.
+    pub fn streaks(&self, sheet: &Sheet, shape: &[bool], places: &[(u32, u32)], inks: &[[u8; 4]]) -> f32 {
+        let colours: Colours = inks.par_iter().map(|&ink| sheet.seen(ink)).collect();
+        let sums = self.0.iter().zip(LOOKS).map(|(spots, (_, agree))| {
+            let found = spots.par_iter().filter_map(|spot| spot.streak(sheet, shape, places, &colours, agree));
+            found.map(|(_, odd)| odd).collect::<Vec<_>>().iter().sum()
+        });
+        sums.fold(0.0, f32::max)
+    }
+}
+
+/// The edge of the logo that a loose speck lies beside, if there is enough of it.
+fn beside_dust(places: &[(u32, u32)], me: usize, speck: &[u32]) -> Option<Vec<u32>> {
     let (x, y) = places[me];
     let mut near = Vec::new();
     for row in (y.saturating_sub(AROUND)..=y + AROUND).step_by(2) {
@@ -114,7 +164,7 @@ fn is_dust(places: &[(u32, u32)], colours: &[[f32; 3]], me: usize, speck: &[u32]
         near.extend(found.map(|(i, _)| i as u32).filter(|i| !speck.contains(i)));
     }
     // Other specks say nothing.
-    if near.len() < SPECK { 0.0 } else { stands_out(colours, me, &near, AGREE) }
+    (near.len() >= SPECK).then_some(near)
 }
 
 /// How well the bleed from an edge pixel will be seen, from 0 to 1. In a narrow gap
@@ -139,6 +189,10 @@ fn room(sheet: &Sheet, shape: &[bool], (x, y): (u32, u32)) -> f32 {
 }
 
 const NONE: u32 = u32::MAX;
+
+fn all_neighbours(places: &[(u32, u32)]) -> Vec<[u32; 8]> {
+    places.par_iter().map(|&place| neighbours(places, place)).collect()
+}
 
 /// The edge pixels that touch this one.
 fn neighbours(places: &[(u32, u32)], (x, y): (u32, u32)) -> [u32; 8] {
@@ -238,7 +292,7 @@ fn behind(sheet: &Sheet, shape: &[bool], (x, y): (u32, u32), colour: [f32; 3]) -
             if shape[at] {
                 let [c, m, ye, k, _] = sheet.pixels[at];
                 all += 1;
-                same += usize::from(difference(screen([c, m, ye, k]), colour) < ODD);
+                same += usize::from(difference(sheet.seen([c, m, ye, k]), colour) < ODD);
             }
         }
     }

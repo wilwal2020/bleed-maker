@@ -1,4 +1,4 @@
-//! Saves the sheet as a PDF laid out like the ones Photoshop makes: one CMYK
+//! Saves the sheet as a PDF laid out like the ones Photoshop makes: one CMYK or RGB
 //! picture with a transparency mask. The picture is stored without any loss.
 
 use std::{fs::File, io::Write, path::Path};
@@ -7,6 +7,7 @@ use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
 
 use crate::{
+    settings::LineUp,
     sheet::{DPI, Sheet},
     trace::{Point, Segment, Shape},
     vector::Drawing,
@@ -20,9 +21,10 @@ pub fn save_pdf(sheet: &Sheet, to: &Path) -> std::io::Result<()> {
     let (wide, high) = (points(w), points(h));
     let page = format!("q\n{wide:.6} 0 0 {high:.6} 0 0 cm\n/Im0 Do\nQ\n");
     let [inks, opacity] = pictures(sheet, 6);
+    let (name, channels) = colours(sheet);
     let spaces = match sheet.profile {
-        Some(_) => " /ColorSpace << /DefaultCMYK [/ICCBased 8 0 R] >>",
-        None => "",
+        Some(_) => format!(" /ColorSpace << /Default{name} [/ICCBased 8 0 R] >>"),
+        None => String::new(),
     };
     let mut objects = vec![
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
@@ -38,10 +40,15 @@ pub fn save_pdf(sheet: &Sheet, to: &Path) -> std::io::Result<()> {
         format!("<< /Producer {SIGNATURE} >>").into_bytes(),
     ];
     if let Some(profile) = &sheet.profile {
-        objects.push(stream("/N 4", profile));
+        objects.push(stream(&format!("/N {channels}"), profile));
     }
 
     save_objects(&objects, to)
+}
+
+/// What a PDF calls the colours of a sheet, and how many there are.
+fn colours(sheet: &Sheet) -> (&'static str, usize) {
+    if sheet.rgb { ("RGB", 3) } else { ("CMYK", 4) }
 }
 
 fn points(pixels: usize) -> f64 {
@@ -59,7 +66,7 @@ fn zipped(page: &str) -> std::io::Result<Vec<u8>> {
     Ok(stream("/Filter /FlateDecode", &zip.finish()?))
 }
 
-/// The inks of a sheet and its opacity, which is object number `opacity_at`.
+/// The colours of a sheet and its opacity, which is object number `opacity_at`.
 fn pictures(sheet: &Sheet, opacity_at: usize) -> [Vec<u8>; 2] {
     let (w, h) = (sheet.width, sheet.height);
     let picture = |space: &str, channels: usize, extra: &str, data: &[u8]| {
@@ -70,12 +77,16 @@ fn pictures(sheet: &Sheet, opacity_at: usize) -> [Vec<u8>; 2] {
         );
         stream(&head, data)
     };
+    let (name, channels) = colours(sheet);
     let (inks, opacity) = rayon::join(
-        || compress(sheet, 4, |pixel, out| out.copy_from_slice(&pixel[..4])),
+        || match sheet.rgb {
+            true => compress(sheet, 3, |pixel, out| (0..3).for_each(|i| out[i] = 255 - pixel[i])),
+            false => compress(sheet, 4, |pixel, out| out.copy_from_slice(&pixel[..4])),
+        },
         || compress(sheet, 1, |pixel, out| out[0] = pixel[4]),
     );
     [
-        picture("DeviceCMYK", 4, &format!(" /SMask {opacity_at} 0 R"), &inks),
+        picture(&format!("Device{name}"), channels, &format!(" /SMask {opacity_at} 0 R"), &inks),
         picture("DeviceGray", 1, "", &opacity),
     ]
 }
@@ -95,14 +106,14 @@ pub fn save_art(art: Art, to: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Saves the artwork and its mask on one page, as two layers. The mask lies
-/// underneath so that the page looks like the artwork. The artwork is set to
-/// overprint, which keeps the mask whole on the plate of its own spot colour.
-pub fn save_together(art: Art, mask: &[Shape], to: &Path) -> std::io::Result<()> {
-    save_layers(art, Some(mask), to)
+/// Saves the artwork and its mask on one page, as two layers. The mask lies on
+/// top. It is set to overprint, so it only ends up on the plate of its own spot
+/// colour, and the artwork below stays whole on the others.
+pub fn save_together(art: Art, mask: &[Shape], line_up: LineUp, to: &Path) -> std::io::Result<()> {
+    save_layers(art, Some((mask, line_up)), to)
 }
 
-fn save_layers(art: Art, mask: Option<&[Shape]>, to: &Path) -> std::io::Result<()> {
+fn save_layers(art: Art, mask: Option<(&[Shape], LineUp)>, to: &Path) -> std::io::Result<()> {
     let (w, h) = match art {
         Art::Picture(sheet) => (sheet.width, sheet.height),
         Art::Vector(drawing) => (drawing.width, drawing.height),
@@ -111,13 +122,13 @@ fn save_layers(art: Art, mask: Option<&[Shape]>, to: &Path) -> std::io::Result<(
     let (mut page, mut spaces, mut extra) = (String::new(), String::new(), String::new());
     // The first seven have a fixed number, and are filled in at the end.
     let mut objects: Vec<Vec<u8>> = vec![Vec::new(); 7];
-    let mut root = String::new();
+    let (mut root, mut on_top) = (String::new(), String::new());
     let mut add = |object: Vec<u8>| {
         objects.push(object);
         objects.len()
     };
-    if let Some(mask) = mask {
-        let [below, above] = ["Mask", "Artwork"].map(|name| add(format!("<< /Type /OCG /Name ({name}) >>").into_bytes()));
+    if let Some((mask, line_up)) = mask {
+        let [below, above] = ["Artwork", "Mask"].map(|name| add(format!("<< /Type /OCG /Name ({name}) >>").into_bytes()));
         root = format!(" /Version /1.5 /OCProperties << /OCGs [{below} 0 R {above} 0 R] /D << /Order [{above} 0 R {below} 0 R] /ON [{below} 0 R {above} 0 R] >> >>");
         let tint = add(spot_tint().into_bytes());
         let apart = add(b"<< /Type /ExtGState /OP false /op false /OPM 0 >>".to_vec());
@@ -126,8 +137,9 @@ fn save_layers(art: Art, mask: Option<&[Shape]>, to: &Path) -> std::io::Result<(
         extra = format!(
             " /ExtGState << /op0 {apart} 0 R /op1 {over} 0 R >> /Properties << /MC0 {below} 0 R /MC1 {above} 0 R >>"
         );
-        page += &format!("/OC /MC0 BDC\nq\n/op0 gs\n/{SPOT} cs 1.000000 scn\n{}f*\nQ\nEMC\n", path(mask, high));
-        page += "/OC /MC1 BDC\nq\n/op1 gs\n";
+        page += "/OC /MC0 BDC\nq\n/op0 gs\n";
+        let [frame, path, dots] = [frame(line_up, wide, high), path(mask, high), dots(line_up, wide, high)];
+        on_top = format!("Q\nEMC\n/OC /MC1 BDC\nq\n{frame}/op1 gs\n/{SPOT} cs 1.000000 scn\n{path}{dots}f*\nQ\nEMC\n");
     }
     match art {
         Art::Picture(sheet) => {
@@ -138,8 +150,9 @@ fn save_layers(art: Art, mask: Option<&[Shape]>, to: &Path) -> std::io::Result<(
             let inks = add(inks);
             extra += &format!(" /XObject << /Im0 {inks} 0 R >>");
             if let Some(profile) = &sheet.profile {
-                let profile = add(stream("/N 4", profile));
-                spaces += &format!(" /DefaultCMYK [/ICCBased {profile} 0 R]");
+                let (name, channels) = colours(sheet);
+                let profile = add(stream(&format!("/N {channels}"), profile));
+                spaces += &format!(" /Default{name} [/ICCBased {profile} 0 R]");
             }
             objects[opacity_at - 1] = opacity;
         }
@@ -150,9 +163,7 @@ fn save_layers(art: Art, mask: Option<&[Shape]>, to: &Path) -> std::io::Result<(
             }
         }
     }
-    if mask.is_some() {
-        page += "Q\nEMC\n";
-    }
+    page += &on_top;
     let fixed = [
         format!("<< /Type /Catalog /Pages 2 0 R{root} >>"),
         "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
@@ -184,6 +195,27 @@ fn path(shapes: &[Shape], high: f64) -> String {
         page += "h\n";
     }
     page
+}
+
+/// Width of the dots in the corners, in points: 0.05 mm.
+const DOT: f64 = 0.14;
+
+/// A tiny square in the top left and the bottom right corner, to go with the path of a
+/// mask. Together they make it exactly as large as the page.
+fn dots(line_up: LineUp, wide: f64, high: f64) -> String {
+    if !line_up.dots {
+        return String::new();
+    }
+    let square = |left: f64, right: f64, bottom: f64, top: f64| {
+        format!("{left:.6} {bottom:.6} m\n{right:.6} {bottom:.6} l\n{right:.6} {top:.6} l\n{left:.6} {top:.6} l\nh\n")
+    };
+    square(0.0, DOT, high - DOT, high) + &square(wide - DOT, wide, 0.0, DOT)
+}
+
+/// What comes before a mask to put it in a frame of the size of the page, as a clipping
+/// path. Nothing of the mask is outside that.
+fn frame(line_up: LineUp, wide: f64, high: f64) -> String {
+    if line_up.frame { format!("0 0 {wide:.6} {high:.6} re\nW n\n") } else { String::new() }
 }
 
 /// Puts the parts of a PDF together and saves it. The first part is the root
@@ -232,15 +264,30 @@ fn spot_tint() -> String {
 
 /// Saves the mask the way the print machine wants it: only a path, filled with
 /// the spot colour.
-pub fn save_mask(shapes: &[Shape], width: usize, height: usize, to: &Path) -> std::io::Result<()> {
+pub fn save_mask(
+    shapes: &[Shape],
+    line_up: LineUp,
+    (width, height): (usize, usize),
+    to: &Path,
+) -> std::io::Result<()> {
     let (wide, high) = (points(width), points(height));
-    let page = path(shapes, high);
-    let page = zipped(&format!("/Layer /MC0 BDC\n/op0 gs\n/{SPOT} cs 1.000000 scn\n{page}f*\nEMC\n"))?;
+    let page = path(shapes, high) + &dots(line_up, wide, high);
+    let page = format!("/op0 gs\n/{SPOT} cs 1.000000 scn\n{page}f*\n");
+    let page = match line_up.frame {
+        true => format!("q\n{}{page}Q\n", frame(line_up, wide, high)),
+        false => page,
+    };
+    let page = zipped(&format!("/Layer /MC0 BDC\n{page}EMC\n"))?;
+    // For programs that ask for the size of what is on the page.
+    let boxes = match line_up.frame {
+        true => ["CropBox", "TrimBox", "ArtBox"].map(|name| format!("/{name} [0 0 {wide:.6} {high:.6}] ")).concat(),
+        false => String::new(),
+    };
     let objects = [
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),
         format!(
-            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {wide:.6} {high:.6}] \
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {wide:.6} {high:.6}] {boxes}\
              /Resources 4 0 R /Contents 5 0 R >>"
         ),
         format!(
@@ -329,18 +376,55 @@ mod tests {
     use crate::read::read_sheet;
 
     #[test]
-    fn a_saved_sheet_reads_back_exactly() {
-        let mut sheet = Sheet::new(301, 200);
-        for (i, p) in sheet.pixels.iter_mut().enumerate() {
-            let v = (i * 7919 % 251) as u8;
-            *p = if i % 3 == 0 { [0; 5] } else { [v, 255 - v, v / 2, 9, 255] };
-        }
-        sheet.profile = Some(vec![1, 2, 3]);
-        let file = std::env::temp_dir().join(format!("bleed-maker-{}.pdf", std::process::id()));
-        save_pdf(&sheet, &file).unwrap();
-        let back = read_sheet(&file).unwrap();
+    fn a_mask_can_reach_the_corners_of_the_page() {
+        let shape = Shape { start: [100.0, 100.0], segments: vec![Segment::Line([200.0, 100.0]), Segment::Line([200.0, 200.0])] };
+        let file = std::env::temp_dir().join(format!("bleed-maker-mask-{}.pdf", std::process::id()));
+        // Every corner of every path, on a page of 144 x 72 points.
+        let made = |dots, frame| {
+            save_mask(std::slice::from_ref(&shape), LineUp { dots, frame }, (600, 300), &file).unwrap();
+            let pdf = std::fs::read(&file).unwrap();
+            let start = pdf.windows(14).position(|w| w == b"/FlateDecode /").expect("a page") + 14;
+            let start = start + pdf[start..].windows(7).position(|w| w == b"stream\n").unwrap() + 7;
+            let mut page = String::new();
+            std::io::Read::read_to_string(&mut flate2::read::ZlibDecoder::new(&pdf[start..]), &mut page).unwrap();
+            (page, String::from_utf8_lossy(&pdf[..start]).into_owned())
+        };
+        let reach = |page: &str| {
+            let numbers = |line: &str| line.split(' ').filter_map(|v| v.parse::<f64>().ok()).collect::<Vec<_>>();
+            let places = page.lines().filter(|l| l.ends_with(" m") || l.ends_with(" l")).map(numbers);
+            places.fold([f64::MAX, f64::MAX, 0.0, 0.0], |r, p| [r[0].min(p[0]), r[1].min(p[1]), r[2].max(p[0]), r[3].max(p[1])])
+        };
+        let (plain, _) = made(false, false);
+        assert_eq!(reach(&plain), [24.0, 24.0, 48.0, 48.0]);
+        assert!(!plain.contains("W n"));
+        let (dots, _) = made(true, false);
+        assert_eq!(reach(&dots), [0.0, 0.0, 144.0, 72.0]);
+        // All in one path, and nothing else is different.
+        assert!(dots.matches("f*").count() == 1 && dots.starts_with(plain.split("f*").next().unwrap()));
+        let (frame, head) = made(false, true);
+        assert_eq!(reach(&frame), reach(&plain));
+        assert!(frame.contains("q\n0 0 144.000000 72.000000 re\nW n\n") && frame.contains("Q\n") && head.contains("/ArtBox [0 0 144"));
         std::fs::remove_file(&file).unwrap();
-        assert_eq!((back.width, back.height, &back.profile), (301, 200, &sheet.profile));
-        assert!(back.pixels == sheet.pixels);
+    }
+
+    #[test]
+    fn a_saved_sheet_reads_back_exactly() {
+        for rgb in [false, true] {
+            let mut sheet = Sheet::new(301, 200);
+            for (i, p) in sheet.pixels.iter_mut().enumerate() {
+                let v = (i * 7919 % 251) as u8;
+                *p = if i % 3 == 0 { [0; 5] } else { [v, 255 - v, v / 2, if rgb { 0 } else { 9 }, 255] };
+            }
+            (sheet.rgb, sheet.profile) = (rgb, Some(vec![1, 2, 3]));
+            let file = std::env::temp_dir().join(format!("bleed-maker-{rgb}-{}.pdf", std::process::id()));
+            save_pdf(&sheet, &file).unwrap();
+            let back = read_sheet(&file, true).unwrap();
+            assert_eq!((back.width, back.height, back.rgb, &back.profile), (301, 200, rgb, &sheet.profile));
+            assert!(back.pixels == sheet.pixels);
+            // Unless inks are wanted.
+            let inks = read_sheet(&file, false).unwrap();
+            assert!(!inks.rgb && (inks.pixels == sheet.pixels) != rgb);
+            std::fs::remove_file(&file).unwrap();
+        }
     }
 }

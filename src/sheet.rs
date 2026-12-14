@@ -1,10 +1,14 @@
 //! The whole print sheet as pixels.
 
+use crate::preview::screen;
+
 /// Every sheet is worked on at this resolution, the same as Photoshop saves.
 pub const DPI: f64 = 300.0;
 
 /// Cyan, magenta, yellow, black and opacity. The inks are not scaled by the
 /// opacity, so a half see-through pink pixel still holds the full pink.
+/// On an RGB sheet the first three are how much red, green and blue is missing,
+/// and the black isn't used. So no ink is white there too, and mixing is the same.
 pub type Pixel = [u8; 5];
 
 #[derive(Clone)]
@@ -16,13 +20,37 @@ pub struct Sheet {
     pub marks: Vec<(usize, Pixel)>,
     /// What was under each mark, while the marks are painted on.
     pub under_marks: Vec<Pixel>,
+    /// Whether its colours are red, green and blue, and stay that way.
+    pub rgb: bool,
     /// Colour profile to pass on to the finished file, if there was one.
     pub profile: Option<Vec<u8>>,
 }
 
 impl Sheet {
     pub fn new(width: usize, height: usize) -> Self {
-        Self { width, height, pixels: vec![[0; 5]; width * height], marks: Vec::new(), under_marks: Vec::new(), profile: None }
+        let pixels = vec![[0; 5]; width * height];
+        Self { width, height, pixels, marks: Vec::new(), under_marks: Vec::new(), rgb: false, profile: None }
+    }
+
+    /// An empty one for a part of this sheet, with the same kind of colours.
+    pub fn part(&self, width: usize, height: usize) -> Self {
+        Self { rgb: self.rgb, ..Self::new(width, height) }
+    }
+
+    /// How a colour on this sheet looks on screen.
+    pub fn seen(&self, ink: [u8; 4]) -> [f32; 3] {
+        if self.rgb { std::array::from_fn(|i| 255.0 - f32::from(ink[i])) } else { screen(ink) }
+    }
+
+    /// Red, green and blue of a pixel already multiplied by the opacity, and the opacity.
+    pub fn visible(&self, at: usize) -> [u8; 4] {
+        let [c, m, y, k, opacity] = self.pixels[at];
+        if opacity == 0 {
+            return [0; 4];
+        }
+        let part = f32::from(opacity) / 255.0;
+        let [r, g, b] = self.seen([c, m, y, k]).map(|v| (v * part + 0.5) as u8);
+        [r, g, b, opacity]
     }
 }
 

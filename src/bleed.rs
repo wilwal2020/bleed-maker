@@ -164,6 +164,8 @@ pub struct Patch {
     pub width: usize,
     /// Empty where the sheet stays the same.
     pub pixels: Vec<Option<Pixel>>,
+    /// The kind of colours, like that of the sheet.
+    pub rgb: bool,
 }
 
 impl Patch {
@@ -173,6 +175,7 @@ impl Patch {
         let (left, top) = (area[0].max(self.left), area[1].max(self.top));
         let (right, bottom) = (self.left + self.width, self.top + self.pixels.len() / self.width);
         let mut sheet = Sheet::new(area[2].min(right) - left, area[3].min(bottom) - top);
+        sheet.rgb = self.rgb;
         for (y, row) in sheet.pixels.chunks_mut(sheet.width).enumerate() {
             let from = (top - self.top + y) * self.width + left - self.left;
             for (pixel, own) in row.iter_mut().zip(&self.pixels[from..]) {
@@ -194,7 +197,7 @@ pub fn change_bleed(sheet: &Sheet, corner: [usize; 2], width: f32, logos: &Logos
     let own = extend(&mut part, width, [left, top], logos, &[fix], Some(fix.logo));
     paint_marks(&mut part);
     let pixels = part.pixels.iter().zip(own).map(|(&pixel, own)| own.then_some(pixel)).collect();
-    Patch { left, top, width: part.width, pixels }
+    Patch { left, top, width: part.width, pixels, rgb: part.rgb }
 }
 
 /// A copy of an area with this much room around it, and where it starts.
@@ -203,7 +206,7 @@ pub fn cut(sheet: &Sheet, corner: [usize; 2], area: [usize; 4], room: usize) -> 
     let end = |i: usize, size: usize| (area[i + 2] + room).min(corner[i] + size);
     let (left, right) = (start(0) - corner[0], end(0, sheet.width) - corner[0]);
     let (top, bottom) = (start(1) - corner[1], end(1, sheet.height) - corner[1]);
-    let mut part = Sheet::new(right - left, bottom - top);
+    let mut part = sheet.part(right - left, bottom - top);
     for (y, row) in part.pixels.chunks_mut(right - left).enumerate() {
         row.copy_from_slice(&sheet.pixels[(top + y) * sheet.width + left..][..right - left]);
     }
@@ -223,6 +226,7 @@ pub struct Packed {
     corner: [usize; 2],
     size: [usize; 2],
     pixels: Vec<u8>,
+    rgb: bool,
 }
 
 impl Packed {
@@ -233,12 +237,13 @@ impl Packed {
         zip.write_all(part.pixels.as_flattened()).expect("memory can be written to");
         let mut pixels = zip.finish().expect("memory can be written to");
         pixels.shrink_to_fit();
-        Self { corner, size: [part.width, part.height], pixels }
+        Self { corner, size: [part.width, part.height], pixels, rgb: part.rgb }
     }
 
     /// The part of the sheet, and where it starts.
     pub fn open(&self) -> ([usize; 2], Sheet) {
         let mut sheet = Sheet::new(self.size[0], self.size[1]);
+        sheet.rgb = self.rgb;
         let read = ZlibDecoder::new(&self.pixels[..]).read_exact(sheet.pixels.as_flattened_mut());
         read.expect("it was packed here");
         (self.corner, sheet)

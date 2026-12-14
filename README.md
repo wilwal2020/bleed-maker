@@ -26,7 +26,8 @@
 ## What it does
 
 **Add bleed.** Drop in PDFs or images and press **Save**. Each one gets a file with bleed and a file
-with the mask path, or both in one PDF. The bleed carries the colour of the artwork's own edge
+with the mask path, or both in one PDF with the mask as a layer on top. Right-click a file in the list
+to save only that one. The bleed carries the colour of the artwork's own edge
 outwards. Registration marks get none.
 
 **Fix one logo.** Click a logo on the sheet, or point at it and press a key:
@@ -36,12 +37,15 @@ outwards. Registration marks get none.
   of the bleed, and changes as little else as it can. The same key undoes it.
 
 After C or S, the mouse wheel moves the slider. Escape gives the wheel back to zooming, and
-the same key again turns the fix off.
+the same key again turns the fix off. **Before and after** (B) shows the logo as it was before it was
+fixed, and back.
 
 **Find bad bleed.** The bar on the right shows the logos that have streaks in their bleed, from every
 file. They come from a few leftover pixels on the edge, and each logo has its own sliders to fix it.
 The mouse wheel scrolls the list. Click a logo to zoom it with the wheel instead, and drag to move it
 around. The button in its corner shows it on its sheet. Drag the side of the bar to make it wider.
+Files that were added last come first. A logo that is on a sheet more than once is listed once, and
+what you do to it there is done to all of them.
 
 **Image to vector.** Choose how many colours, make some of them see-through, add bleed, and save it as
 shapes or as an image.
@@ -51,7 +55,10 @@ shapes or as an image.
 - Opens PDF, PNG, JPG, TIFF, WebP, BMP and GIF. You can also paste an image with Ctrl+V.
 - Files are saved beside the original, which is never changed. The folder and the names can be
   changed under **Settings**.
-- Sheets are worked on at 300 pixels per inch, and RGB images are converted to FOGRA39 inks.
+- The mask can get tiny dots in two corners, an empty frame, or both, so that it is as large as the
+  artwork and easy to line up. Choose that under **Settings**.
+- Sheets are worked on at 300 pixels per inch. RGB artwork is converted to FOGRA39 inks, or keeps its
+  own colours if you choose **Keep as RGB** under **Settings**.
 - Everything happens on your own computer. Nothing is uploaded.
 - The slider at the top changes how bright the see-through background is. It is never saved in a file.
 - Choose between twelve colour themes under **Settings**, or make your own.

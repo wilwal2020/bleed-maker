@@ -50,10 +50,11 @@ enum Action {
     Clean,
     Smooth,
     Auto,
+    Before,
 }
 
 impl Action {
-    const ALL: [Self; 5] = [Self::Original, Self::Path, Self::Clean, Self::Smooth, Self::Auto];
+    const ALL: [Self; 6] = [Self::Original, Self::Path, Self::Clean, Self::Smooth, Self::Auto, Self::Before];
 
     fn name(self) -> &'static str {
         match self {
@@ -62,6 +63,7 @@ impl Action {
             Self::Clean => "Clean edge",
             Self::Smooth => "Smooth bleed",
             Self::Auto => "Auto fix",
+            Self::Before => "Before and after",
         }
     }
 
@@ -72,6 +74,7 @@ impl Action {
             Self::Clean => &mut settings.clean,
             Self::Smooth => &mut settings.smooth,
             Self::Auto => &mut settings.auto,
+            Self::Before => &mut settings.before,
         }
     }
 }
@@ -128,6 +131,17 @@ impl Page {
             }
             self.folder(ui, settings);
             self.names(ui, settings, artwork);
+            heading(ui, "Colours of RGB artwork");
+            for (keep, name) in [(false, "Change to CMYK"), (true, "Keep as RGB")] {
+                ui.radio_value(&mut settings.saving.keep_rgb, keep, name);
+            }
+            let about = "For images and PDFs that you add bleed to. Artwork that is CMYK always stays CMYK.";
+            ui.add(Label::new(RichText::new(about).weak()).wrap());
+            line_up(ui, settings);
+            heading(ui, "Bad bleed list");
+            look::tick(ui, &mut settings.bad.follow, "Keep the buttons and sliders in view");
+            let about = "They move along while a part of the logo is on the screen, so that you don't have to scroll to them.";
+            ui.add(Label::new(RichText::new(about).weak()).wrap());
             self.keys(ui, settings);
             heading(ui, "Behind the mask path");
             ui.horizontal(|ui| {
@@ -342,7 +356,8 @@ impl Page {
             });
         }
         ui.add_space(6.0);
-        ui.label(RichText::new("After the first two, the mouse wheel moves the slider.").weak());
+        let about = "After the first two, the mouse wheel moves the slider. The last one shows a logo as it was before it was fixed, and after.";
+        ui.add(Label::new(RichText::new(about).weak()).wrap());
         let mut standard = Settings::default();
         let changed = Action::ALL.iter().any(|action| action.key(settings) != action.key(&mut standard));
         if changed && ui.button("Use the standard keys").clicked() {
@@ -383,6 +398,18 @@ impl Page {
             }
         }
     }
+}
+
+/// How to line up the mask with the artwork.
+fn line_up(ui: &mut Ui, settings: &mut Settings) {
+    heading(ui, "Lining up the mask with the artwork");
+    let line_up = &mut settings.saving.line_up;
+    look::tick(ui, &mut line_up.dots, "Tiny dots in two corners");
+    look::tick(ui, &mut line_up.frame, "An empty frame around it, as large as the artwork");
+    let about = "Both make the mask as large as the artwork, so that they fit when you line up their edges. \
+                 The mask itself stays the same. The dots are 0.05 mm and work in any program. The frame adds \
+                 nothing that can be seen, but some programs may not count it.";
+    ui.add(Label::new(RichText::new(about).weak()).wrap());
 }
 
 /// Themes to choose from, with small pictures.

@@ -39,6 +39,8 @@ pub struct Opened {
     pub inks: bool,
     /// Pixels per inch on paper.
     pub dpi: f64,
+    /// The colour profile that goes with red, green and blue.
+    pub profile: Option<Vec<u8>>,
 }
 
 pub fn open(file: &Path) -> Result<Opened, String> {
@@ -55,6 +57,9 @@ pub fn open(file: &Path) -> Result<Opened, String> {
     let mut decoder = reader.into_decoder().map_err(|e| failed(e.to_string()))?;
     let turn = decoder.orientation().unwrap_or(Orientation::NoTransforms);
 
+    let is_rgb = |profile: &Vec<u8>| profile.get(16..20) == Some(b"RGB ");
+    let profile = decoder.icc_profile().ok().flatten().filter(is_rgb);
+
     // Images with inks keep exactly those.
     let inks = match format {
         Some(image::ImageFormat::Jpeg) => jpeg_inks(&bytes),
@@ -68,7 +73,7 @@ pub fn open(file: &Path) -> Result<Opened, String> {
         None => DynamicImage::from_decoder(decoder).map_err(|e| failed(e.to_string()))?,
     };
     picture.apply_orientation(turn);
-    Ok(Opened { pixels: picture.into_rgba8(), inks: is_inks, dpi: real_dpi(dpi(&bytes)) })
+    Ok(Opened { pixels: picture.into_rgba8(), inks: is_inks, dpi: real_dpi(dpi(&bytes)), profile })
 }
 
 fn jpeg_inks(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -188,8 +193,10 @@ impl Opened {
         self.pixels
     }
 
-    /// The image as inks, at the size it is on paper.
-    pub fn to_sheet(self) -> Sheet {
+    /// The image as inks, at the size it is on paper. Or with its own red, green and
+    /// blue, if it has those.
+    pub fn to_sheet(self, keep_rgb: bool) -> Sheet {
+        let rgb = keep_rgb && !self.inks;
         let times = DPI / self.dpi;
         let (w, h) = self.pixels.dimensions();
         let new = |size: u32| ((f64::from(size) * times).round() as u32).max(1);
@@ -207,6 +214,7 @@ impl Opened {
             });
         let room = if close { room } else { 0 };
         let mut sheet = Sheet::new(w + 2 * room, h + 2 * room);
+        (sheet.rgb, sheet.profile) = (rgb, self.profile.filter(|_| rgb));
         let wide = sheet.width;
         let (pixels, _) = picture.as_raw().as_chunks::<4>();
         let rows = sheet.pixels.par_chunks_mut(wide).skip(room).zip(pixels.par_chunks(w));
@@ -217,6 +225,8 @@ impl Opened {
                 let [r, g, b, opacity] = pixel;
                 if self.inks {
                     *out = [r, g, b, opacity, 255];
+                } else if rgb && opacity > 0 {
+                    *out = [255 - r, 255 - g, 255 - b, 0, opacity];
                 } else if opacity > 0 {
                     if last.0 != [r, g, b] {
                         last = ([r, g, b], ink_from_rgb([r, g, b].map(|v| f32::from(v) / 255.0)));
@@ -275,13 +285,21 @@ mod tests {
                 image::Rgba(if inside { [200, 0, 0, 255] } else { [9, 9, 9, 0] })
             })
         };
-        let sheet = Opened { pixels: picture(80), inks: false, dpi: DPI }.to_sheet();
+        let image = |pixels, inks, dpi| Opened { pixels, inks, dpi, profile: Some(vec![1]) };
+        let sheet = image(picture(80), false, DPI).to_sheet(false);
+        assert!(!sheet.rgb && sheet.profile.is_none());
         assert_eq!((sheet.width, sheet.height), (400, 300));
         assert_eq!(sheet.pixels[0], [0; 5]);
         let red = sheet.pixels[150 * 400 + 200];
         assert!(red[0] < 80 && red[1] > 220 && red[2] > 200 && red[4] == 255, "{red:?}");
 
-        let sheet = Opened { pixels: picture(0), inks: false, dpi: 600.0 }.to_sheet();
+        // With its own colours.
+        let own = image(picture(80), false, DPI).to_sheet(true);
+        assert!(own.rgb && own.profile.is_some());
+        assert_eq!((own.pixels[0], own.pixels[150 * 400 + 200]), ([0; 5], [55, 255, 255, 0, 255]));
+        assert_eq!(own.visible(150 * 400 + 200), [200, 0, 0, 255]);
+
+        let sheet = image(picture(0), false, 600.0).to_sheet(false);
         let room = (sheet.width - 200) / 2;
         assert!(room >= 60 && sheet.height == 150 + 2 * room);
         let row = &sheet.pixels[sheet.height / 2 * sheet.width..][..sheet.width];
@@ -289,7 +307,8 @@ mod tests {
 
         // Inks stay exactly as they are.
         let inks = RgbaImage::from_pixel(50, 50, image::Rgba([1, 2, 3, 4]));
-        let sheet = Opened { pixels: inks, inks: true, dpi: DPI }.to_sheet();
+        let sheet = image(inks, true, DPI).to_sheet(true);
+        assert!(!sheet.rgb && sheet.profile.is_none());
         assert_eq!(sheet.pixels[sheet.pixels.len() / 2 + sheet.width / 2], [1, 2, 3, 4, 255]);
     }
 }

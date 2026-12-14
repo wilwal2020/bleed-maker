@@ -19,7 +19,7 @@ use crate::{
     look::{self, choices as choose_one, number, slide},
     parts::{
         Canvas, Checkers, Footer, Picked, Progress, Row, Status, View, WHOLE_SHEET, bleed_field, choose_files, hint, list,
-        list_header, millimetres, status_line, view_buttons, warning_colour,
+        Clearing, add_buttons, list_header, millimetres, status_line, view_buttons, warning_colour,
     },
     picture::{Picture, draw_path},
     preview::{Photo, screen},
@@ -126,6 +126,8 @@ impl VectorMode {
 
     pub fn add(&mut self, files: Vec<PathBuf>) {
         self.clearing = false;
+        // The first new one is shown.
+        let new = files.iter().find(|path| is_image(path) || is_pdf(path)).cloned();
         for path in files {
             let status = match is_image(&path) || is_pdf(&path) {
                 true => Status::Waiting,
@@ -149,10 +151,9 @@ impl VectorMode {
                 None => self.items.push(item),
             }
         }
-        if self.selected.is_none()
-            && let Some(first) = self.items.iter().find(|i| !matches!(i.status, Status::Unreadable(_)))
-        {
-            self.select(first.path.clone());
+        let first = || self.items.iter().find(|i| !matches!(i.status, Status::Unreadable(_))).map(|i| i.path.clone());
+        if let Some(path) = new.or_else(|| self.selected.is_none().then(first).flatten()) {
+            self.select(path);
         }
     }
 
@@ -293,8 +294,17 @@ impl VectorMode {
         }
     }
 
-    fn save(&mut self, settings: &Settings) {
-        let files = self.items.iter().filter(|item| item.status.can_save()).map(|item| {
+    /// Takes these off the list.
+    fn take_off(&mut self, which: impl Fn(&Item) -> bool) {
+        self.items.retain(|item| !which(item));
+        if !self.items.iter().any(|item| Some(&item.path) == self.selected.as_ref()) {
+            self.selected = None;
+            self.add(Vec::new());
+        }
+    }
+
+    fn save(&mut self, settings: &Settings, which: impl Fn(&Item) -> bool) {
+        let files = self.items.iter().filter(|item| which(item)).map(|item| {
             let fits = item.result.as_ref().is_some_and(|result| Some(&result.choices) == item.choices.as_ref());
             ToSave {
                 file: item.path.clone(),
@@ -318,12 +328,20 @@ impl VectorMode {
 
     /// The list of images and what to save.
     pub fn side(&mut self, ui: &mut Ui, settings: &mut Settings) -> Wishes {
+        let [add, paste] = add_buttons(ui);
+        if add {
+            self.choose();
+        }
         bleed_field(ui, &mut self.bleed, !self.saving);
         ui.add_space(8.0);
         look::divider(ui);
-        if list_header(ui, self.items.len(), &mut self.clearing, self.saving) {
-            self.items.clear();
-            (self.selected, self.clearing, self.view) = (None, false, WHOLE_SHEET);
+        match list_header(ui, self.items.iter().map(|item| &item.status), &mut self.clearing, self.saving) {
+            Some(Clearing::All) => {
+                self.items.clear();
+                (self.selected, self.clearing, self.view) = (None, false, WHOLE_SHEET);
+            }
+            Some(Clearing::Saved) => self.take_off(|item| matches!(item.status, Status::Saved(_))),
+            None => {}
         }
 
         let saved = self.items.iter().rev().find_map(|i| match &i.status {
@@ -338,6 +356,7 @@ impl VectorMode {
             saved: saved.as_deref(),
         };
         let room = (ui.available_height() - footer.height()).max(60.0);
+        let mut save_only = None;
         let rows = self.items.iter().map(|item| Row {
             path: &item.path,
             status: &item.status,
@@ -346,28 +365,23 @@ impl VectorMode {
             ready: item.ready(),
             thumb: item.thumb.as_ref(),
         });
-        match list(ui, room, settings.backdrop, rows) {
+        let can_save = !self.saving && footer.output.any();
+        match list(ui, room, settings.backdrop, can_save, rows) {
             Some(Picked::Select(path)) => self.select(path),
-            Some(Picked::Remove(path)) if !self.saving => {
-                self.items.retain(|item| item.path != path);
-                if self.selected.as_ref() == Some(&path) {
-                    self.selected = None;
-                    self.add(Vec::new());
-                }
-            }
+            Some(Picked::Save(path)) => save_only = Some(path),
+            Some(Picked::Remove(path)) if !self.saving => self.take_off(|item| item.path == path),
             _ => {}
         }
         let pressed = footer.show(ui);
-        if pressed.add {
-            self.choose();
-        }
         if pressed.again {
             self.save_again();
         }
-        if pressed.save {
-            self.save(settings);
+        if let Some(path) = save_only {
+            self.save(settings, |item| item.path == path);
+        } else if pressed.save {
+            self.save(settings, |item| item.status.can_save());
         }
-        Wishes { keep_settings: pressed.changed, paste: pressed.paste }
+        Wishes { keep_settings: pressed.changed, paste }
     }
 
     /// The colours and sizes of the image on screen.

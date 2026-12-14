@@ -3,6 +3,7 @@
 use std::{
     collections::HashMap,
     io::{Read, Seek, SeekFrom},
+    panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -15,7 +16,7 @@ use rayon::prelude::*;
 
 use crate::{
     auto::auto_fix,
-    bleed::{Fix, Packed, Patch, add_bleed, change_bleed, find_bad, lift_marks, paint_marks},
+    bleed::{Fix, Packed, Patch, add_bleed, change_bleed, cut, find_bad, lift_marks, paint_marks},
     image_file,
     judge::Bad,
     logos::Logos,
@@ -23,9 +24,10 @@ use crate::{
     read::read_sheet,
     settings::{Output, Saving, WIDEST},
     sheet::{DPI, Sheet},
-    trace::{Shape, trace},
-    write::{self, Art},
     thumb::Thumb,
+    trace::{Shape, trace},
+    twins::twins,
+    write::{self, Art},
 };
 
 /// The outline of the artwork as a path.
@@ -41,33 +43,57 @@ pub struct Original {
 /// A logo with bad bleed, and what it takes to make that bleed again.
 pub struct Suspect {
     pub bad: Bad,
+    /// The first logo with bad bleed on this sheet that looks the same. Often that is
+    /// this one.
+    pub twin: usize,
     original: Packed,
     logos: Arc<Logos>,
 }
 
-/// One logo and its bleed, with nothing around it.
+/// How to show one logo.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Side {
+    /// With bleed, and this done to it.
+    Bleed(Fix),
+    /// As it is in the artwork, without bleed.
+    Original(usize),
+}
+
+impl Side {
+    pub fn logo(self) -> usize {
+        match self {
+            Self::Bleed(Fix { logo, .. }) | Self::Original(logo) => logo,
+        }
+    }
+}
+
+/// One logo, with nothing around it.
 pub struct CutOut {
-    /// Where on the sheet it starts.
+    /// Where on the sheet it starts, and its width and height there.
     pub corner: [usize; 2],
-    pub preview: Arc<Preview>,
+    pub size: [usize; 2],
+    pub small: Thumb,
+    /// With every pixel, if that was asked for.
+    pub whole: Option<Arc<Preview>>,
 }
 
 pub enum Command {
     /// Get a file ready to look at, with this much bleed in millimetres. The
     /// original and its mask are passed along if it has been opened before.
     /// Also looks for logos with bad bleed, if that isn't known yet.
-    Prepare { file: PathBuf, bleed: f32, fixes: Vec<Fix>, before: Option<Original>, mask: Option<Mask>, look: bool },
+    Prepare { file: PathBuf, bleed: f32, fixes: Vec<Fix>, before: Option<Original>, mask: Option<Mask>, look: bool, keep_rgb: bool },
     /// Make the edge and bleed of one logo again.
     Change { file: PathBuf, bleed: f32, before: Original, fix: Fix },
     /// Only look for logos with bad bleed, without keeping the file open.
-    Look { file: PathBuf },
+    Look { file: PathBuf, keep_rgb: bool },
     Save { files: Vec<ToSave>, bleed: f32, saving: Saving },
 }
 
 /// What to do with one logo.
 pub enum ForLogo {
-    /// Make it by itself, if its bleed is bad.
-    CutOut { file: PathBuf, bleed: f32, suspect: Arc<Suspect>, fix: Fix },
+    /// Make it by itself, if its bleed is bad. Either every pixel of it or only a
+    /// small picture.
+    CutOut { file: PathBuf, bleed: f32, suspect: Arc<Suspect>, side: Side, whole: bool },
     /// Find the settings that make its bleed better.
     AutoFix { file: PathBuf, bleed: f32, logo: usize, from: Artwork },
 }
@@ -91,9 +117,10 @@ pub enum Event {
     /// With the logos that look bad, if that was looked into.
     Before(PathBuf, Original, Option<Vec<Suspect>>),
     Looked(PathBuf, Vec<Suspect>, Thumb),
-    CutOut { file: PathBuf, bleed: f32, fix: Fix, cut_out: CutOut },
+    /// Nothing if it couldn't be made.
+    CutOut { file: PathBuf, bleed: f32, side: Side, cut_out: Option<CutOut> },
     /// Nothing if the logo has no streaks.
-    AutoFix { file: PathBuf, logo: usize, fix: Option<Fix> },
+    AutoFix { file: PathBuf, bleed: f32, logo: usize, fix: Option<Fix> },
     After(PathBuf, f32, Vec<Fix>, Arc<Preview>),
     Changed { file: PathBuf, bleed: f32, fix: Fix, patch: Patch },
     Mask(PathBuf, Mask),
@@ -104,10 +131,14 @@ pub enum Event {
     SavingDone,
 }
 
-pub fn start(wake: impl Fn() + Clone + Send + 'static) -> (Sender<Command>, Sender<ForLogo>, Receiver<Event>) {
+/// The places to hand out work: for whole files, for the pictures of single logos, and
+/// for finding their settings. And where the news comes in.
+pub type Workers = (Sender<Command>, [Sender<ForLogo>; 2], Receiver<Event>);
+
+pub fn start(wake: impl Fn() + Clone + Send + 'static) -> Workers {
     let (commands, todo) = channel();
     let (news, events) = channel();
-    let logos = start_cutting(news.clone(), wake.clone());
+    let logos = [(); 2].map(|()| start_logos(news.clone(), wake.clone()));
     thread::spawn(move || {
         let tell = |event| {
             let _ = news.send(event);
@@ -116,10 +147,10 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> (Sender<Command>, Send
         let mut made = Made::new();
         for command in todo {
             match command {
-                Command::Prepare { file, bleed, fixes, before, mask, look } => {
+                Command::Prepare { file, bleed, fixes, before, mask, look, keep_rgb } => {
                     let opened = match before {
                         Some(before) => Ok((before, None)),
-                        None => open(&file, look),
+                        None => unless_it_breaks(|| open(&file, look, keep_rgb)),
                     };
                     let (before, bad) = match opened {
                         Ok(opened) => opened,
@@ -129,17 +160,22 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> (Sender<Command>, Send
                         }
                     };
                     tell(Event::Before(file.clone(), before.clone(), bad));
-                    if mask.is_none() {
-                        tell(Event::Mask(file.clone(), Arc::new(trace(before.preview.sheet()))));
-                    }
-                    let after = Preview::new(with_bleed(&before, bleed, &fixes));
-                    tell(Event::After(file, bleed, fixes, Arc::new(after)));
+                    let made = unless_it_breaks(|| {
+                        if mask.is_none() {
+                            tell(Event::Mask(file.clone(), Arc::new(trace(before.preview.sheet()))));
+                        }
+                        Ok(Preview::new(with_bleed(&before, bleed, &fixes)))
+                    });
+                    tell(match made {
+                        Ok(after) => Event::After(file, bleed, fixes, Arc::new(after)),
+                        Err(why) => Event::Unreadable(file, why),
+                    });
                 }
                 Command::Change { file, bleed, before, fix } => {
                     let patch = change_bleed(before.preview.sheet(), [0, 0], pixels(bleed), &before.logos, fix);
                     tell(Event::Changed { file, bleed, fix, patch });
                 }
-                Command::Look { file } => match look(&file) {
+                Command::Look { file, keep_rgb } => match unless_it_breaks(|| look(&file, keep_rgb)) {
                     Ok((suspects, thumb)) => tell(Event::Looked(file, suspects, thumb)),
                     Err(why) => tell(Event::Unreadable(file, why)),
                 },
@@ -147,7 +183,7 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> (Sender<Command>, Send
                     for todo in files {
                         let file = todo.file.clone();
                         tell(Event::Saving(file.clone()));
-                        match save(todo, bleed, &saving, &mut made) {
+                        match unless_it_breaks(|| save(todo, bleed, &saving, &mut made)) {
                             Ok(made) => tell(Event::Saved(file, made)),
                             Err(why) => tell(Event::NotSaved(file, why)),
                         }
@@ -160,21 +196,28 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> (Sender<Command>, Send
     (commands, logos, events)
 }
 
+/// One file that something is wrong with must not keep all the others waiting forever.
+fn unless_it_breaks<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err("Something went wrong with this file".into()))
+}
+
 /// Does the work for single logos next to everything else, so that their sliders
 /// don't have to wait for a file that is being opened.
-fn start_cutting(news: Sender<Event>, wake: impl Fn() + Send + 'static) -> Sender<ForLogo> {
+fn start_logos(news: Sender<Event>, wake: impl Fn() + Send + 'static) -> Sender<ForLogo> {
     let (logos, todo) = channel::<ForLogo>();
     thread::spawn(move || {
         let mut last = None;
         for logo in todo {
             let news_of_it = match logo {
-                ForLogo::CutOut { file, bleed, suspect, fix } => {
-                    let Unpacked { suspect, corner, original } = unpack(&mut last, suspect);
-                    let cut_out = cut_out(suspect, *corner, original, bleed, fix);
-                    Event::CutOut { file, bleed, fix, cut_out }
+                ForLogo::CutOut { file, bleed, suspect, side, whole } => {
+                    let made = unless_it_breaks(|| {
+                        let Unpacked { suspect, corner, original } = unpack(&mut last, suspect);
+                        Ok(cut_out(suspect, *corner, original, bleed, side, whole))
+                    });
+                    Event::CutOut { file, bleed, side, cut_out: made.ok() }
                 }
                 ForLogo::AutoFix { file, bleed, logo, from } => {
-                    let fix = match from {
+                    let found = unless_it_breaks(|| Ok(match from {
                         Artwork::Open(Original { preview, logos }) => {
                             auto_fix(preview.sheet(), [0, 0], pixels(bleed), &logos, logo)
                         }
@@ -182,8 +225,8 @@ fn start_cutting(news: Sender<Event>, wake: impl Fn() + Send + 'static) -> Sende
                             let Unpacked { suspect, corner, original } = unpack(&mut last, suspect);
                             auto_fix(original, *corner, pixels(bleed), &suspect.logos, logo)
                         }
-                    };
-                    Event::AutoFix { file, logo, fix }
+                    }));
+                    Event::AutoFix { file, bleed, logo, fix: found.unwrap_or(None) }
                 }
             };
             let _ = news.send(news_of_it);
@@ -215,32 +258,52 @@ const AROUND: usize = 12;
 /// Bad spots with fewer pixels of streaks than this can hardly be seen.
 const TOO_SMALL: f32 = 25.0;
 
-fn open(file: &Path, look: bool) -> Result<(Original, Option<Vec<Suspect>>), String> {
-    let mut sheet = load(file)?;
+fn open(file: &Path, look: bool, keep_rgb: bool) -> Result<(Original, Option<Vec<Suspect>>), String> {
+    let mut sheet = load(file, keep_rgb)?;
     let logos = Arc::new(Logos::find(&sheet));
     let suspects = look.then(|| suspects(&sheet, &logos));
     paint_marks(&mut sheet);
     Ok((Original { preview: Arc::new(Preview::new(sheet)), logos }, suspects))
 }
 
-fn look(file: &Path) -> Result<(Vec<Suspect>, Thumb), String> {
-    let sheet = load(file)?;
+fn look(file: &Path, keep_rgb: bool) -> Result<(Vec<Suspect>, Thumb), String> {
+    let sheet = load(file, keep_rgb)?;
     Ok((suspects(&sheet, &Arc::new(Logos::find(&sheet))), Thumb::of_sheet(&sheet)))
 }
 
 fn suspects(sheet: &Sheet, logos: &Arc<Logos>) -> Vec<Suspect> {
-    let bad = find_bad(sheet, logos).into_par_iter().filter(|bad| bad.score >= TOO_SMALL);
-    bad.map(|bad| Suspect { original: Packed::new(sheet, bad.area, pixels(WIDEST)), bad, logos: logos.clone() })
-        .collect()
+    let bad: Vec<Bad> = find_bad(sheet, logos).into_iter().filter(|bad| bad.score >= TOO_SMALL).collect();
+    let twins = twins(sheet, logos, &bad.iter().map(|bad| bad.logo).collect::<Vec<_>>());
+    let pack = |(bad, twin): (Bad, usize)| {
+        Suspect { original: Packed::new(sheet, bad.area, pixels(WIDEST)), bad, twin, logos: logos.clone() }
+    };
+    bad.into_par_iter().zip(twins).map(pack).collect()
 }
 
-fn cut_out(suspect: &Suspect, corner: [usize; 2], original: &Sheet, bleed: f32, fix: Fix) -> CutOut {
-    let patch = change_bleed(original, corner, pixels(bleed), &suspect.logos, fix);
+fn cut_out(suspect: &Suspect, corner: [usize; 2], original: &Sheet, bleed: f32, side: Side, whole: bool) -> CutOut {
     let room = pixels(bleed).ceil() as usize + AROUND;
-    let [left, top, right, bottom] = suspect.bad.area;
-    let area = [left.saturating_sub(room), top.saturating_sub(room), right + room, bottom + room];
-    let (corner, sheet) = patch.cut_out(area);
-    CutOut { corner, preview: Arc::new(Preview::new(sheet)) }
+    let area @ [left, top, right, bottom] = suspect.bad.area;
+    let (corner, sheet) = match side {
+        Side::Bleed(fix) => {
+            let patch = change_bleed(original, corner, pixels(bleed), &suspect.logos, fix);
+            patch.cut_out([left.saturating_sub(room), top.saturating_sub(room), right + room, bottom + room])
+        }
+        // The same part of the sheet.
+        Side::Original(logo) => {
+            let (corner, mut sheet) = cut(original, corner, area, room);
+            let wide = sheet.width;
+            sheet.pixels.par_chunks_mut(wide).enumerate().for_each(|(y, row)| {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    if suspect.logos.of(x + corner[0], y + corner[1]) != Some(logo) {
+                        *pixel = [0; 5];
+                    }
+                }
+            });
+            (corner, sheet)
+        }
+    };
+    let (size, small) = ([sheet.width, sheet.height], Thumb::of_logo(&sheet));
+    CutOut { corner, size, small, whole: whole.then(|| Arc::new(Preview::new(sheet))) }
 }
 
 fn with_bleed(before: &Original, bleed: f32, fixes: &[Fix]) -> Sheet {
@@ -254,11 +317,11 @@ fn pixels(mm: f32) -> f32 {
     mm / 25.4 * DPI as f32
 }
 
-pub fn load(file: &Path) -> Result<Sheet, String> {
+pub fn load(file: &Path, keep_rgb: bool) -> Result<Sheet, String> {
     if is_ours(file) {
         return Err("This file was made by this app. Use the original artwork instead".into());
     }
-    if image_file::is_image(file) { Ok(image_file::open(file)?.to_sheet()) } else { read_sheet(file) }
+    if image_file::is_image(file) { Ok(image_file::open(file)?.to_sheet(keep_rgb)) } else { read_sheet(file, keep_rgb) }
 }
 
 /// The files made since the app was opened, and which artwork each belongs to.
@@ -270,7 +333,7 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
     let output = saving.bleed;
     let before = match before {
         Some(before) => Some(before),
-        None if output.mask && mask.is_none() || output.bleed && after.is_none() => Some(open(&file, false)?.0),
+        None if output.mask && mask.is_none() || output.bleed && after.is_none() => Some(open(&file, false, saving.keep_rgb)?.0),
         None => None,
     };
     let opened = || before.as_ref().expect("opened when something is missing");
@@ -300,14 +363,14 @@ pub fn save_files(
     };
     match (art, mask) {
         (Some(art), Some((mask, _))) if output.one_file() => {
-            write::save_together(art, mask, &place(&saving.together_ending)).map_err(not_saved)?;
+            write::save_together(art, mask, saving.line_up, &place(&saving.together_ending)).map_err(not_saved)?;
         }
         (art, mask) => {
             if let Some(art) = art {
                 write::save_art(art, &place(&saving.bleed_ending)).map_err(not_saved)?;
             }
-            if let Some((mask, (width, height))) = mask {
-                write::save_mask(mask, width, height, &place(&saving.mask_ending)).map_err(not_saved)?;
+            if let Some((mask, size)) = mask {
+                write::save_mask(mask, saving.line_up, size, &place(&saving.mask_ending)).map_err(not_saved)?;
             }
         }
     }
@@ -377,7 +440,7 @@ mod tests {
             assert!(new.iter().all(|file| is_ours(file)));
         }
         assert_eq!(std::fs::read(folder.join("cat mask.pdf")).unwrap(), b"someone else's");
-        assert!(load(&folder.join("cat bleed.pdf")).is_err());
+        assert!(load(&folder.join("cat bleed.pdf"), false).is_err());
 
         // With nothing added, neither the artwork nor the other file is lost.
         (saving.bleed_ending, saving.mask_ending) = (String::new(), String::new());
@@ -419,7 +482,7 @@ mod tests {
         let mm: f32 = std::env::var("BLEED_MM").map_or(0.6, |v| v.parse().unwrap());
         for file in std::env::var("BLEED_FILES").unwrap().split('|') {
             let start = std::time::Instant::now();
-            let mut sheet = load(Path::new(file)).unwrap();
+            let mut sheet = load(Path::new(file), false).unwrap();
             let read = start.elapsed();
             // Set BLEED_AT to a place on the sheet, how far to clean that logo, and
             // how much to even out its bleed, or -1.
@@ -429,6 +492,11 @@ mod tests {
             let logos = Arc::new(Logos::find(&sheet));
             let suspects = suspects(&sheet, &logos);
             println!("{} logos, {} with bad bleed, found in {:.2?}", logos.count(), suspects.len(), start.elapsed());
+            let all: Vec<usize> = (0..logos.count()).collect();
+            let start = std::time::Instant::now();
+            let twins = twins(&sheet, &logos, &all);
+            let pairs: Vec<_> = all.iter().zip(&twins).filter(|(a, b)| a != b).collect();
+            println!("the same: {pairs:?} in {:.2?}", start.elapsed());
             for suspect in &suspects {
                 let start = std::time::Instant::now();
                 let (corner, original) = suspect.original.open();
@@ -442,6 +510,18 @@ mod tests {
                 let size = suspect.original.bytes() as f32 / 1e6;
                 println!("  {:?}: {size:.1} MB, opened in {opened:.2?}, made in {made:.2?}, same: {same}", suspect.bad);
             }
+            if std::env::var("BLEED_AUTO").is_ok() {
+                let start = std::time::Instant::now();
+                for suspect in &suspects {
+                    let start = std::time::Instant::now();
+                    let (corner, original) = suspect.original.open();
+                    let opened = start.elapsed();
+                    let fix = auto_fix(&original, corner, pixels(mm), &logos, suspect.bad.logo);
+                    println!("  auto {} {:?} {:?} opened {opened:.2?} all {:.2?}", suspect.bad.logo, fix.map(|f| (f.clean, f.even)), suspect.bad.area, start.elapsed());
+                }
+                println!("auto for all: {:.2?}", start.elapsed());
+                continue;
+            }
             (0..logos.count()).for_each(|i| println!("  {i} {:?}", logos.area(i)));
             let start = std::time::Instant::now();
             let fix = |s: &[f32]| Fix {
@@ -454,7 +534,7 @@ mod tests {
             println!("bleed: {:.2?}", start.elapsed());
             if let Some(fix) = fixes.first() {
                 let start = std::time::Instant::now();
-                let (before, _) = open(Path::new(file), false).unwrap();
+                let (before, _) = open(Path::new(file), false, false).unwrap();
                 println!("open again: {:.2?}", start.elapsed());
                 let start = std::time::Instant::now();
                 let patch = change_bleed(before.preview.sheet(), [0, 0], pixels(mm), &logos, *fix);
@@ -473,14 +553,14 @@ mod tests {
             }
             println!("{file}: read {read:.2?}, {} mark pixels", sheet.marks.len());
             if let Ok(to) = std::env::var("MASK_OUT") {
-                let (opened, _) = open(Path::new(file), false).unwrap();
+                let (opened, _) = open(Path::new(file), false, false).unwrap();
                 let start = std::time::Instant::now();
                 let shapes = trace(opened.preview.sheet());
                 let count: usize = shapes.iter().map(|s| s.segments.len()).sum();
                 println!("mask: {:.2?}, {} shapes, {count} segments", start.elapsed(), shapes.len());
                 let name = Path::new(file).file_stem().unwrap().to_string_lossy().into_owned();
                 let to = Path::new(&to).join(format!("{name}.pdf"));
-                write::save_mask(&shapes, sheet.width, sheet.height, &to).unwrap();
+                write::save_mask(&shapes, Saving::default().line_up, (sheet.width, sheet.height), &to).unwrap();
             }
             if let Ok(to) = std::env::var("BLEED_OUT") {
                 let name = Path::new(file).file_stem().unwrap().to_string_lossy().into_owned();

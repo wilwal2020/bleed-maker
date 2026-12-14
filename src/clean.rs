@@ -10,6 +10,8 @@
 //! it has the same colour as the outermost pixels further along the edge, so there
 //! those show the colour.
 
+use rayon::prelude::*;
+
 use crate::{
     even::Field,
     sheet::{Pixel, Sheet},
@@ -82,7 +84,7 @@ pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [us
         .collect();
     let outer: Vec<_> = outermost.iter().map(|&(x, y, [c, m, ye, k, _])| (x, y, [c, m, ye, k])).collect();
     let outer = Field::new(&outer, reach as f32, FAR_ALONG);
-    let is_thin = outermost.iter().map(|&(x, y, pixel)| {
+    let is_thin = outermost.par_iter().map(|&(x, y, pixel)| {
         let off = |from: &Field| difference(&pixel, from.at(x as usize, y as usize));
         (x, y, [if off(&field) > off(&outer) + BETTER { 255 } else { 0 }, 0, 0, 0])
     });
@@ -92,12 +94,13 @@ pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [us
         if is_thin.at(x, y)[0] > 127 { outer.at(x, y) } else { field.at(x, y) }
     };
     // How deep the pixels are that have the colour of the edge, in this box.
+    let in_shape = near.par_iter().filter(|(x, y, _)| shape[y * width + x]);
+    let is_line = |(x, y, _): &&(usize, usize, f32)| {
+        difference(&sheet.pixels[y * width + x], wanted_at(*x, *y)) < (FINE + ODD) / 2.0
+    };
     let mut line = vec![-1.0_f32; far.len()];
-    for &(x, y, far) in near.iter().filter(|(x, y, _)| shape[y * width + x]) {
-        let wanted = wanted_at(x, y);
-        if difference(&sheet.pixels[y * width + x], wanted) < (FINE + ODD) / 2.0 {
-            line[(y - top) * wide + x - left] = far;
-        }
+    for &(x, y, far) in in_shape.filter(is_line).collect::<Vec<_>>() {
+        line[(y - top) * wide + x - left] = far;
     }
     let line_behind = |x: usize, y: usize, far: f32| {
         (y.saturating_sub(BEHIND).max(top)..(y + BEHIND + 1).min(bottom)).any(|row| {
@@ -107,22 +110,27 @@ pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [us
         })
     };
 
-    for (x, y, far) in near {
+    let change = |(x, y, far): (usize, usize, f32)| {
         let at = y * width + x;
         let within = match shape[at] {
             true => far < 0.5 || far < depth as f32 - 0.5 && line_behind(x, y, far),
             false => far <= OUTSIDE as f32,
         };
-        let pixel = &mut sheet.pixels[at];
+        let mut pixel = sheet.pixels[at];
         if !within || pixel[4] == 0 {
-            continue;
+            return None;
         }
         let wanted = wanted_at(x, y);
-        let part = ((difference(pixel, wanted) - FINE) / (ODD - FINE)).clamp(0.0, 1.0);
+        let part = ((difference(&pixel, wanted) - FINE) / (ODD - FINE)).clamp(0.0, 1.0);
         for i in 0..4 {
             let (own, wanted) = (f32::from(pixel[i]), f32::from(wanted[i]));
             pixel[i] = (own + (wanted - own) * part + 0.5) as u8;
         }
+        (part > 0.0).then_some((at, pixel))
+    };
+    let changed: Vec<(usize, Pixel)> = near.into_par_iter().filter_map(change).collect();
+    for (at, pixel) in changed {
+        sheet.pixels[at] = pixel;
     }
 }
 
