@@ -3,15 +3,28 @@
 use std::path::Path;
 
 use eframe::egui::{
-    Align, Button, Event, Key, Label, Layout, PointerButton, Rect, RichText, ScrollArea, TextEdit, Ui, UiBuilder, vec2,
+    Align, Button, Event, Grid, Key, Label, Layout, PointerButton, Popup, Rect, RichText, ScrollArea, Sense, Stroke,
+    StrokeKind, TextEdit, TextStyle, Ui, UiBuilder, vec2,
 };
 
-use crate::settings::{Behind, Hold, Settings, fits_in_name};
+use crate::{
+    look::{self, bold, look},
+    picker::colour_button,
+    settings::{Behind, Hold, Settings, fits_in_name},
+    theme::{self, Chosen, LONGEST_NAME, Own, PARTS, READY},
+};
 
 const WIDTH: f32 = 620.0;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    General,
+    Colours,
+}
+
 /// What the page remembers while it is open.
 pub struct Page {
+    tab: Tab,
     /// The settings when it was opened.
     pub before: Settings,
     /// The setting that is waiting for a key.
@@ -19,6 +32,15 @@ pub struct Page {
     /// The last frame that was waiting. A frame can be drawn twice, and Escape
     /// must not also close the page the second time.
     waited: Option<u64>,
+    /// Changed since they were last saved.
+    pub unsaved: bool,
+    /// What is being typed for a colour of a theme.
+    typed: Option<(usize, String)>,
+    /// Whether to ask if the theme should really go.
+    deleting: bool,
+    /// For how many frames to scroll to the colours of a theme that was just chosen.
+    /// Their size is only known after the first.
+    scroll: u8,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,7 +78,7 @@ impl Action {
 
 impl Page {
     pub fn new(before: Settings) -> Self {
-        Self { before, waiting: None, waited: None }
+        Self { tab: Tab::General, before, waiting: None, waited: None, unsaved: false, typed: None, deleting: false, scroll: 0 }
     }
 
     /// Shows the page and changes the settings. Gives true when it should close.
@@ -70,14 +92,14 @@ impl Page {
 
     fn column(&mut self, ui: &mut Ui, settings: &mut Settings, artwork: &Path, problem: Option<&str>) -> bool {
         let frame = ui.ctx().cumulative_frame_nr();
-        if self.waiting.is_some() {
+        if self.waiting.is_some() || Popup::is_any_open(ui.ctx()) {
             self.waited = Some(frame);
         }
         self.take_key(ui, settings);
         let mut close = self.waited != Some(frame) && ui.input(|i| i.key_pressed(Key::Escape));
 
         ui.horizontal(|ui| {
-            ui.label(crate::look::bold("Settings", 22.0));
+            ui.label(bold("Settings", 22.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 close |= ui.add(crate::parts::primary(ui, "Done")).clicked();
             });
@@ -85,8 +107,25 @@ impl Page {
         if let Some(problem) = problem {
             ui.colored_label(crate::parts::warning_colour(ui), problem);
         }
-        ui.add_space(10.0);
-        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(4.0);
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 20.0;
+            for (tab, name) in [(Tab::General, "General"), (Tab::Colours, "Colours")] {
+                if look::tab(ui, name, self.tab == tab).clicked() {
+                    // A key that is waited for could not be seen on the other one.
+                    (self.tab, self.waiting) = (tab, None);
+                }
+            }
+        });
+        ui.spacing_mut().item_spacing.y = 0.0;
+        line(ui);
+        ui.spacing_mut().item_spacing.y = 6.0;
+        let area = ScrollArea::vertical().id_salt(self.tab == Tab::Colours).auto_shrink([false, false]);
+        area.show(ui, |ui| {
+            ui.add_space(12.0);
+            if self.tab == Tab::Colours {
+                return self.themes(ui, settings);
+            }
             self.folder(ui, settings);
             self.names(ui, settings, artwork);
             self.keys(ui, settings);
@@ -101,9 +140,117 @@ impl Page {
         close
     }
 
+    fn themes(&mut self, ui: &mut Ui, settings: &mut Settings) {
+        let before = settings.theme;
+        let ready = (0..READY.len()).map(Chosen::Ready);
+        theme_cards(ui, &std::iter::once(Chosen::Windows).chain(ready).collect::<Vec<_>>(), settings);
+        ui.add_space(4.0);
+        ui.label(bold("Your own themes", 13.5));
+        ui.add_space(6.0);
+        theme_cards(ui, &(0..settings.own_themes.len()).map(Chosen::Own).collect::<Vec<_>>(), settings);
+        let about = format!("Starts as a copy of {}", settings.theme.name(&settings.own_themes));
+        if ui.button("New theme").on_hover_text(about).clicked() {
+            let is_free = |name: &String| settings.own_themes.iter().all(|own| own.name != *name);
+            let mut names = (1..).map(|n| if n == 1 { "My theme".into() } else { format!("My theme {n}") });
+            let name = names.find(is_free).unwrap_or_default();
+            settings.own_themes.push(Own::from_look(name, &look(ui)));
+            settings.theme = Chosen::Own(settings.own_themes.len() - 1);
+        }
+        if settings.theme != before {
+            (self.typed, self.deleting) = (None, false);
+            if matches!(settings.theme, Chosen::Own(_)) {
+                self.scroll = 3;
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Chosen::Own(at) = settings.theme
+            && at < settings.own_themes.len()
+        {
+            ui.add_space(8.0);
+            self.change_theme(ui, settings, at);
+        }
+    }
+
+    /// The name and the colours of a theme someone made.
+    fn change_theme(&mut self, ui: &mut Ui, settings: &mut Settings, at: usize) {
+        let own = &mut settings.own_themes[at];
+        let before = own.clone();
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(336.0);
+                Grid::new("own theme").min_col_width(116.0).min_row_height(34.0).show(ui, |ui| {
+                    let label = ui.label("Name").id;
+                    let field = TextEdit::singleline(&mut own.name).char_limit(LONGEST_NAME).margin(vec2(10.0, 6.0));
+                    ui.add_sized([196.0, 30.0], field).labelled_by(label);
+                    ui.end_row();
+                    for (part, (name, about)) in PARTS.iter().enumerate() {
+                        ui.label(*name).on_hover_text(*about);
+                        ui.horizontal(|ui| {
+                            let colour = &mut own.colours[part];
+                            colour_button(ui, vec2(94.0, 28.0), colour, name).on_hover_text(*about);
+                            self.type_colour(ui, part, colour);
+                        });
+                        ui.end_row();
+                    }
+                });
+            });
+            ui.vertical(|ui| {
+                let (place, _) = ui.allocate_exact_size(vec2(272.0, 163.0), Sense::hover());
+                theme::sample(&ui.painter().with_clip_rect(place.intersect(ui.clip_rect())), place, &own.look());
+                ui.painter().rect_stroke(place, 0.0, Stroke::new(1.0, look(ui).edge), StrokeKind::Outside);
+                if let Some(problem) = own.problem() {
+                    ui.add_space(6.0);
+                    ui.colored_label(crate::parts::warning_colour(ui), problem);
+                }
+            });
+        });
+        own.name.retain(|c| !c.is_control());
+        if *own != before {
+            ui.ctx().request_repaint();
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            if !self.deleting {
+                self.deleting = ui.button("Delete theme").clicked();
+                return;
+            }
+            ui.label("Delete this theme?");
+            if ui.button("Delete").clicked() {
+                settings.own_themes.remove(at);
+                settings.theme = Chosen::Ready(usize::from(!look(ui).is_dark()));
+                (self.deleting, self.typed) = (false, None);
+                ui.ctx().request_repaint();
+            }
+            if ui.button("Keep").clicked() {
+                self.deleting = false;
+            }
+        });
+        if self.scroll > 0 {
+            self.scroll -= 1;
+            ui.scroll_to_cursor(Some(Align::Max));
+        }
+    }
+
+    /// A field for a colour as it is written in other programs, like #32B9F3.
+    fn type_colour(&mut self, ui: &mut Ui, part: usize, colour: &mut [u8; 3]) {
+        let typing = self.typed.as_ref().filter(|(of, _)| *of == part).map(|(_, text)| text.clone());
+        let was_typing = typing.is_some();
+        let mut text = typing.unwrap_or_else(|| theme::to_hex(*colour));
+        let field = TextEdit::singleline(&mut text).char_limit(9).font(TextStyle::Monospace).margin(vec2(10.0, 7.0));
+        let field = ui.add_sized([94.0, 28.0], field);
+        if field.changed() {
+            *colour = theme::from_hex(&text).unwrap_or(*colour);
+        }
+        if field.has_focus() {
+            self.typed = Some((part, text));
+        } else if was_typing {
+            self.typed = None;
+        }
+    }
+
     fn folder(&mut self, ui: &mut Ui, settings: &mut Settings) {
         let saving = &mut settings.saving;
-        heading(ui, "Where files are saved");
+        title(ui, "Where files are saved");
         if ui.radio(saving.folder.is_none(), "Next to the artwork").clicked() {
             saving.folder = None;
         }
@@ -238,13 +385,44 @@ impl Page {
     }
 }
 
+/// Themes to choose from, with small pictures.
+fn theme_cards(ui: &mut Ui, all: &[Chosen], settings: &mut Settings) {
+    const ACROSS: usize = 4;
+    const GAP: f32 = 12.0;
+    let width = ((ui.available_width() - 4.0 - GAP * (ACROSS - 1) as f32) / ACROSS as f32).floor();
+    for line in all.chunks(ACROSS) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = GAP;
+            for &theme in line {
+                let looks = theme.looks(&settings.own_themes);
+                let looks = if theme == Chosen::Windows { &looks[..] } else { &looks[..1] };
+                let name = theme.name(&settings.own_themes);
+                let chosen = settings.theme == theme;
+                let card = ui.push_id(format!("{theme:?}"), |ui| theme::card(ui, width, &name, looks, chosen));
+                if card.inner.clicked() {
+                    settings.theme = theme;
+                }
+            }
+        });
+        ui.add_space(6.0);
+    }
+}
+
 fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(14.0);
-    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), eframe::egui::Sense::hover());
-    ui.painter().rect_filled(line, 0.0, crate::look::look(ui).line);
+    line(ui);
     ui.add_space(8.0);
-    ui.label(crate::look::bold(text, 14.5));
+    title(ui, text);
+}
+
+fn title(ui: &mut Ui, text: &str) {
+    ui.label(bold(text, 14.5));
     ui.add_space(2.0);
+}
+
+fn line(ui: &mut Ui) {
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(line, 0.0, look(ui).line);
 }
 
 /// A line with room for a name on the left.

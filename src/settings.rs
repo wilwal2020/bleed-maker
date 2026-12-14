@@ -8,7 +8,11 @@ use std::{
 
 use eframe::egui::{InputState, Key, PointerButton};
 
-use crate::{look::BACKDROP, paste};
+use crate::{
+    look::BACKDROP,
+    paste,
+    theme::{Chosen, Own, READY},
+};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -24,6 +28,8 @@ pub struct Settings {
     pub behind_path: Behind,
     /// How bright the see-through background is, from 0 to 1.
     pub backdrop: f32,
+    pub theme: Chosen,
+    pub own_themes: Vec<Own>,
     pub window: Window,
     pub bad: BadBar,
 }
@@ -115,6 +121,8 @@ impl Default for Settings {
             auto: Hold::Key(Key::A),
             behind_path: Behind::Bleed,
             backdrop: BACKDROP,
+            theme: Chosen::Windows,
+            own_themes: Vec::new(),
             window: Window { size: [1240.0, 800.0], maximised: false },
             bad: BadBar::STANDARD,
         }
@@ -230,6 +238,7 @@ impl Settings {
 
     fn parse(text: &str) -> Self {
         let mut me = Self::default();
+        let mut own_theme = None;
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
             let ending = || value.chars().filter(|&c| fits_in_name(c)).collect();
             match key {
@@ -258,6 +267,13 @@ impl Settings {
                     let brightness = value.parse().ok().filter(|v: &f32| v.is_finite());
                     me.backdrop = brightness.map_or(me.backdrop, |v| v.clamp(0.0, 1.0));
                 }
+                "theme" => {
+                    let ready = READY.iter().position(|(name, _)| *name == value);
+                    me.theme = ready.map_or(Chosen::Windows, Chosen::Ready);
+                }
+                // By its place, as two can have the same name.
+                "chosen own theme" => own_theme = value.parse().ok(),
+                "own theme" => me.own_themes.extend(Own::from_text(value)),
                 "window" => {
                     let size: Vec<f32> = value.split('x').filter_map(|part| part.parse().ok()).collect();
                     if let &[width, height] = &size[..]
@@ -275,6 +291,9 @@ impl Settings {
                 }
                 _ => {}
             }
+        }
+        if let Some(at) = own_theme.filter(|at| *at < me.own_themes.len()) {
+            me.theme = Chosen::Own(at);
         }
         // Settings from before these three had keys may already use them.
         let free = |taken: [Hold; 4]| {
@@ -325,6 +344,13 @@ impl Settings {
         if let Some(folder) = &saving.folder {
             text.push_str(&format!("folder={}\n", folder.display()));
         }
+        match self.theme {
+            Chosen::Own(at) => text.push_str(&format!("chosen own theme={at}\n")),
+            theme => text.push_str(&format!("theme={}\n", theme.name(&[]))),
+        }
+        for own in &self.own_themes {
+            text.push_str(&format!("own theme={}\n", own.to_text()));
+        }
         text
     }
 }
@@ -353,12 +379,20 @@ mod tests {
             auto: Hold::Key(Key::F),
             behind_path: Behind::Nothing,
             backdrop: 0.25,
+            theme: Chosen::Own(1),
+            own_themes: ["Natt", "Dag = lys"]
+                .map(|name| Own { name: name.into(), colours: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [250; 3], [0; 3]] })
+                .into(),
             window: Window { size: [1300.5, 900.0], maximised: true },
             bad: BadBar { shown: false, width: 512.5 },
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
         assert_eq!(Settings::parse(&Settings::default().to_text()), Settings::default());
         assert_eq!(Settings::parse(""), Settings::default());
+        let ready = Settings { theme: Chosen::Ready(6), ..Default::default() };
+        assert_eq!(Settings::parse(&ready.to_text()), ready);
+        // A theme that isn't there.
+        assert_eq!(Settings::parse("theme=Sand\nchosen own theme=0\nown theme=#12"), Settings::default());
         // No two do the same, also when an older choice is in the way.
         let old = Settings::parse("original=C\npath=E");
         assert_eq!([old.clean, old.smooth], [Hold::Key(Key::B), Hold::Key(Key::S)]);

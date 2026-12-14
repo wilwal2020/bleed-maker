@@ -54,6 +54,7 @@ shapes or as an image.
 - Sheets are worked on at 300 pixels per inch, and RGB images are converted to FOGRA39 inks.
 - Everything happens on your own computer. Nothing is uploaded.
 - The slider at the top changes how bright the see-through background is. It is never saved in a file.
+- Choose between twelve colour themes under **Settings**, or make your own.
 - Right-click shows the original for as long as you hold it, and Space shows the mask path.
   All keys can be changed under **Settings**.
 

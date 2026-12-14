@@ -17,11 +17,13 @@ mod marks;
 mod page;
 mod parts;
 mod paste;
+mod picker;
 mod picture;
 mod preview;
 mod read;
 mod settings;
 mod sheet;
+mod theme;
 mod thumb;
 mod trace;
 mod vector;
@@ -314,6 +316,8 @@ enum Mode {
 impl App {
     fn new(ctx: &egui::Context) -> Self {
         set_style(ctx);
+        let settings = Settings::load();
+        theme::wear(ctx, settings.theme, &settings.own_themes);
         let wake = ctx.clone();
         let (commands, cuts, events) = worker::start(move || wake.request_repaint());
         Self {
@@ -341,7 +345,7 @@ impl App {
             opening: None,
             room: files_that_fit(),
             shown: Shown::Bleed,
-            settings: Settings::load(),
+            settings,
             page: None,
             clearing: false,
             problem: None,
@@ -691,7 +695,10 @@ impl App {
         };
         let artwork = on_screen.unwrap_or(example).to_owned();
         let close = page.show(ui, &mut self.settings, &artwork, self.problem.as_deref());
-        if self.settings != before {
+        page.unsaved |= self.settings != before;
+        // Not for every step of a colour that is being dragged.
+        if page.unsaved && (close || !ui.input(|i| i.pointer.any_down())) {
+            page.unsaved = false;
             self.keep_settings();
         }
         if !close {
@@ -939,7 +946,7 @@ impl App {
             Rect::from_points(&corners.map(|corner| spot.in_window(corner, scale))).expand(6.0)
         };
         let frame = ui.painter().with_clip_rect(canvas.space);
-        let [chosen, pointed_at] = look::on_backdrop(self.settings.backdrop);
+        let [chosen, pointed_at] = look::on_backdrop(ui, self.settings.backdrop);
         if let Some(logo) = over.filter(|_| over != self.logo) {
             look::corners(&frame, around(logo), Stroke::new(1.5, pointed_at));
         }
@@ -1035,6 +1042,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        theme::wear(ui.ctx(), self.settings.theme, &self.settings.own_themes);
         self.watch_window(ui);
         self.take_news();
         self.make_card();

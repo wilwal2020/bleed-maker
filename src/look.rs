@@ -5,12 +5,13 @@ use std::{path::Path, sync::Arc};
 
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, FontTweak, Layout, Painter, Rect,
-    Response, RichText, Sense, Shape, Slider, Stroke, TextStyle, Ui, UiBuilder, Vec2,
+    Response, RichText, Sense, Shape, Slider, Stroke, TextStyle, Theme, Ui, UiBuilder, Vec2,
     style::HandleShape, vec2,
 };
 
-use crate::sheet::DPI;
+use crate::{sheet::DPI, theme::READY};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
     pub panel: Color32,
     pub header: Color32,
@@ -32,43 +33,15 @@ pub struct Look {
     /// The crop marks.
     pub marks: Color32,
     pub field: Color32,
+    /// Around the chosen logo: on a bright see-through background, and on a dark one.
+    pub on_sheet: [Color32; 2],
 }
 
-const DARK: Look = Look {
-    panel: Color32::from_rgb(0x26, 0x27, 0x2B),
-    header: Color32::from_rgb(0x2B, 0x2C, 0x31),
-    board: Color32::from_rgb(0x3B, 0x3D, 0x42),
-    line: Color32::from_rgb(0x3A, 0x3C, 0x42),
-    edge: Color32::from_rgb(0x4A, 0x4D, 0x55),
-    ink: Color32::from_rgb(0xE6, 0xE7, 0xEA),
-    soft: Color32::from_rgb(0xA3, 0xA6, 0xAE),
-    accent: Color32::from_rgb(0x2F, 0xB6, 0xF0),
-    on_accent: Color32::from_rgb(0x06, 0x20, 0x2C),
-    chosen: Color32::from_rgb(0x1D, 0x34, 0x42),
-    row: Color32::from_rgb(0x32, 0x34, 0x3A),
-    streak: Color32::from_rgb(0xF2, 0x5A, 0xA6),
-    rail: Color32::from_rgb(0x74, 0x77, 0x81),
-    marks: Color32::from_rgb(0xD5, 0xD7, 0xDC),
-    field: Color32::from_rgb(0x19, 0x1A, 0x1D),
-};
-
-const LIGHT: Look = Look {
-    panel: Color32::from_rgb(0xF5, 0xF5, 0xF4),
-    header: Color32::from_rgb(0xFB, 0xFB, 0xFA),
-    board: Color32::from_rgb(0xC3, 0xC5, 0xC7),
-    line: Color32::from_rgb(0xD2, 0xD4, 0xD5),
-    edge: Color32::from_rgb(0xB9, 0xBC, 0xBF),
-    ink: Color32::from_rgb(0x1B, 0x1D, 0x1F),
-    soft: Color32::from_rgb(0x5A, 0x5E, 0x63),
-    accent: Color32::from_rgb(0x0A, 0x66, 0xA8),
-    on_accent: Color32::WHITE,
-    chosen: Color32::from_rgb(0xD7, 0xE7, 0xF3),
-    row: Color32::from_rgb(0xE5, 0xE7, 0xE8),
-    streak: Color32::from_rgb(0xC8, 0x00, 0x5F),
-    rail: Color32::from_rgb(0x82, 0x86, 0x8A),
-    marks: Color32::from_rgb(0x3A, 0x3D, 0x40),
-    field: Color32::WHITE,
-};
+impl Look {
+    pub fn is_dark(&self) -> bool {
+        self.panel.intensity() < self.ink.intensity()
+    }
+}
 
 /// Brightness of what is see-through, from 0 to 1, until it is changed.
 pub const BACKDROP: f32 = 0.89;
@@ -86,16 +59,20 @@ pub fn flat_backdrop(brightness: f32) -> Color32 {
 
 /// What shows up on a background this bright: for the chosen logo, and for the one
 /// under the pointer.
-pub fn on_backdrop(brightness: f32) -> [Color32; 2] {
-    if brightness > 0.55 {
-        [Color32::from_rgb(0x07, 0x78, 0xB0), Color32::from_gray(90)]
-    } else {
-        [Color32::from_rgb(0x4F, 0xC8, 0xFA), Color32::from_gray(225)]
-    }
+pub fn on_backdrop(ui: &Ui, brightness: f32) -> [Color32; 2] {
+    let [bright, dark] = look(ui).on_sheet;
+    if brightness > 0.55 { [bright, Color32::from_gray(90)] } else { [dark, Color32::from_gray(225)] }
 }
 
-pub fn look(ui: &Ui) -> &'static Look {
-    if ui.visuals().dark_mode { &DARK } else { &LIGHT }
+/// The colours of the theme that is used.
+pub fn look(ui: &Ui) -> Look {
+    let theme = if ui.visuals().dark_mode { Theme::Dark } else { Theme::Light };
+    let worn = ui.data(|data| data.get_temp(look_id(theme)));
+    worn.unwrap_or(READY[usize::from(theme == Theme::Light)].1)
+}
+
+fn look_id(theme: Theme) -> egui::Id {
+    egui::Id::unique(("look", theme))
 }
 
 const BOLD: &str = "bold";
@@ -146,9 +123,14 @@ pub fn set_style(ctx: &egui::Context) {
         style.spacing.item_spacing = vec2(8.0, 6.0);
         style.spacing.icon_width = 14.0;
         style.spacing.icon_spacing = 8.0;
+    });
+}
 
+/// Gives the window these colours, for when it is dark or when it is light.
+pub fn dress(ctx: &egui::Context, theme: Theme, look: Look) {
+    ctx.data_mut(|data| data.insert_temp(look_id(theme), look));
+    ctx.style_mut_of(theme, |style| {
         let visuals = &mut style.visuals;
-        let look = if visuals.dark_mode { &DARK } else { &LIGHT };
         let widgets = &mut visuals.widgets;
         let line = |colour| Stroke::new(1.0, colour);
         for (state, fill, edge) in [

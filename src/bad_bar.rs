@@ -413,10 +413,10 @@ impl App {
             let late = ui.ctx().animate_bool_with_time(ui.unique_id().with("late"), !current, 0.3);
             if card.shown.is_none() || !current && late == 1.0 {
                 let corner = canvas.space.left_top() + vec2(8.0, 8.0);
-                let [colour, _] = look::on_backdrop(self.settings.backdrop);
+                let [colour, _] = look::on_backdrop(ui, self.settings.backdrop);
                 Spinner::new().color(colour).paint_at(ui, egui::Rect::from_min_size(corner, vec2(18.0, 18.0)));
             }
-            let [colour, _] = look::on_backdrop(self.settings.backdrop);
+            let [colour, _] = look::on_backdrop(ui, self.settings.backdrop);
             if canvas.response.contains_pointer() && !self.saving {
                 // The keys work here now.
                 self.over_card = true;
