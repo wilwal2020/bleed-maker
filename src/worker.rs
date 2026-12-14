@@ -11,16 +11,21 @@ use std::{
     thread,
 };
 
+use rayon::prelude::*;
+
 use crate::{
-    bleed::{Fix, Patch, add_bleed, change_bleed, lift_marks, paint_marks},
+    auto::auto_fix,
+    bleed::{Fix, Packed, Patch, add_bleed, change_bleed, find_bad, lift_marks, paint_marks},
     image_file,
+    judge::Bad,
     logos::Logos,
     preview::{Look, Preview},
     read::read_sheet,
-    settings::{Output, Saving},
+    settings::{Output, Saving, WIDEST},
     sheet::{DPI, Sheet},
     trace::{Shape, trace},
     write::{self, Art},
+    thumb::Thumb,
 };
 
 /// The outline of the artwork as a path.
@@ -33,13 +38,44 @@ pub struct Original {
     pub logos: Arc<Logos>,
 }
 
+/// A logo with bad bleed, and what it takes to make that bleed again.
+pub struct Suspect {
+    pub bad: Bad,
+    original: Packed,
+    logos: Arc<Logos>,
+}
+
+/// One logo and its bleed, with nothing around it.
+pub struct CutOut {
+    /// Where on the sheet it starts.
+    pub corner: [usize; 2],
+    pub preview: Arc<Preview>,
+}
+
 pub enum Command {
     /// Get a file ready to look at, with this much bleed in millimetres. The
     /// original and its mask are passed along if it has been opened before.
-    Prepare { file: PathBuf, bleed: f32, fixes: Vec<Fix>, before: Option<Original>, mask: Option<Mask> },
+    /// Also looks for logos with bad bleed, if that isn't known yet.
+    Prepare { file: PathBuf, bleed: f32, fixes: Vec<Fix>, before: Option<Original>, mask: Option<Mask>, look: bool },
     /// Make the edge and bleed of one logo again.
     Change { file: PathBuf, bleed: f32, before: Original, fix: Fix },
+    /// Only look for logos with bad bleed, without keeping the file open.
+    Look { file: PathBuf },
     Save { files: Vec<ToSave>, bleed: f32, saving: Saving },
+}
+
+/// What to do with one logo.
+pub enum ForLogo {
+    /// Make it by itself, if its bleed is bad.
+    CutOut { file: PathBuf, bleed: f32, suspect: Arc<Suspect>, fix: Fix },
+    /// Find the settings that make its bleed better.
+    AutoFix { file: PathBuf, bleed: f32, logo: usize, from: Artwork },
+}
+
+/// Where to get the artwork of a logo from.
+pub enum Artwork {
+    Open(Original),
+    Packed(Arc<Suspect>),
 }
 
 /// A file to save, with whatever is already worked out for it.
@@ -52,7 +88,12 @@ pub struct ToSave {
 }
 
 pub enum Event {
-    Before(PathBuf, Original),
+    /// With the logos that look bad, if that was looked into.
+    Before(PathBuf, Original, Option<Vec<Suspect>>),
+    Looked(PathBuf, Vec<Suspect>, Thumb),
+    CutOut { file: PathBuf, bleed: f32, fix: Fix, cut_out: CutOut },
+    /// Nothing if the logo has no streaks.
+    AutoFix { file: PathBuf, logo: usize, fix: Option<Fix> },
     After(PathBuf, f32, Vec<Fix>, Arc<Preview>),
     Changed { file: PathBuf, bleed: f32, fix: Fix, patch: Patch },
     Mask(PathBuf, Mask),
@@ -63,9 +104,10 @@ pub enum Event {
     SavingDone,
 }
 
-pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Event>) {
+pub fn start(wake: impl Fn() + Clone + Send + 'static) -> (Sender<Command>, Sender<ForLogo>, Receiver<Event>) {
     let (commands, todo) = channel();
     let (news, events) = channel();
+    let logos = start_cutting(news.clone(), wake.clone());
     thread::spawn(move || {
         let tell = |event| {
             let _ = news.send(event);
@@ -74,15 +116,19 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
         let mut made = Made::new();
         for command in todo {
             match command {
-                Command::Prepare { file, bleed, fixes, before, mask } => {
-                    let before = match before.map_or_else(|| open(&file), Ok) {
-                        Ok(before) => before,
+                Command::Prepare { file, bleed, fixes, before, mask, look } => {
+                    let opened = match before {
+                        Some(before) => Ok((before, None)),
+                        None => open(&file, look),
+                    };
+                    let (before, bad) = match opened {
+                        Ok(opened) => opened,
                         Err(why) => {
                             tell(Event::Unreadable(file, why));
                             continue;
                         }
                     };
-                    tell(Event::Before(file.clone(), before.clone()));
+                    tell(Event::Before(file.clone(), before.clone(), bad));
                     if mask.is_none() {
                         tell(Event::Mask(file.clone(), Arc::new(trace(before.preview.sheet()))));
                     }
@@ -90,9 +136,13 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
                     tell(Event::After(file, bleed, fixes, Arc::new(after)));
                 }
                 Command::Change { file, bleed, before, fix } => {
-                    let patch = change_bleed(before.preview.sheet(), pixels(bleed), &before.logos, fix);
+                    let patch = change_bleed(before.preview.sheet(), [0, 0], pixels(bleed), &before.logos, fix);
                     tell(Event::Changed { file, bleed, fix, patch });
                 }
+                Command::Look { file } => match look(&file) {
+                    Ok((suspects, thumb)) => tell(Event::Looked(file, suspects, thumb)),
+                    Err(why) => tell(Event::Unreadable(file, why)),
+                },
                 Command::Save { files, bleed, saving } => {
                     for todo in files {
                         let file = todo.file.clone();
@@ -107,14 +157,90 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
             }
         }
     });
-    (commands, events)
+    (commands, logos, events)
 }
 
-fn open(file: &Path) -> Result<Original, String> {
+/// Does the work for single logos next to everything else, so that their sliders
+/// don't have to wait for a file that is being opened.
+fn start_cutting(news: Sender<Event>, wake: impl Fn() + Send + 'static) -> Sender<ForLogo> {
+    let (logos, todo) = channel::<ForLogo>();
+    thread::spawn(move || {
+        let mut last = None;
+        for logo in todo {
+            let news_of_it = match logo {
+                ForLogo::CutOut { file, bleed, suspect, fix } => {
+                    let Unpacked { suspect, corner, original } = unpack(&mut last, suspect);
+                    let cut_out = cut_out(suspect, *corner, original, bleed, fix);
+                    Event::CutOut { file, bleed, fix, cut_out }
+                }
+                ForLogo::AutoFix { file, bleed, logo, from } => {
+                    let fix = match from {
+                        Artwork::Open(Original { preview, logos }) => {
+                            auto_fix(preview.sheet(), [0, 0], pixels(bleed), &logos, logo)
+                        }
+                        Artwork::Packed(suspect) => {
+                            let Unpacked { suspect, corner, original } = unpack(&mut last, suspect);
+                            auto_fix(original, *corner, pixels(bleed), &suspect.logos, logo)
+                        }
+                    };
+                    Event::AutoFix { file, logo, fix }
+                }
+            };
+            let _ = news.send(news_of_it);
+            wake();
+        }
+    });
+    logos
+}
+
+struct Unpacked {
+    suspect: Arc<Suspect>,
+    corner: [usize; 2],
+    original: Sheet,
+}
+
+/// Keeps the last one, as its slider may still be moving.
+fn unpack(last: &mut Option<Unpacked>, suspect: Arc<Suspect>) -> &Unpacked {
+    // Any other one goes first, to make room.
+    last.take_if(|last| !Arc::ptr_eq(&last.suspect, &suspect));
+    last.get_or_insert_with(|| {
+        let (corner, original) = suspect.original.open();
+        Unpacked { suspect, corner, original }
+    })
+}
+
+/// Empty pixels around a logo that is cut out.
+const AROUND: usize = 12;
+
+/// Bad spots with fewer pixels of streaks than this can hardly be seen.
+const TOO_SMALL: f32 = 25.0;
+
+fn open(file: &Path, look: bool) -> Result<(Original, Option<Vec<Suspect>>), String> {
     let mut sheet = load(file)?;
     let logos = Arc::new(Logos::find(&sheet));
+    let suspects = look.then(|| suspects(&sheet, &logos));
     paint_marks(&mut sheet);
-    Ok(Original { preview: Arc::new(Preview::new(sheet)), logos })
+    Ok((Original { preview: Arc::new(Preview::new(sheet)), logos }, suspects))
+}
+
+fn look(file: &Path) -> Result<(Vec<Suspect>, Thumb), String> {
+    let sheet = load(file)?;
+    Ok((suspects(&sheet, &Arc::new(Logos::find(&sheet))), Thumb::of_sheet(&sheet)))
+}
+
+fn suspects(sheet: &Sheet, logos: &Arc<Logos>) -> Vec<Suspect> {
+    let bad = find_bad(sheet, logos).into_par_iter().filter(|bad| bad.score >= TOO_SMALL);
+    bad.map(|bad| Suspect { original: Packed::new(sheet, bad.area, pixels(WIDEST)), bad, logos: logos.clone() })
+        .collect()
+}
+
+fn cut_out(suspect: &Suspect, corner: [usize; 2], original: &Sheet, bleed: f32, fix: Fix) -> CutOut {
+    let patch = change_bleed(original, corner, pixels(bleed), &suspect.logos, fix);
+    let room = pixels(bleed).ceil() as usize + AROUND;
+    let [left, top, right, bottom] = suspect.bad.area;
+    let area = [left.saturating_sub(room), top.saturating_sub(room), right + room, bottom + room];
+    let (corner, sheet) = patch.cut_out(area);
+    CutOut { corner, preview: Arc::new(Preview::new(sheet)) }
 }
 
 fn with_bleed(before: &Original, bleed: f32, fixes: &[Fix]) -> Sheet {
@@ -144,7 +270,7 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
     let output = saving.bleed;
     let before = match before {
         Some(before) => Some(before),
-        None if output.mask && mask.is_none() || output.bleed && after.is_none() => Some(open(&file)?),
+        None if output.mask && mask.is_none() || output.bleed && after.is_none() => Some(open(&file, false)?.0),
         None => None,
     };
     let opened = || before.as_ref().expect("opened when something is missing");
@@ -299,8 +425,23 @@ mod tests {
             // how much to even out its bleed, or -1.
             let set: Vec<f32> = std::env::var("BLEED_AT")
                 .map_or(Vec::new(), |v| v.split(',').map(|v| v.parse().unwrap()).collect());
-            let logos = Logos::find(&sheet);
-            println!("{} logos", logos.count());
+            let start = std::time::Instant::now();
+            let logos = Arc::new(Logos::find(&sheet));
+            let suspects = suspects(&sheet, &logos);
+            println!("{} logos, {} with bad bleed, found in {:.2?}", logos.count(), suspects.len(), start.elapsed());
+            for suspect in &suspects {
+                let start = std::time::Instant::now();
+                let (corner, original) = suspect.original.open();
+                let opened = start.elapsed();
+                let fix = Fix { logo: suspect.bad.logo, clean: 2, even: Some(0.5) };
+                let start = std::time::Instant::now();
+                let alone = change_bleed(&original, corner, pixels(mm), &logos, fix);
+                let made = start.elapsed();
+                let whole = change_bleed(&sheet, [0, 0], pixels(mm), &logos, fix);
+                let same = (alone.left, alone.top) == (whole.left, whole.top) && alone.pixels == whole.pixels;
+                let size = suspect.original.bytes() as f32 / 1e6;
+                println!("  {:?}: {size:.1} MB, opened in {opened:.2?}, made in {made:.2?}, same: {same}", suspect.bad);
+            }
             (0..logos.count()).for_each(|i| println!("  {i} {:?}", logos.area(i)));
             let start = std::time::Instant::now();
             let fix = |s: &[f32]| Fix {
@@ -313,10 +454,10 @@ mod tests {
             println!("bleed: {:.2?}", start.elapsed());
             if let Some(fix) = fixes.first() {
                 let start = std::time::Instant::now();
-                let before = open(Path::new(file)).unwrap();
+                let (before, _) = open(Path::new(file), false).unwrap();
                 println!("open again: {:.2?}", start.elapsed());
                 let start = std::time::Instant::now();
-                let patch = change_bleed(before.preview.sheet(), pixels(mm), &logos, *fix);
+                let patch = change_bleed(before.preview.sheet(), [0, 0], pixels(mm), &logos, *fix);
                 let made = start.elapsed();
                 let same = |(i, pixel): (usize, &Option<_>)| {
                     let at = (patch.top + i / patch.width) * sheet.width + patch.left + i % patch.width;
@@ -332,7 +473,7 @@ mod tests {
             }
             println!("{file}: read {read:.2?}, {} mark pixels", sheet.marks.len());
             if let Ok(to) = std::env::var("MASK_OUT") {
-                let opened = open(Path::new(file)).unwrap();
+                let (opened, _) = open(Path::new(file), false).unwrap();
                 let start = std::time::Instant::now();
                 let shapes = trace(opened.preview.sheet());
                 let count: usize = shapes.iter().map(|s| s.segments.len()).sum();

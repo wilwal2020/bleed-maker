@@ -5,6 +5,10 @@
 //! stretch. Those that clearly differ, and have that colour further in behind
 //! them, get it too. So do single outermost pixels that stand out. Opacity never
 //! changes, so the logo keeps its shape.
+//!
+//! An outline of only a pixel or two differs from what is behind it as well. But
+//! it has the same colour as the outermost pixels further along the edge, so there
+//! those show the colour.
 
 use crate::{
     even::Field,
@@ -15,6 +19,10 @@ use crate::{
 const BAND: usize = 4;
 /// How far along the edge to look, in pixels.
 const ALONG: f32 = 30.0;
+/// The same, for the colour of only the outermost pixels.
+const FAR_ALONG: f32 = 90.0;
+/// How much better that one has to fit them to be used.
+const BETTER: f32 = 12.0;
 /// Colour difference (all inks together) up to which a pixel stays as it is, and
 /// from which it is replaced altogether.
 const FINE: f32 = 35.0;
@@ -68,10 +76,25 @@ pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [us
     let difference = |pixel: &Pixel, wanted: [u8; 4]| -> f32 {
         (0..4).map(|i| f32::from(pixel[i].abs_diff(wanted[i]))).sum()
     };
+    let outermost: Vec<(u32, u32, Pixel)> = edge
+        .iter()
+        .map(|&(x, y)| (x + corner[0] as u32, y + corner[1] as u32, sheet.pixels[y as usize * width + x as usize]))
+        .collect();
+    let outer: Vec<_> = outermost.iter().map(|&(x, y, [c, m, ye, k, _])| (x, y, [c, m, ye, k])).collect();
+    let outer = Field::new(&outer, reach as f32, FAR_ALONG);
+    let is_thin = outermost.iter().map(|&(x, y, pixel)| {
+        let off = |from: &Field| difference(&pixel, from.at(x as usize, y as usize));
+        (x, y, [if off(&field) > off(&outer) + BETTER { 255 } else { 0 }, 0, 0, 0])
+    });
+    let is_thin = Field::new(&is_thin.collect::<Vec<_>>(), reach as f32, ALONG);
+    let wanted_at = |x: usize, y: usize| {
+        let (x, y) = (x + corner[0], y + corner[1]);
+        if is_thin.at(x, y)[0] > 127 { outer.at(x, y) } else { field.at(x, y) }
+    };
     // How deep the pixels are that have the colour of the edge, in this box.
     let mut line = vec![-1.0_f32; far.len()];
     for &(x, y, far) in near.iter().filter(|(x, y, _)| shape[y * width + x]) {
-        let wanted = field.at(x + corner[0], y + corner[1]);
+        let wanted = wanted_at(x, y);
         if difference(&sheet.pixels[y * width + x], wanted) < (FINE + ODD) / 2.0 {
             line[(y - top) * wide + x - left] = far;
         }
@@ -94,7 +117,7 @@ pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [us
         if !within || pixel[4] == 0 {
             continue;
         }
-        let wanted = field.at(x + corner[0], y + corner[1]);
+        let wanted = wanted_at(x, y);
         let part = ((difference(pixel, wanted) - FINE) / (ODD - FINE)).clamp(0.0, 1.0);
         for i in 0..4 {
             let (own, wanted) = (f32::from(pixel[i]), f32::from(wanted[i]));
@@ -151,6 +174,28 @@ mod tests {
             // The line and what is inside it stay exactly as they were.
             assert!((0..pixels.len()).all(|i| ![PINK, DARK].contains(&original.pixels[i])
                 || pixels[i] == original.pixels[i]));
+        }
+    }
+
+    #[test]
+    fn a_thin_outline_stays() {
+        for thick in [1, 2] {
+            let mut original = neon();
+            for (i, pixel) in original.pixels.iter_mut().enumerate().filter(|(_, pixel)| pixel[4] > 0) {
+                let (x, y) = (i % 300, i / 300);
+                let deep = (x - 50).min(249 - x).min(y - 50).min(249 - y);
+                let odd = deep == 0 && x == 50 && (120..150).contains(&y);
+                *pixel = if odd { RED } else if deep < thick { PINK } else { DARK };
+            }
+            let logos = Logos::find(&original);
+            for clean in [1, 2, 5] {
+                let mut sheet = original.clone();
+                add_bleed(&mut sheet, 12.0, &logos, &[Fix { logo: 0, clean, even: None }]);
+                for (i, (new, old)) in sheet.pixels.iter().zip(&original.pixels).enumerate().filter(|(_, p)| p.1[4] > 0) {
+                    let wanted = if *old == RED { PINK } else { *old };
+                    assert!((0..5).all(|c| new[c].abs_diff(wanted[c]) <= 3), "{thick} {clean} {i}: {new:?} {old:?}");
+                }
+            }
         }
     }
 

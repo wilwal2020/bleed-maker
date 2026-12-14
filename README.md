@@ -29,9 +29,19 @@
 with the mask path, or both in one PDF. The bleed carries the colour of the artwork's own edge
 outwards. Registration marks get none.
 
-**Fix one logo.** Click a logo on the sheet:
-- **Clean edge** repaints odd pixels left on its edge.
-- **Smooth bleed** takes the streaks out of its bleed.
+**Fix one logo.** Click a logo on the sheet, or point at it and press a key:
+- **Clean edge** (C) repaints odd pixels left on its edge.
+- **Smooth bleed** (S) takes the streaks out of its bleed.
+- **Auto fix** (A) tries the settings of both. It cleans odd pixels off the edge, takes the streaks out
+  of the bleed, and changes as little else as it can. The same key undoes it.
+
+After C or S, the mouse wheel moves the slider. Escape gives the wheel back to zooming, and
+the same key again turns the fix off.
+
+**Find bad bleed.** The bar on the right shows the logos that have streaks in their bleed, from every
+file. They come from a few leftover pixels on the edge, and each logo has its own sliders to fix it.
+The mouse wheel scrolls the list. Click a logo to zoom it with the wheel instead, and drag to move it
+around. The button in its corner shows it on its sheet. Drag the side of the bar to make it wider.
 
 **Image to vector.** Choose how many colours, make some of them see-through, add bleed, and save it as
 shapes or as an image.
@@ -43,7 +53,9 @@ shapes or as an image.
   changed under **Settings**.
 - Sheets are worked on at 300 pixels per inch, and RGB images are converted to FOGRA39 inks.
 - Everything happens on your own computer. Nothing is uploaded.
+- The slider at the top changes how bright the see-through background is. It is never saved in a file.
 - Right-click shows the original for as long as you hold it, and Space shows the mask path.
+  All keys can be changed under **Settings**.
 
 ## Build it yourself
 

@@ -8,7 +8,7 @@ use std::{
 
 use eframe::egui::{InputState, Key, PointerButton};
 
-use crate::paste;
+use crate::{look::BACKDROP, paste};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -16,8 +16,31 @@ pub struct Settings {
     /// Held down to show the original, or the mask path.
     pub original: Hold,
     pub path: Hold,
+    /// Pressed on a logo to clean its edge, to smooth its bleed, or to find out
+    /// which of those it needs.
+    pub clean: Hold,
+    pub smooth: Hold,
+    pub auto: Hold,
     pub behind_path: Behind,
+    /// How bright the see-through background is, from 0 to 1.
+    pub backdrop: f32,
     pub window: Window,
+    pub bad: BadBar,
+}
+
+/// The most bleed that can be chosen, in millimetres.
+pub const WIDEST: f32 = 5.0;
+
+/// The bar with the logos whose bleed looks bad.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BadBar {
+    pub shown: bool,
+    pub width: f32,
+}
+
+impl BadBar {
+    pub const NARROWEST: f32 = 300.0;
+    const STANDARD: Self = Self { shown: true, width: 340.0 };
 }
 
 /// What to show behind the mask path.
@@ -87,8 +110,13 @@ impl Default for Settings {
             saving: Saving::default(),
             original: Hold::Mouse(PointerButton::Secondary),
             path: Hold::Key(Key::Space),
+            clean: Hold::Key(Key::C),
+            smooth: Hold::Key(Key::S),
+            auto: Hold::Key(Key::A),
             behind_path: Behind::Bleed,
+            backdrop: BACKDROP,
             window: Window { size: [1240.0, 800.0], maximised: false },
+            bad: BadBar::STANDARD,
         }
     }
 }
@@ -219,9 +247,16 @@ impl Settings {
                 "together ending" => me.saving.together_ending = ending(),
                 "original" => me.original = Hold::from_name(value).unwrap_or(me.original),
                 "path" => me.path = Hold::from_name(value).unwrap_or(me.path),
+                "clean edge" => me.clean = Hold::from_name(value).unwrap_or(me.clean),
+                "smooth bleed" => me.smooth = Hold::from_name(value).unwrap_or(me.smooth),
+                "auto fix" => me.auto = Hold::from_name(value).unwrap_or(me.auto),
                 "behind path" => {
                     let known = Behind::ALL.iter().find(|(_, name)| *name == value);
                     me.behind_path = known.map_or(me.behind_path, |(behind, _)| *behind);
+                }
+                "background" => {
+                    let brightness = value.parse().ok().filter(|v: &f32| v.is_finite());
+                    me.backdrop = brightness.map_or(me.backdrop, |v| v.clamp(0.0, 1.0));
                 }
                 "window" => {
                     let size: Vec<f32> = value.split('x').filter_map(|part| part.parse().ok()).collect();
@@ -233,8 +268,27 @@ impl Settings {
                     }
                 }
                 "maximised" => me.window.maximised = value == "yes",
+                "bad bleed shown" => me.bad.shown = value == "yes",
+                "bad bleed width" => {
+                    let width = value.parse().ok().filter(|width: &f32| width.is_finite());
+                    me.bad.width = width.unwrap_or(me.bad.width).max(BadBar::NARROWEST);
+                }
                 _ => {}
             }
+        }
+        // Settings from before these three had keys may already use them.
+        let free = |taken: [Hold; 4]| {
+            let mut keys = [Key::C, Key::S, Key::E, Key::B, Key::A].into_iter().map(Hold::Key);
+            keys.find(|key| !taken.contains(key)).unwrap_or(Hold::Key(Key::C))
+        };
+        if [me.original, me.path].contains(&me.clean) {
+            me.clean = free([me.original, me.path, me.smooth, me.auto]);
+        }
+        if [me.original, me.path, me.clean].contains(&me.smooth) {
+            me.smooth = free([me.original, me.path, me.clean, me.auto]);
+        }
+        if [me.original, me.path, me.clean, me.smooth].contains(&me.auto) {
+            me.auto = free([me.original, me.path, me.clean, me.smooth]);
         }
         me
     }
@@ -257,9 +311,15 @@ impl Settings {
             ("together ending", &saving.together_ending),
             ("original", self.original.name()),
             ("path", self.path.name()),
+            ("clean edge", self.clean.name()),
+            ("smooth bleed", self.smooth.name()),
+            ("auto fix", self.auto.name()),
             ("behind path", self.behind_path.name()),
+            ("background", &self.backdrop.to_string()),
             ("window", &format!("{width}x{height}")),
             ("maximised", yes_no(self.window.maximised)),
+            ("bad bleed shown", yes_no(self.bad.shown)),
+            ("bad bleed width", &self.bad.width.to_string()),
         ];
         let mut text: String = lines.iter().map(|(key, value)| format!("{key}={value}\n")).collect();
         if let Some(folder) = &saving.folder {
@@ -288,14 +348,26 @@ mod tests {
             },
             original: Hold::Key(Key::Q),
             path: Hold::Mouse(PointerButton::Extra1),
+            clean: Hold::Key(Key::S),
+            smooth: Hold::Mouse(PointerButton::Middle),
+            auto: Hold::Key(Key::F),
             behind_path: Behind::Nothing,
+            backdrop: 0.25,
             window: Window { size: [1300.5, 900.0], maximised: true },
+            bad: BadBar { shown: false, width: 512.5 },
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
         assert_eq!(Settings::parse(&Settings::default().to_text()), Settings::default());
         assert_eq!(Settings::parse(""), Settings::default());
+        // No two do the same, also when an older choice is in the way.
+        let old = Settings::parse("original=C\npath=E");
+        assert_eq!([old.clean, old.smooth], [Hold::Key(Key::B), Hold::Key(Key::S)]);
+        let old = Settings::parse("original=A\nsmooth bleed=E");
+        assert_eq!([old.clean, old.smooth, old.auto], [Hold::Key(Key::C), Hold::Key(Key::E), Hold::Key(Key::S)]);
         // A window too small to use is left out.
         assert_eq!(Settings::parse("window=3x2\nwindow=NaNxinf"), Settings::default());
+        assert_eq!(Settings::parse("bad bleed width=2").bad, BadBar { width: 300.0, ..BadBar::STANDARD });
+        assert_eq!(Settings::parse("background=7").backdrop, 1.0);
         // One from before the window had to be larger grows a little.
         assert_eq!(Settings::parse("window=900x700").window.size, [SMALLEST_WINDOW[0], 700.0]);
     }

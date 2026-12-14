@@ -8,12 +8,14 @@ use std::{
 
 use eframe::egui::{
     self, Align, Button, Color32, CursorIcon, Frame, Label, Layout, Margin, Painter, Pos2, Rect, Response,
-    RichText, ScrollArea, Sense, Stroke, TextureHandle, Ui, Vec2, vec2,
+    RichText, ScrollArea, Sense, Slider, Stroke, TextureHandle, Ui, UiBuilder, Vec2, vec2,
 };
 
 use crate::{
     image_file::KINDS,
-    settings::{Hold, Output},
+    look::{self, AROUND, BACKDROP, bold, look, number, slide, tick},
+    settings::{Hold, Output, WIDEST},
+    thumb::Thumb,
 };
 
 // ----------------------------------------------------------------------- list
@@ -70,6 +72,7 @@ pub struct Row<'a> {
     pub chosen: bool,
     /// Opened and worked out.
     pub ready: bool,
+    pub thumb: Option<&'a Thumb>,
 }
 
 /// Asks for images and PDFs.
@@ -84,11 +87,12 @@ pub enum Picked {
     Remove(PathBuf),
 }
 
-pub fn list<'a>(ui: &mut Ui, height: f32, rows: impl Iterator<Item = Row<'a>>) -> Option<Picked> {
+/// The files, with a picture of each on a background this bright.
+pub fn list<'a>(ui: &mut Ui, height: f32, backdrop: f32, rows: impl Iterator<Item = Row<'a>>) -> Option<Picked> {
     let mut picked = None;
     ScrollArea::vertical().max_height(height).auto_shrink([false, false]).show(ui, |ui| {
         for row in rows {
-            let response = draw_row(ui, &row);
+            let response = draw_row(ui, &row, backdrop);
             if response.clicked() {
                 picked = Some(Picked::Select(row.path.to_owned()));
             }
@@ -103,15 +107,22 @@ pub fn list<'a>(ui: &mut Ui, height: f32, rows: impl Iterator<Item = Row<'a>>) -
     picked
 }
 
-fn draw_row(ui: &mut Ui, item: &Row) -> Response {
+/// Room for the picture of a file, and where the text beside it starts.
+const THUMB: Vec2 = vec2(48.0, 40.0);
+const TEXT: f32 = 62.0;
+
+fn draw_row(ui: &mut Ui, item: &Row, backdrop: f32) -> Response {
     let fill = if item.chosen { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
-    let frame = Frame::new().fill(fill).corner_radius(6).inner_margin(Margin::symmetric(10, 8));
+    // Room for a small picture on the left.
+    let margin = Margin { left: TEXT as i8, right: 8, top: 8, bottom: 9 };
+    let frame = Frame::new().fill(fill).corner_radius(2).inner_margin(margin);
     let row = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.add(Label::new(RichText::new(file_name(item.path)).strong()).truncate().selectable(false));
+        ui.add(Label::new(file_name(item.path)).truncate().selectable(false));
+        ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
         // Leave room for the check mark.
-        let room = vec2(ui.available_width() - 24.0, 0.0);
+        let room = vec2(ui.available_width() - 20.0, 0.0);
         let text = ui.allocate_ui(room, |ui| {
             match item.status {
                 Status::Waiting | Status::Saving => {
@@ -135,6 +146,8 @@ fn draw_row(ui: &mut Ui, item: &Row) -> Response {
         text.response.rect.center().y
     });
     let place = row.response.rect;
+    let middle = place.left_top() + vec2(6.0 + THUMB.x / 2.0, 26.0);
+    draw_thumb(ui, Rect::from_center_size(middle, THUMB), item, backdrop);
     let check = match item.status {
         Status::Saved(_) => Some(good_colour(ui)),
         Status::Waiting if item.ready => Some(ui.visuals().weak_text_color()),
@@ -143,7 +156,7 @@ fn draw_row(ui: &mut Ui, item: &Row) -> Response {
     if let Some(progress) = item.progress {
         draw_bar(ui, place, progress.part());
     } else if let Some(colour) = check {
-        draw_check(ui, egui::pos2(place.right() - 18.0, row.inner), colour);
+        draw_check(ui, egui::pos2(place.right() - 16.0, row.inner), colour);
     }
     let row = row.response.interact(Sense::click()).on_hover_text(item.path.display().to_string());
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, item.chosen, file_name(item.path)));
@@ -158,17 +171,18 @@ pub fn list_header(ui: &mut Ui, files: usize, clearing: &mut bool, saving: bool)
         1 => "1 file".to_string(),
         n => format!("{n} files"),
     };
-    let size = vec2(ui.available_width(), 30.0);
+    let size = vec2(ui.available_width(), 28.0);
     let mut clear = false;
     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
         let text = if *clearing { format!("Clear {count}?") } else { count };
-        ui.label(RichText::new(text).strong());
+        ui.label(RichText::new(text).weak());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if files == 0 {
                 return;
             }
             if !*clearing {
-                let button = ui.add_enabled(!saving, Button::new("Clear files"));
+                ui.visuals_mut().widgets.inactive.fg_stroke.color = look(ui).soft;
+                let button = ui.add_enabled(!saving, Button::new("Clear files").frame(false));
                 let button = button.on_hover_text("Empties this list. Nothing is deleted from your computer");
                 *clearing = button.clicked();
                 return;
@@ -199,7 +213,6 @@ pub struct Footer<'a> {
 #[derive(Default)]
 pub struct Pressed {
     pub save: bool,
-    pub settings: bool,
     pub add: bool,
     pub paste: bool,
     /// Something about what to save was changed.
@@ -211,21 +224,23 @@ pub struct Pressed {
 /// For the buttons that paste.
 pub const PASTE_HINT: &str = "A copied image, or files copied in a folder. Ctrl+V does the same";
 
-const LINE: f32 = 34.0;
+const LINE: f32 = 30.0;
+const THIN: f32 = 24.0;
 const GAP: f32 = 8.0;
 
 impl Footer<'_> {
     pub fn height(&self) -> f32 {
-        let lines = if self.as_image.is_some() { 4.0 } else { 3.0 };
-        42.0 + lines * (LINE + GAP) + 12.0
+        let more = f32::from(self.as_image.is_some()) * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP);
+        42.0 + 2.0 * (THIN + GAP) + LINE + GAP + more + 20.0
     }
 
     pub fn show(mut self, ui: &mut Ui) -> Pressed {
         let mut pressed = Pressed::default();
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let wide = ui.available_width();
-            let line = |ui: &mut Ui, content: &mut dyn FnMut(&mut Ui)| {
-                ui.allocate_ui_with_layout(vec2(wide, LINE), Layout::left_to_right(Align::Center), |ui| content(ui));
+            let line = |ui: &mut Ui, height: f32, content: &mut dyn FnMut(&mut Ui)| {
+                let layout = Layout::left_to_right(Align::Center);
+                ui.allocate_ui_with_layout(vec2(wide, height), layout, |ui| content(ui));
             };
             let text = match (self.saving, self.waiting) {
                 (true, _) => "Saving…".to_string(),
@@ -234,31 +249,32 @@ impl Footer<'_> {
             };
             ui.spacing_mut().item_spacing.y = GAP;
             let wanted = self.output.bleed || self.output.mask;
-            let button = primary(ui, &text).min_size(vec2(wide, 42.0));
-            pressed.save = ui.add_enabled(!self.saving && wanted && self.waiting > 0, button).clicked();
-            ui.add_space(4.0);
+            let ready = !self.saving && wanted && self.waiting > 0;
+            line(ui, 42.0, &mut |ui| {
+                let button = primary(ui, &text).min_size(vec2(wide, 42.0));
+                pressed.save = ui.add_enabled(ready, button).clicked();
+            });
+            ui.add_space(2.0);
 
             let (before, output) = (*self.output, &mut *self.output);
-            line(ui, &mut |ui| {
+            line(ui, THIN, &mut |ui| {
                 let both = output.bleed && output.mask;
-                ui.add_enabled(!self.saving && both, egui::Checkbox::new(&mut output.together, "Both in one file"))
+                ui.add_enabled_ui(!self.saving && both, |ui| tick(ui, &mut output.together, "Both in one file"))
+                    .inner
                     .on_hover_text("One PDF with two layers: the artwork with bleed, and the mask path under it")
                     .on_disabled_hover_text("For when both the bleed file and the mask file are ticked");
             });
-            line(ui, &mut |ui| {
+            line(ui, THIN, &mut |ui| {
                 ui.add_enabled_ui(!self.saving, |ui| {
-                    ui.spacing_mut().item_spacing.x = 14.0;
-                    ui.checkbox(&mut output.bleed, "Bleed file");
-                    ui.checkbox(&mut output.mask, "Mask file");
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    pressed.settings = ui.add_enabled(!self.saving, Button::new("Settings")).clicked();
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    tick(ui, &mut output.bleed, "Bleed file");
+                    tick(ui, &mut output.mask, "Mask file");
                 });
             });
             if let Some(as_image) = &mut self.as_image {
                 let was = **as_image;
                 let on = !self.saving && output.bleed;
-                line(ui, &mut |ui| {
+                line(ui, THIN, &mut |ui| {
                     ui.label("Save as");
                     ui.add_enabled_ui(on, |ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
@@ -273,23 +289,47 @@ impl Footer<'_> {
             pressed.again |= output.bleed && !before.bleed
                 || output.mask && !before.mask
                 || output.one_file() != before.one_file();
-            line(ui, &mut |ui| {
-                pressed.add = ui.button("Add files").clicked();
-                pressed.paste = ui.button("Paste").on_hover_text(PASTE_HINT).clicked();
-                if let Some(to) = self.saved
-                    && ui.button("Show in folder").clicked()
-                {
-                    show_in_folder(to);
-                }
+            line(ui, LINE, &mut |ui| {
+                let half = vec2((wide - ui.spacing().item_spacing.x) / 2.0, LINE);
+                pressed.add = ui.add(Button::new("Add files").min_size(half)).clicked();
+                pressed.paste = ui.add(Button::new("Paste").min_size(half)).on_hover_text(PASTE_HINT).clicked();
             });
+            if let Some(to) = self.saved {
+                line(ui, LINE, &mut |ui| {
+                    if ui.add(Button::new("Show in folder").min_size(vec2(wide, LINE))).clicked() {
+                        show_in_folder(to);
+                    }
+                });
+            }
+            ui.add_space(2.0);
+            look::divider(ui);
         });
         pressed
     }
 }
 
-/// The field for the width of the bleed, in millimetres.
+/// The width of the bleed, in millimetres: a number to type, and a slider.
 pub fn bleed_field(ui: &mut Ui, bleed: &mut f32, enabled: bool) -> Response {
-    millimetres(ui, "Bleed", bleed, 0.1..=5.0, 0.02, enabled)
+    ui.add_enabled_ui(enabled, |ui| {
+        let (size, layout) = (vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center));
+        let field = ui.allocate_ui_with_layout(size, layout, |ui| {
+            ui.label("Bleed");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.label(number("mm").weak());
+                let field = egui::DragValue::new(bleed).range(0.1..=WIDEST).speed(0.02).fixed_decimals(1);
+                look::big_number(ui, field.update_while_editing(false))
+            })
+            .inner
+        });
+        let field = field.inner.on_hover_text("Click to type, or drag");
+        field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, enabled, "Bleed"));
+        let slider = Slider::new(bleed, 0.1..=WIDEST).step_by(0.1).show_value(false);
+        let slider = slide(ui, slider, ui.available_width());
+        slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, enabled, "Bleed"));
+        field | slider
+    })
+    .inner
 }
 
 /// A name with a field for millimetres on the right.
@@ -311,7 +351,7 @@ pub fn millimetres(
                 .suffix(" mm");
             let response = ui.add_enabled(enabled, field);
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, name));
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(RichText::new(name).strong()));
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.label(name));
             response
         })
         .inner
@@ -343,7 +383,9 @@ pub struct View {
 pub const WHOLE_SHEET: View = View { middle: Vec2::ZERO, zoom: None };
 
 /// Width of two squares of the background pattern, in screen pixels.
-const CHECKER: f32 = 20.0;
+const CHECKER: f32 = 16.0;
+/// Height of the line of text below the sheet.
+const STATUS: f32 = 30.0;
 /// How far out to zoom, compared to fitting the whole sheet.
 const FURTHEST: f32 = 0.2;
 /// How much of the sheet always stays in view, in points.
@@ -351,8 +393,10 @@ const IN_VIEW: f32 = 60.0;
 
 /// The part of the window that shows the sheet.
 pub struct Canvas {
-    space: Rect,
+    pub space: Rect,
     pub response: Response,
+    /// How much to keep free around the whole sheet.
+    margin: f32,
 }
 
 /// Where the sheet is drawn.
@@ -377,9 +421,42 @@ impl Spot {
 }
 
 impl Canvas {
-    pub fn new(ui: &mut Ui) -> Self {
-        let (space, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-        Self { space, response }
+    /// All the room there is, with a line for text below it. Gives the place for that
+    /// too.
+    pub fn board(ui: &mut Ui) -> (Self, Rect) {
+        let whole = ui.available_rect_before_wrap();
+        let mut space = whole;
+        space.max.y -= STATUS;
+        let response = ui.allocate_rect(space, Sense::click_and_drag());
+        let look = look(ui);
+        ui.painter().rect_filled(whole, 0.0, look.header);
+        ui.painter().rect_filled(space, 0.0, look.board);
+        let line = Stroke::new(1.0, look.line);
+        ui.painter().hline(whole.x_range(), space.bottom(), line);
+        let below = Rect::from_min_max(egui::pos2(whole.left(), space.bottom()), whole.max);
+        (Self { space, response, margin: AROUND }, below)
+    }
+
+    pub fn sized(ui: &mut Ui, size: Vec2) -> Self {
+        let (space, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
+        Self { space, response, margin: 10.0 }
+    }
+
+    /// The crop marks around this part of the sheet, given in sheet pixels, and its
+    /// size.
+    pub fn marks(&self, ui: &Ui, spot: Spot, artwork: Rect, about: &str) {
+        let scale = ui.ctx().pixels_per_point();
+        let place = |corner: Pos2| spot.in_window(corner.to_vec2(), scale);
+        let area = Rect::from_min_max(place(artwork.min), place(artwork.max));
+        let painter = ui.painter().with_clip_rect(self.space);
+        let colour = look(ui).marks;
+        look::crop_marks(&painter, area, colour);
+        let text = format!("{}{about}", look::in_millimetres(artwork.size()));
+        let text = painter.layout_no_wrap(text, egui::FontId::monospace(11.0), colour);
+        // Between the marks below the sheet.
+        if text.size().x + 24.0 < area.width() {
+            painter.galley(area.right_bottom() + vec2(-10.0 - text.size().x, 10.0), text, colour);
+        }
     }
 
     /// For when there is nothing to show.
@@ -397,19 +474,52 @@ impl Canvas {
         ready && ui.input(|i| hold.is_held(i))
     }
 
+    /// Whether this was pressed just now. Keys only count outside text fields.
+    pub fn pressed(&self, ui: &Ui, hold: Hold) -> bool {
+        let typing = ui.ctx().text_edit_focused();
+        ui.input(|i| match hold {
+            Hold::Key(wanted) => {
+                !typing
+                    && i.events.iter().any(|event| {
+                        matches!(event, egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. }
+                            if *key == wanted && !modifiers.ctrl && !modifiers.alt && !modifiers.command)
+                    })
+            }
+            Hold::Mouse(button) => self.response.contains_pointer() && i.pointer.button_pressed(button),
+        })
+    }
+
+    /// How many notches the mouse wheel was turned up just now. With Ctrl it zooms.
+    pub fn notches(&self, ui: &Ui) -> f32 {
+        ui.input(|i| {
+            if !i.pointer.hover_pos().is_some_and(|pointer| self.space.contains(pointer)) {
+                return 0.0;
+            }
+            let turns = i.events.iter().filter_map(|event| match event {
+                egui::Event::MouseWheel { unit, delta, modifiers, .. } if !modifiers.ctrl && !modifiers.command => {
+                    // A touchpad counts in points.
+                    Some(if *unit == egui::MouseWheelUnit::Point { delta.y / 50.0 } else { delta.y })
+                }
+                _ => None,
+            });
+            turns.sum()
+        })
+    }
+
     /// Moves the view with the mouse. Zooms in until a sheet pixel is this many
-    /// screen pixels.
-    pub fn look(&self, ui: &Ui, view: &mut View, sheet: Vec2, closest: f32) -> Spot {
+    /// screen pixels. The wheel can be left for something else.
+    pub fn look(&self, ui: &Ui, view: &mut View, sheet: Vec2, closest: f32, use_wheel: bool) -> Spot {
         let (space, response) = (self.space, &self.response);
         let scale = ui.ctx().pixels_per_point();
         let screen = space.size() * scale;
-        let fit = (screen.x / sheet.x).min(screen.y / sheet.y);
+        let room = (screen - Vec2::splat(2.0 * self.margin * scale)).max(Vec2::splat(20.0));
+        let fit = (room.x / sheet.x).min(room.y / sheet.y);
         let mut zoom = view.zoom.unwrap_or(fit);
         let mut middle = if view.zoom.is_some() { view.middle } else { sheet / 2.0 };
 
         if let Some(pointer) = response.hover_pos() {
             let (wheel, pinch) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
-            let change = (wheel * 0.006).exp() * pinch;
+            let change = if use_wheel { (wheel * 0.006).exp() * pinch } else { pinch };
             if change != 1.0 {
                 // Keep the spot under the pointer where it is.
                 let off = (pointer - space.center()) * scale;
@@ -469,39 +579,53 @@ impl Canvas {
     }
 }
 
-/// The pattern behind the sheet, and whether it is the dark one.
-#[derive(Default)]
-pub struct Checkers(Option<(bool, TextureHandle)>);
+/// The pattern behind the sheet.
+pub struct Checkers {
+    /// From 0 to 1.
+    pub brightness: f32,
+    /// With the greys it was made of.
+    texture: Option<([u8; 2], TextureHandle)>,
+}
 
-impl Checkers {
-    fn texture(&mut self, ui: &Ui) -> egui::TextureId {
-        let dark = ui.visuals().dark_mode;
-        if self.0.as_ref().is_none_or(|(d, _)| *d != dark) {
-            let (a, b) = if dark { (92, 104) } else { (206, 222) };
-            let pattern = egui::ColorImage::from_gray([2, 2], &[a, b, b, a]);
-            let options =
-                egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::NEAREST };
-            self.0 = Some((dark, ui.ctx().load_texture("checkers", pattern, options)));
-        }
-        self.0.as_ref().expect("made above").1.id()
+impl Default for Checkers {
+    fn default() -> Self {
+        Self { brightness: BACKDROP, texture: None }
     }
 }
 
-/// The buttons that put the view back, for the right end of a line.
+impl Checkers {
+    fn texture(&mut self, ui: &Ui) -> egui::TextureId {
+        let greys = look::backdrop(self.brightness);
+        if self.texture.as_ref().is_none_or(|(made_of, _)| *made_of != greys) {
+            let [a, b] = greys;
+            let pattern = egui::ColorImage::from_gray([2, 2], &[a, b, b, a]);
+            let options =
+                egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::NEAREST };
+            self.texture = Some((greys, ui.ctx().load_texture("checkers", pattern, options)));
+        }
+        self.texture.as_ref().expect("made above").1.id()
+    }
+}
+
+/// The line of text below the sheet.
+pub fn status_line(ui: &mut Ui, place: Rect, text: impl FnOnce(&mut Ui)) {
+    let layout = Layout::left_to_right(Align::Center);
+    ui.scope_builder(UiBuilder::new().max_rect(place.shrink2(vec2(12.0, 0.0))).layout(layout), text);
+}
+
+/// The buttons that put the view back, from right to left.
 pub fn view_buttons(ui: &mut Ui, view: &mut View, sheet: Option<Vec2>) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        if ui.button("100%").clicked() {
-            if view.zoom.is_none()
-                && let Some(size) = sheet
-            {
-                view.middle = size / 2.0;
-            }
-            view.zoom = Some(1.0);
+    if ui.button("100%").on_hover_text("Show every pixel").clicked() {
+        if view.zoom.is_none()
+            && let Some(size) = sheet
+        {
+            view.middle = size / 2.0;
         }
-        if ui.button("Fit").on_hover_text("Show the whole sheet").clicked() {
-            *view = WHOLE_SHEET;
-        }
-    });
+        view.zoom = Some(1.0);
+    }
+    if ui.button("Fit").on_hover_text("Show the whole sheet").clicked() {
+        *view = WHOLE_SHEET;
+    }
 }
 
 // ---------------------------------------------------------------------- small
@@ -513,31 +637,45 @@ pub fn hint(hold: Hold) -> String {
     }
 }
 
+/// The button that matters most.
 pub fn primary<'a>(ui: &Ui, text: &str) -> Button<'a> {
-    let (fill, ink) = if ui.visuals().dark_mode {
-        (Color32::from_gray(238), Color32::from_gray(18))
-    } else {
-        (Color32::from_gray(24), Color32::WHITE)
+    let look = look(ui);
+    Button::new(bold(text, 13.5).color(look.on_accent)).fill(look.accent).stroke(Stroke::new(1.0, look.accent))
+}
+
+/// The picture of a file, or an empty sheet while there is none.
+fn draw_thumb(ui: &Ui, room: Rect, item: &Row, backdrop: f32) {
+    let look = look(ui);
+    let size = match item.thumb {
+        Some(thumb) => thumb.size() * (room.width() / thumb.size().x).min(room.height() / thumb.size().y),
+        None => vec2(40.0, 28.0),
     };
-    Button::new(RichText::new(text).strong().color(ink)).fill(fill)
+    let place = Rect::from_center_size(room.center(), size);
+    if let Some(thumb) = item.thumb {
+        ui.painter().rect_filled(place, 0.0, look::flat_backdrop(backdrop));
+        let whole = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+        ui.painter().image(thumb.texture(ui.ctx()).id(), place, whole, Color32::WHITE);
+    }
+    let line = Stroke::new(1.0, if item.chosen { look.accent } else { look.edge });
+    ui.painter().rect_stroke(place, 0.0, line, egui::StrokeKind::Outside);
 }
 
 /// A thin bar along the bottom of a row.
 fn draw_bar(ui: &Ui, row: Rect, part: f32) {
     let line = Rect::from_min_max(
-        egui::pos2(row.left() + 10.0, row.bottom() - 5.0),
-        egui::pos2(row.right() - 10.0, row.bottom() - 2.0),
+        egui::pos2(row.left() + TEXT, row.bottom() - 5.0),
+        egui::pos2(row.right() - 8.0, row.bottom() - 3.0),
     );
     let mut done = line;
     done.set_width(line.width() * part);
-    ui.painter().rect_filled(line, 1.5, ui.visuals().widgets.noninteractive.bg_stroke.color);
-    ui.painter().rect_filled(done, 1.5, good_colour(ui));
+    ui.painter().rect_filled(line, 0.0, look(ui).edge);
+    ui.painter().rect_filled(done, 0.0, look(ui).accent);
     ui.ctx().request_repaint_after(Duration::from_millis(16));
 }
 
 fn draw_check(ui: &Ui, middle: Pos2, colour: Color32) {
-    let points = [vec2(-5.5, 0.0), vec2(-1.5, 4.0), vec2(6.0, -4.5)].map(|off| middle + off);
-    ui.painter().add(egui::Shape::line(points.to_vec(), Stroke::new(2.0, colour)));
+    let points = [vec2(-4.5, 0.0), vec2(-1.5, 3.0), vec2(4.5, -3.5)].map(|off| middle + off);
+    ui.painter().add(egui::Shape::line(points.to_vec(), Stroke::new(1.5, colour)));
 }
 
 pub fn warning_colour(ui: &Ui) -> Color32 {

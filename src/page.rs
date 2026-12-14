@@ -25,6 +25,33 @@ pub struct Page {
 enum Action {
     Original,
     Path,
+    Clean,
+    Smooth,
+    Auto,
+}
+
+impl Action {
+    const ALL: [Self; 5] = [Self::Original, Self::Path, Self::Clean, Self::Smooth, Self::Auto];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Original => "Original",
+            Self::Path => "Mask path",
+            Self::Clean => "Clean edge",
+            Self::Smooth => "Smooth bleed",
+            Self::Auto => "Auto fix",
+        }
+    }
+
+    fn key(self, settings: &mut Settings) -> &mut Hold {
+        match self {
+            Self::Original => &mut settings.original,
+            Self::Path => &mut settings.path,
+            Self::Clean => &mut settings.clean,
+            Self::Smooth => &mut settings.smooth,
+            Self::Auto => &mut settings.auto,
+        }
+    }
 }
 
 impl Page {
@@ -50,7 +77,7 @@ impl Page {
         let mut close = self.waited != Some(frame) && ui.input(|i| i.key_pressed(Key::Escape));
 
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Settings").size(22.0).strong());
+            ui.label(crate::look::bold("Settings", 22.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 close |= ui.add(crate::parts::primary(ui, "Done")).clicked();
             });
@@ -148,9 +175,11 @@ impl Page {
 
     fn keys(&mut self, ui: &mut Ui, settings: &mut Settings) {
         heading(ui, "Hold to show");
-        for (text, action, hold) in
-            [("Original", Action::Original, settings.original), ("Mask path", Action::Path, settings.path)]
-        {
+        for action in Action::ALL {
+            if action == Action::Clean {
+                heading(ui, "Press on a logo to turn on or off");
+            }
+            let (text, hold) = (action.name(), *action.key(settings));
             row(ui, text, |ui| {
                 ui.label(text);
                 let waiting = self.waiting == Some(action);
@@ -166,10 +195,13 @@ impl Page {
             });
         }
         ui.add_space(6.0);
-        let standard = Settings::default();
-        let changed = (settings.original, settings.path) != (standard.original, standard.path);
+        ui.label(RichText::new("After the first two, the mouse wheel moves the slider.").weak());
+        let mut standard = Settings::default();
+        let changed = Action::ALL.iter().any(|action| action.key(settings) != action.key(&mut standard));
         if changed && ui.button("Use the standard keys").clicked() {
-            (settings.original, settings.path) = (standard.original, standard.path);
+            for action in Action::ALL {
+                *action.key(settings) = *action.key(&mut standard);
+            }
         }
     }
 
@@ -195,23 +227,24 @@ impl Page {
         let Some(pressed) = pressed else { return };
         self.waiting = None;
         if let Some(new) = pressed {
-            let (this, other) = match action {
-                Action::Original => (&mut settings.original, &mut settings.path),
-                Action::Path => (&mut settings.path, &mut settings.original),
-            };
             // A key can only do one thing, so they trade places.
-            if *other == new {
-                *other = *this;
+            let old = std::mem::replace(action.key(settings), new);
+            for other in Action::ALL {
+                if other != action && *other.key(settings) == new {
+                    *other.key(settings) = old;
+                }
             }
-            *this = new;
         }
     }
 }
 
 fn heading(ui: &mut Ui, text: &str) {
-    ui.add_space(16.0);
-    ui.label(RichText::new(text).size(16.0).strong());
-    ui.add_space(4.0);
+    ui.add_space(14.0);
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), eframe::egui::Sense::hover());
+    ui.painter().rect_filled(line, 0.0, crate::look::look(ui).line);
+    ui.add_space(8.0);
+    ui.label(crate::look::bold(text, 14.5));
+    ui.add_space(2.0);
 }
 
 /// A line with room for a name on the left.
@@ -264,5 +297,8 @@ mod tests {
         press(&mut settings, Action::Path, key(Key::Q));
         assert_eq!(settings.path, Hold::Key(Key::Q));
         assert_eq!(settings.original, Hold::Mouse(PointerButton::Middle));
+        press(&mut settings, Action::Smooth, key(Key::Q));
+        assert_eq!([settings.smooth, settings.path], [Hold::Key(Key::Q), Hold::Key(Key::S)]);
+        assert_eq!(settings.clean, Hold::Key(Key::C));
     }
 }

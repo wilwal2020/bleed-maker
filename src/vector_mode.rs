@@ -16,15 +16,17 @@ use eframe::egui::{
 
 use crate::{
     image_file::{is_image, is_pdf},
+    look::{self, choices as choose_one, number, slide},
     parts::{
         Canvas, Checkers, Footer, Picked, Progress, Row, Status, View, WHOLE_SHEET, bleed_field, choose_files, hint, list,
-        list_header, millimetres, view_buttons, warning_colour,
+        list_header, millimetres, status_line, view_buttons, warning_colour,
     },
     picture::{Picture, draw_path},
     preview::{Photo, screen},
     settings::{Behind, Settings},
     vector::{Choices, Clear, Drawn, Source, Swatch},
     vector_worker::{self, Command, Event, ToSave},
+    thumb::Thumb,
 };
 
 /// Most colours to choose from.
@@ -35,6 +37,7 @@ struct Item {
     status: Status,
     source: Option<Arc<Source>>,
     photo: Option<Picture<Photo>>,
+    thumb: Option<Thumb>,
     /// Known once the image has been opened.
     choices: Option<Choices>,
     result: Option<Outcome>,
@@ -89,7 +92,6 @@ pub struct VectorMode {
 /// What the rest of the app should do.
 #[derive(Default)]
 pub struct Wishes {
-    pub settings: bool,
     pub keep_settings: bool,
     pub paste: bool,
 }
@@ -134,6 +136,7 @@ impl VectorMode {
                 status,
                 source: None,
                 photo: None,
+                thumb: None,
                 choices: None,
                 result: None,
                 progress: None,
@@ -246,6 +249,7 @@ impl VectorMode {
                 if let Some(item) = self.items.iter_mut().find(|i| i.path == path) {
                     item.choices.get_or_insert_with(|| Choices::new(&source, bleed));
                     item.source = Some(source);
+                    item.thumb = Some(Thumb::new(&*photo));
                     item.photo = Some(Picture::new(photo));
                 }
                 return;
@@ -315,12 +319,12 @@ impl VectorMode {
     /// The list of images and what to save.
     pub fn side(&mut self, ui: &mut Ui, settings: &mut Settings) -> Wishes {
         bleed_field(ui, &mut self.bleed, !self.saving);
-        ui.add_space(10.0);
+        ui.add_space(8.0);
+        look::divider(ui);
         if list_header(ui, self.items.len(), &mut self.clearing, self.saving) {
             self.items.clear();
             (self.selected, self.clearing, self.view) = (None, false, WHOLE_SHEET);
         }
-        ui.add_space(4.0);
 
         let saved = self.items.iter().rev().find_map(|i| match &i.status {
             Status::Saved(made) => made.first().cloned(),
@@ -340,8 +344,9 @@ impl VectorMode {
             progress: item.progress.as_ref(),
             chosen: self.selected.as_ref() == Some(&item.path),
             ready: item.ready(),
+            thumb: item.thumb.as_ref(),
         });
-        match list(ui, room, rows) {
+        match list(ui, room, settings.backdrop, rows) {
             Some(Picked::Select(path)) => self.select(path),
             Some(Picked::Remove(path)) if !self.saving => {
                 self.items.retain(|item| item.path != path);
@@ -362,7 +367,7 @@ impl VectorMode {
         if pressed.save {
             self.save(settings);
         }
-        Wishes { settings: pressed.settings, keep_settings: pressed.changed, paste: pressed.paste }
+        Wishes { keep_settings: pressed.changed, paste: pressed.paste }
     }
 
     /// The colours and sizes of the image on screen.
@@ -385,8 +390,6 @@ impl VectorMode {
                     }
                 }
                 ui.add_space(6.0);
-                let text = "Click on the picture to make one area see-through, or to bring it back.";
-                ui.add(Label::new(RichText::new(text).weak()).wrap());
                 if !choices.switched.is_empty() && ui.button("Undo last click").clicked() {
                     choices.switched.pop();
                 }
@@ -407,23 +410,40 @@ impl VectorMode {
         }
     }
 
+    /// What to show, for the middle of the header.
+    pub fn choose_shown(&mut self, ui: &mut Ui, settings: &Settings) {
+        let all = [
+            (Shown::Vector, "Vector", String::new()),
+            (Shown::Bleed, "With bleed", String::new()),
+            (Shown::Mask, "Mask path", hint(settings.path)),
+            (Shown::Original, "Original", hint(settings.original)),
+        ];
+        choose_one(ui, &mut self.shown, &all);
+    }
+
+    pub fn view_buttons(&mut self, ui: &mut Ui) {
+        let size = self.place().and_then(|i| self.items[i].result.as_ref()).map(|result| result.plain.size());
+        view_buttons(ui, &mut self.view, size);
+    }
+
     pub fn preview(&mut self, ui: &mut Ui, settings: &Settings, checkers: &mut Checkers) {
         let place = self.place();
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.shown, Shown::Vector, "Vector");
-            ui.selectable_value(&mut self.shown, Shown::Bleed, "With bleed");
-            ui.selectable_value(&mut self.shown, Shown::Mask, "Mask path").on_hover_text(hint(settings.path));
-            ui.selectable_value(&mut self.shown, Shown::Original, "Original").on_hover_text(hint(settings.original));
-            // Only worth showing when it takes a while.
-            if self.busy.is_some_and(|since| since.elapsed() > Duration::from_millis(300)) {
-                ui.spinner();
+        let (canvas, below) = Canvas::board(ui);
+        // Only worth showing when it takes a while.
+        let busy = self.busy.is_some_and(|since| since.elapsed() > Duration::from_millis(300));
+        let can_click = matches!(self.shown, Shown::Vector | Shown::Bleed) && !self.saving;
+        let ready = place.is_some_and(|i| self.items[i].result.is_some());
+        let say = |ui: &mut Ui| {
+            if busy {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label(RichText::new("Drawing…").weak());
+            } else if can_click && ready {
+                let text = "Click an area to make it see-through, or to bring it back";
+                ui.add(Label::new(RichText::new(text).weak()).truncate());
             }
-            let size = place.and_then(|i| self.items[i].result.as_ref()).map(|result| result.plain.size());
-            view_buttons(ui, &mut self.view, size);
-        });
-        ui.add_space(8.0);
+        };
+        status_line(ui, below, say);
 
-        let canvas = Canvas::new(ui);
         let shown = match () {
             () if canvas.held(ui, settings.original) => Shown::Original,
             () if canvas.held(ui, settings.path) => Shown::Mask,
@@ -438,7 +458,9 @@ impl VectorMode {
         let drawing = &drawn.drawing;
 
         let sheet = plain.size();
-        let spot = canvas.look(ui, &mut self.view, sheet, 64.0);
+        let spot = canvas.look(ui, &mut self.view, sheet, 64.0, true);
+        let edge = vec2(1.0, 1.0) * drawing.margin as f32;
+        canvas.marks(ui, spot, egui::Rect::from_min_max(edge.to_pos2(), (sheet - edge).to_pos2()), "");
         let painter = canvas.painter(ui, checkers, sheet, spot);
         let behind = settings.behind_path;
         if shown == Shown::Original || shown == Shown::Mask && behind == Behind::Original {
@@ -479,7 +501,7 @@ impl VectorMode {
 
 fn colour_count(ui: &mut Ui, source: &Source, choices: &mut Choices) {
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Colours").strong());
+        ui.label("Colours");
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             let suggested = source.suggested();
             if choices.count.is_some_and(|count| count != suggested)
@@ -490,8 +512,16 @@ fn colour_count(ui: &mut Ui, source: &Source, choices: &mut Choices) {
         });
     });
     let mut count = choices.count.unwrap_or(source.suggested());
-    ui.spacing_mut().slider_width = ui.available_width() - 64.0;
-    let slider = ui.add(Slider::new(&mut count, 1..=source.most().clamp(2, MOST)));
+    let range = 1..=source.most().clamp(2, MOST);
+    let (size, layout) = (vec2(ui.available_width(), 30.0), Layout::left_to_right(egui::Align::Center));
+    let slider = ui
+        .allocate_ui_with_layout(size, layout, |ui| {
+            let slider = Slider::new(&mut count, range.clone()).show_value(false);
+            let slider = slide(ui, slider, ui.available_width() - 48.0);
+            let field = DragValue::new(&mut count).range(range).speed(0.1);
+            slider | ui.add(field)
+        })
+        .inner;
     slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Number of colours"));
     if slider.changed() {
         choices.count = Some(count);
@@ -516,7 +546,7 @@ fn in_words(ink: [u8; 4]) -> String {
 fn colour_button(ui: &mut Ui, ink: [u8; 4], size: f32, name: String) -> egui::Response {
     let (place, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let line = if response.hovered() { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
-    ui.painter().rect(place, 5.0, on_screen(ink), Stroke::new(1.0, line), StrokeKind::Inside);
+    ui.painter().rect(place, 2.0, on_screen(ink), Stroke::new(1.0, line), StrokeKind::Inside);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
@@ -541,7 +571,7 @@ fn colour_row(ui: &mut Ui, swatch: &Swatch, all: &[Swatch], choices: &mut Choice
             small if small < 1.0 => "<1 %".to_string(),
             share => format!("{share:.0} %"),
         };
-        ui.add_sized([44.0, 30.0], Label::new(RichText::new(share).weak()));
+        ui.add_sized([44.0, 30.0], Label::new(number(share).weak()));
 
         let mut clear = swatch.clear;
         let name = |clear: Clear| CLEAR.iter().find(|(c, ..)| *c == clear).map_or("", |(_, name, _)| name);
@@ -603,9 +633,10 @@ fn sizes(ui: &mut Ui, source: &Source, choices: &mut Choices) {
     let (w, h) = source.size;
     millimetres(ui, "Width", &mut choices.width, 5.0..=Choices::widest(source), 0.5, true);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Height").strong());
+        ui.label("Height");
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(format!("{:.1} mm", choices.width * h as f32 / w as f32));
+            ui.add_space(12.0);
         });
     });
     ui.add_space(8.0);

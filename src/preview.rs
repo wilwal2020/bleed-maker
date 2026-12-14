@@ -72,7 +72,7 @@ pub fn screen(ink: [u8; 4]) -> [f32; 3] {
 }
 
 /// Red, green and blue already multiplied by the opacity, and the opacity.
-fn visible([c, m, y, k, opacity]: Pixel) -> [u8; 4] {
+pub fn visible([c, m, y, k, opacity]: Pixel) -> [u8; 4] {
     if opacity == 0 {
         return [0; 4];
     }

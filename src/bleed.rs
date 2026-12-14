@@ -8,11 +8,18 @@
 //!    the same, it is leftovers from cutting the artwork out, and is skipped.
 //! 3. Give every pixel in the bleed the colour of the nearest ring pixel.
 
+use std::{
+    collections::HashMap,
+    io::{Read, Write},
+};
+
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use rayon::prelude::*;
 
 use crate::{
     clean::clean,
     even::Field,
+    judge::{self, Bad},
     logos::Logos,
     sheet::{Pixel, Sheet},
 };
@@ -41,7 +48,7 @@ const STRETCH: isize = 24;
 /// How many rings further in to try.
 const INWARDS: usize = 3;
 
-type Ink = [u8; 4];
+pub type Ink = [u8; 4];
 
 struct RingPixel {
     x: u32,
@@ -49,12 +56,16 @@ struct RingPixel {
 }
 
 /// Ring pixels in reading order, with the start of each row.
-struct Ring {
+pub struct Ring {
     pixels: Vec<RingPixel>,
     rows: Vec<usize>,
 }
 
 impl Ring {
+    pub fn places(&self) -> impl Iterator<Item = (u32, u32)> {
+        self.pixels.iter().map(|p| (p.x, p.y))
+    }
+
     fn row(&self, y: isize) -> std::ops::Range<usize> {
         if y < 0 || y as usize + 1 >= self.rows.len() {
             return 0..0;
@@ -119,6 +130,33 @@ pub fn add_bleed(sheet: &mut Sheet, width: f32, logos: &Logos, fixes: &[Fix]) {
     paint_marks(sheet);
 }
 
+/// The logos whose bleed will have streaks in it, the worst first. The marks
+/// must not be on the sheet.
+pub fn find_bad(sheet: &Sheet, logos: &Logos) -> Vec<Bad> {
+    let shape = find_shape(sheet);
+    let ring = find_ring(sheet, &shape);
+    let inks = edge_colours(sheet, &shape, &ring);
+    let places: Vec<(u32, u32)> = ring.places().collect();
+    // Those that stand out from the edge close by, and from more of the edge.
+    let mut streaks: HashMap<usize, [Vec<([f32; 2], f32)>; 2]> = HashMap::new();
+    for (how, found) in judge::streaks(sheet, &shape, &places, &inks).into_iter().enumerate() {
+        for (i, odd) in found {
+            let (x, y) = places[i];
+            if let Some(logo) = logos.of(x as usize, y as usize) {
+                streaks.entry(logo).or_default()[how].push(([x as f32, y as f32], odd));
+            }
+        }
+    }
+    let judged = streaks.into_par_iter().map(|(logo, streaks)| {
+        let [close, far] = streaks.map(|streaks| judge::worst(&streaks));
+        let (score, spot) = if far.0 > close.0 { far } else { close };
+        Bad { logo, score, spot, area: logos.area(logo) }
+    });
+    let mut bad: Vec<Bad> = judged.collect();
+    bad.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.logo.cmp(&b.logo)));
+    bad
+}
+
 /// A part of a sheet to change.
 pub struct Patch {
     pub left: usize,
@@ -128,16 +166,43 @@ pub struct Patch {
     pub pixels: Vec<Option<Pixel>>,
 }
 
-/// How much of the sheet around a logo has any influence on its bleed.
-const CONTEXT: usize = 80;
+impl Patch {
+    /// Only this much of the sheet, given as left, top, right and bottom, with
+    /// nothing around the logo. Gives its left top corner too.
+    pub fn cut_out(&self, area: [usize; 4]) -> ([usize; 2], Sheet) {
+        let (left, top) = (area[0].max(self.left), area[1].max(self.top));
+        let (right, bottom) = (self.left + self.width, self.top + self.pixels.len() / self.width);
+        let mut sheet = Sheet::new(area[2].min(right) - left, area[3].min(bottom) - top);
+        for (y, row) in sheet.pixels.chunks_mut(sheet.width).enumerate() {
+            let from = (top - self.top + y) * self.width + left - self.left;
+            for (pixel, own) in row.iter_mut().zip(&self.pixels[from..]) {
+                *pixel = own.unwrap_or_default();
+            }
+        }
+        ([left, top], sheet)
+    }
+}
 
-/// Makes the bleed of one logo again. `sheet` is the original, with its marks
-/// painted on.
-pub fn change_bleed(sheet: &Sheet, width: f32, logos: &Logos, fix: Fix) -> Patch {
-    let room = width.ceil() as usize + CONTEXT;
-    let [left, top, right, bottom] = logos.area(fix.logo);
-    let (left, top) = (left.saturating_sub(room), top.saturating_sub(room));
-    let (right, bottom) = ((right + room).min(sheet.width), (bottom + room).min(sheet.height));
+/// How much of the sheet around a logo has any influence on its bleed.
+pub const CONTEXT: usize = 80;
+
+/// Makes the bleed of one logo again. `sheet` is the original with its marks
+/// painted on, or a part of it that starts at `corner`.
+pub fn change_bleed(sheet: &Sheet, corner: [usize; 2], width: f32, logos: &Logos, fix: Fix) -> Patch {
+    let ([left, top], mut part) = cut(sheet, corner, logos.area(fix.logo), width.ceil() as usize + CONTEXT);
+    lift_marks(&mut part);
+    let own = extend(&mut part, width, [left, top], logos, &[fix], Some(fix.logo));
+    paint_marks(&mut part);
+    let pixels = part.pixels.iter().zip(own).map(|(&pixel, own)| own.then_some(pixel)).collect();
+    Patch { left, top, width: part.width, pixels }
+}
+
+/// A copy of an area with this much room around it, and where it starts.
+pub fn cut(sheet: &Sheet, corner: [usize; 2], area: [usize; 4], room: usize) -> ([usize; 2], Sheet) {
+    let start = |i: usize| area[i].saturating_sub(room).max(corner[i]);
+    let end = |i: usize, size: usize| (area[i + 2] + room).min(corner[i] + size);
+    let (left, right) = (start(0) - corner[0], end(0, sheet.width) - corner[0]);
+    let (top, bottom) = (start(1) - corner[1], end(1, sheet.height) - corner[1]);
     let mut part = Sheet::new(right - left, bottom - top);
     for (y, row) in part.pixels.chunks_mut(right - left).enumerate() {
         row.copy_from_slice(&sheet.pixels[(top + y) * sheet.width + left..][..right - left]);
@@ -149,11 +214,40 @@ pub fn change_bleed(sheet: &Sheet, width: f32, logos: &Logos, fix: Fix) -> Patch
             part.under_marks.push(under);
         }
     }
-    lift_marks(&mut part);
-    let own = extend(&mut part, width, [left, top], logos, &[fix], Some(fix.logo));
-    paint_marks(&mut part);
-    let pixels = part.pixels.iter().zip(own).map(|(&pixel, own)| own.then_some(pixel)).collect();
-    Patch { left, top, width: part.width, pixels }
+    ([left + corner[0], top + corner[1]], part)
+}
+
+/// The original of one logo, with all that has any influence on its bleed. Takes
+/// little memory, so that the sheet it came from doesn't have to stay open.
+pub struct Packed {
+    corner: [usize; 2],
+    size: [usize; 2],
+    pixels: Vec<u8>,
+}
+
+impl Packed {
+    /// Good for bleed up to `widest` pixels.
+    pub fn new(sheet: &Sheet, area: [usize; 4], widest: f32) -> Self {
+        let (corner, part) = cut(sheet, [0, 0], area, widest.ceil() as usize + CONTEXT);
+        let mut zip = ZlibEncoder::new(Vec::new(), Compression::fast());
+        zip.write_all(part.pixels.as_flattened()).expect("memory can be written to");
+        let mut pixels = zip.finish().expect("memory can be written to");
+        pixels.shrink_to_fit();
+        Self { corner, size: [part.width, part.height], pixels }
+    }
+
+    /// The part of the sheet, and where it starts.
+    pub fn open(&self) -> ([usize; 2], Sheet) {
+        let mut sheet = Sheet::new(self.size[0], self.size[1]);
+        let read = ZlibDecoder::new(&self.pixels[..]).read_exact(sheet.pixels.as_flattened_mut());
+        read.expect("it was packed here");
+        (self.corner, sheet)
+    }
+
+    #[cfg(test)]
+    pub fn bytes(&self) -> usize {
+        self.pixels.len()
+    }
 }
 
 /// Puts the registration marks on top, at their own size.
@@ -191,22 +285,7 @@ fn extend(
         clean(sheet, &shape, &edge, corner, fix.clean);
     }
 
-    let layers: Vec<Vec<Ink>> =
-        ring_layers(sheet, &shape, &ring).iter().map(|inks| ring.settle(inks)).collect();
-    let chosen: Vec<Ink> = (0..ring.pixels.len())
-        .into_par_iter()
-        .map(|i| {
-            let outer = layers[0][i];
-            if ring.share(&layers[0], i) >= DISAGREE {
-                return outer;
-            }
-            layers[1..].iter().find(|layer| ring.share(layer, i) >= AGREE).map_or(outer, |layer| layer[i])
-        })
-        .collect();
-    let settled = ring.settle(&chosen);
-    let strong: Vec<Ink> =
-        ring.pixels.par_iter().zip(settled).map(|(p, ink)| strengthen(sheet, p, ink)).collect();
-    let inks = ring.settle(&strong);
+    let inks = edge_colours(sheet, &shape, &ring);
 
     let fields: Vec<(usize, Field)> = fixes
         .iter()
@@ -231,7 +310,27 @@ fn extend(
     own
 }
 
-fn find_shape(sheet: &Sheet) -> Vec<bool> {
+/// The colour to carry outwards from each ring pixel.
+pub fn edge_colours(sheet: &Sheet, shape: &[bool], ring: &Ring) -> Vec<Ink> {
+    let layers: Vec<Vec<Ink>> =
+        ring_layers(sheet, shape, ring).iter().map(|inks| ring.settle(inks)).collect();
+    let chosen: Vec<Ink> = (0..ring.pixels.len())
+        .into_par_iter()
+        .map(|i| {
+            let outer = layers[0][i];
+            if ring.share(&layers[0], i) >= DISAGREE {
+                return outer;
+            }
+            layers[1..].iter().find(|layer| ring.share(layer, i) >= AGREE).map_or(outer, |layer| layer[i])
+        })
+        .collect();
+    let settled = ring.settle(&chosen);
+    let strong: Vec<Ink> =
+        ring.pixels.par_iter().zip(settled).map(|(p, ink)| strengthen(sheet, p, ink)).collect();
+    ring.settle(&strong)
+}
+
+pub fn find_shape(sheet: &Sheet) -> Vec<bool> {
     let (w, h) = (sheet.width as isize, sheet.height as isize);
     let opacity = |x: isize, y: isize| sheet.pixels[(y * w + x) as usize][4];
     let mut shape = vec![false; sheet.pixels.len()];
@@ -253,7 +352,7 @@ fn find_shape(sheet: &Sheet) -> Vec<bool> {
     shape
 }
 
-fn find_ring(sheet: &Sheet, shape: &[bool]) -> Ring {
+pub fn find_ring(sheet: &Sheet, shape: &[bool]) -> Ring {
     let (w, h) = (sheet.width, sheet.height);
     let rows: Vec<Vec<RingPixel>> = (0..h)
         .into_par_iter()
@@ -542,7 +641,7 @@ mod tests {
         };
         let mut changed = made(&[]);
         let mut change = |fix| {
-            let patch = change_bleed(&original, 12.0, &logos, fix);
+            let patch = change_bleed(&original, [0, 0], 12.0, &logos, fix);
             for (i, pixel) in patch.pixels.iter().enumerate() {
                 if let Some(pixel) = pixel {
                     changed[(patch.top + i / patch.width) * 400 + patch.left + i % patch.width] = *pixel;
