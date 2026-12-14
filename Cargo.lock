@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "bleed-maker"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "arboard",
  "eframe",
@@ -537,6 +537,8 @@ dependencies = [
  "tiff",
  "tiny-skia",
  "ttf-parser",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
  "winresource",
 ]

@@ -98,7 +98,7 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
                 let (sheet, logo) = source.place(&choices)?;
                 // By itself it needs no room for bleed. Its middle is still that of
                 // the others.
-                Some(if saving.trim && !output.one_file() { cut(&sheet, logo) } else { sheet })
+                Some(if saving.trim && !output.original_inside() { cut(&sheet, logo) } else { sheet })
             }
             false => None,
         };
@@ -142,7 +142,7 @@ mod tests {
             let files = save(todo, saving, &mut made).unwrap();
             files.iter().map(|to| crate::parts::file_name(to)).collect::<Vec<_>>()
         };
-        let all = Output { bleed: true, mask: true, original: true, together: false };
+        let all = Output { bleed: true, mask: true, original: true, together: false, original_apart: false };
         let names = try_save(all, &mut saving);
         let expected = ["2 cm tall bleed", "2 cm tall mask", "2 cm tall original", "3 cm wide bleed", "3 cm wide mask", "3 cm wide original"];
         assert_eq!(names, expected.map(|name| format!("Cat {name}.pdf")));
@@ -162,6 +162,19 @@ mod tests {
         let text = String::from_utf8_lossy(&bytes);
         let at = |name: &str| text.find(&format!("/Name ({name})")).unwrap();
         assert!(at("Original") < at("Artwork") && at("Artwork") < at("Mask"));
+        // Or it stays out of that, and is the same file as before.
+        let apart = Output { together: true, original_apart: true, ..all };
+        let names = try_save(apart, &mut saving);
+        let expected = ["2 cm tall bleed and mask", "2 cm tall original", "3 cm wide bleed and mask", "3 cm wide original"];
+        assert_eq!(names, expected.map(|name| format!("Cat {name}.pdf")));
+        let bytes = std::fs::read(folder.join("out").join(&names[0])).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("/Name (Original)") && text.contains("/Name (Artwork)") && text.contains("/Name (Mask)"));
+        assert!(read(&names[1]).pixels == original.pixels);
+        // With only two of them nothing is left to put together.
+        let names = try_save(Output { mask: false, ..apart }, &mut saving);
+        let expected = ["2 cm tall bleed", "2 cm tall original", "3 cm wide bleed", "3 cm wide original"];
+        assert_eq!(names, expected.map(|name| format!("Cat {name}.pdf")));
         // Without the mask it looks like the artwork with bleed.
         let names = try_save(Output { together: true, mask: false, ..all }, &mut saving);
         assert!(read(&names[0]).pixels == bleed.pixels);

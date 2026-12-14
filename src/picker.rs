@@ -10,7 +10,7 @@ use crate::look::look;
 /// Hue, how much colour, and how bright. All from 0 to 1.
 type Hsv = [f32; 3];
 
-const FIELD: Vec2 = vec2(236.0, 160.0);
+pub const FIELD: Vec2 = vec2(236.0, 160.0);
 const STRIP: Vec2 = vec2(236.0, 16.0);
 
 fn to_hsv(colour: [u8; 3]) -> Hsv {
@@ -56,15 +56,23 @@ fn pressed(response: &Response) -> Option<Vec2> {
 }
 
 pub fn colour_button(ui: &mut Ui, size: Vec2, colour: &mut [u8; 3], name: &str) -> Response {
+    colour_button_with(ui, size, colour, name, |_| {})
+}
+
+/// The same with something more below the field and the strip.
+pub fn colour_button_with(ui: &mut Ui, size: Vec2, colour: &mut [u8; 3], name: &str, more: impl FnOnce(&mut Ui)) -> Response {
     let (place, button) = ui.allocate_exact_size(size, Sense::click());
     button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColorWell, true, name));
     let look = look(ui);
     // It can be the colour of what is behind it, so it needs an edge.
     let edge = if button.hovered() || button.has_focus() { look.ink } else { look.rail };
     ui.painter().rect(place, 2.0, solid(*colour), Stroke::new(1.0, edge), StrokeKind::Inside);
-    Popup::menu(&button).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+    // The buttons keep their frames, unlike in a menu.
+    let popup = Popup::menu(&button).style(egui::style::StyleModifier::default());
+    popup.close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
         choose(ui, colour);
+        more(ui);
     });
     button
 }

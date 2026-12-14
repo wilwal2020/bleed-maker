@@ -12,7 +12,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    image_file::KINDS,
+    image_file::{KINDS, is_image, is_pdf},
     look::{self, AROUND, BACKDROP, bold, look, number, slide, tick},
     settings::{Hold, Output, WIDEST},
     thumb::Thumb,
@@ -298,7 +298,8 @@ const GAP: f32 = 8.0;
 
 impl Footer<'_> {
     pub fn height(&self) -> f32 {
-        let more = f32::from(self.as_image.is_some()) * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP);
+        let lines = f32::from(self.as_image.is_some()) + f32::from(self.with_original);
+        let more = lines * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP);
         42.0 + 3.0 * (THIN + GAP) + more + 20.0
     }
 
@@ -328,6 +329,16 @@ impl Footer<'_> {
             });
 
             let (before, output) = (*self.output, &mut *self.output);
+            if self.with_original {
+                line(ui, THIN, &mut |ui| {
+                    let about = "Leaves the original out of the PDF with the others, and saves it as its own PDF";
+                    let on = !self.saving && output.original && output.together && output.more_than_one();
+                    ui.add_enabled_ui(on, |ui| tick(ui, &mut output.original_apart, "Original as separate file"))
+                        .inner
+                        .on_hover_text(about)
+                        .on_disabled_hover_text("For when both Original file and All in one are ticked");
+                });
+            }
             line(ui, THIN, &mut |ui| {
                 let (name, about, when) = match self.with_original {
                     true => (
@@ -376,7 +387,8 @@ impl Footer<'_> {
             pressed.again |= output.bleed && !before.bleed
                 || output.mask && !before.mask
                 || output.original && !before.original
-                || output.one_file() != before.one_file();
+                || output.one_file() != before.one_file()
+                || output.original_inside() != before.original_inside();
             if let Some(to) = self.saved {
                 line(ui, LINE, &mut |ui| {
                     if ui.add(Button::new("Show in folder").min_size(vec2(wide, LINE))).clicked() {
@@ -464,6 +476,58 @@ pub fn message(ui: &Ui, text: &str) {
             ui.add(Label::new(text).extend());
         });
     });
+}
+
+/// What to say about files that are held over the window: a title, and a line below it.
+/// The last says whether any of them can be used.
+fn about_drop(files: &[PathBuf]) -> (String, String, bool) {
+    const NAMES: usize = 3;
+    if files.is_empty() {
+        // A browser only tells once it is let go.
+        return ("Drop to add this file".into(), String::new(), true);
+    }
+    let usable: Vec<&PathBuf> = files.iter().filter(|file| is_image(file) || is_pdf(file)).collect();
+    let title = match usable.len() {
+        0 => return ("This can't be added".into(), "Only PDFs and images".into(), false),
+        1 => "Drop to add this file".into(),
+        n => format!("Drop to add {n} files"),
+    };
+    let mut names = usable.iter().take(NAMES).map(|file| file_name(file)).collect::<Vec<_>>().join(", ");
+    if usable.len() > NAMES {
+        names += &format!(" and {} more", usable.len() - NAMES);
+    }
+    (title, names, true)
+}
+
+/// Covers the window while files are held over it, to show that they can be dropped.
+pub fn show_drop(ui: &Ui, files: &[PathBuf]) {
+    let (title, about, usable) = about_drop(files);
+    let (look, window) = (look::look(ui), ui.ctx().content_rect());
+    let colour = if usable { look.accent } else { look.soft };
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drop")));
+    painter.rect_filled(window, 0.0, look.board.gamma_multiply(0.94));
+    let frame = window.shrink(20.0);
+    painter.rect(frame, 0.0, colour.gamma_multiply(0.07), Stroke::new(1.0, colour.gamma_multiply(0.5)), egui::StrokeKind::Inside);
+    look::corners(&painter, frame, 60.0, Stroke::new(5.0, colour));
+
+    // An arrow into a tray.
+    let middle = window.center();
+    let at = |x: f32, y: f32| middle + vec2(x, y - 62.0);
+    let line = Stroke::new(5.0, colour);
+    if usable {
+        painter.extend([
+            egui::Shape::line(vec![at(0.0, -36.0), at(0.0, 14.0)], line),
+            egui::Shape::line(vec![at(-18.0, -4.0), at(0.0, 14.0), at(18.0, -4.0)], line),
+        ]);
+    }
+    painter.add(egui::Shape::line(vec![at(-40.0, 8.0), at(-40.0, 32.0), at(40.0, 32.0), at(40.0, 8.0)], line));
+    let wide = (window.width() - 160.0).max(100.0);
+    let text = |text: RichText, colour, top: f32| {
+        let text = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), wide, egui::TextStyle::Body);
+        painter.galley(middle + vec2(-text.size().x / 2.0, top), text, colour);
+    };
+    text(look::bold(&title, 26.0).color(look.ink), look.ink, 0.0);
+    text(RichText::new(about).size(15.0).color(look.soft), look.soft, 42.0);
 }
 
 // --------------------------------------------------------------------- canvas
@@ -816,6 +880,16 @@ pub fn show_in_folder(file: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn files_held_over_the_window_are_named() {
+        let about = |files: &[&str]| about_drop(&files.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(about(&["a/cat.PDF"]), ("Drop to add this file".into(), "cat.PDF".into(), true));
+        let many = about(&["1.png", "notes.txt", "2.pdf", "3.jpg", "4.tif", "5.png"]);
+        assert_eq!(many, ("Drop to add 5 files".into(), "1.png, 2.pdf, 3.jpg and 2 more".into(), true));
+        assert!(!about(&["notes.txt", "folder"]).2);
+        assert!(about(&[]).2);
+    }
 
     #[test]
     fn the_bar_keeps_moving_but_waits_for_the_step() {

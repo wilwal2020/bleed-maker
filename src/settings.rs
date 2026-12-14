@@ -130,18 +130,27 @@ pub struct Output {
     pub original: bool,
     /// Put all of those in one file.
     pub together: bool,
+    /// Except the artwork as it was, which then still gets a file of its own.
+    pub original_apart: bool,
 }
 
 impl Output {
-    const BOTH: Self = Self { bleed: true, mask: true, original: false, together: false };
+    const BOTH: Self = Self { bleed: true, mask: true, original: false, together: false, original_apart: false };
 
     /// Whether there is anything to save.
     pub fn any(self) -> bool {
         self.bleed || self.mask || self.original
     }
 
+    /// Whether files are put together at all.
     pub fn one_file(self) -> bool {
-        self.together && self.more_than_one()
+        let with_original = self.original && !self.original_apart;
+        self.together && Self { original: with_original, ..self }.more_than_one()
+    }
+
+    /// Whether the artwork as it was is one of the layers of that.
+    pub fn original_inside(self) -> bool {
+        self.original && !self.original_apart && self.one_file()
     }
 
     pub fn more_than_one(self) -> bool {
@@ -296,6 +305,7 @@ impl Settings {
                 "single mask" => me.saving.single.mask = value == "yes",
                 "single original" => me.saving.single.original = value == "yes",
                 "single together" => me.saving.single.together = value == "yes",
+                "single original apart" => me.saving.single.original_apart = value == "yes",
                 "single without space" => me.saving.trim = value == "yes",
                 "sizes divided" => me.divided = value == "yes",
                 "close saved" => me.close_saved = value == "yes",
@@ -387,6 +397,7 @@ impl Settings {
             ("single mask", yes_no(saving.single.mask)),
             ("single original", yes_no(saving.single.original)),
             ("single together", yes_no(saving.single.together)),
+            ("single original apart", yes_no(saving.single.original_apart)),
             ("single without space", yes_no(saving.trim)),
             ("sizes divided", yes_no(self.divided)),
             ("close saved", yes_no(self.close_saved)),
@@ -441,11 +452,11 @@ mod tests {
             divided: true,
             close_saved: true,
             saving: Saving {
-                bleed: Output { bleed: false, mask: true, original: false, together: true },
-                single: Output { bleed: true, mask: false, original: true, together: true },
+                bleed: Output { bleed: false, mask: true, together: true, ..Output::BOTH },
+                single: Output { bleed: true, mask: false, original: true, together: true, original_apart: true },
                 trim: false,
                 original_ending: " first".into(),
-                vector: Output { bleed: true, mask: false, original: false, together: true },
+                vector: Output { bleed: true, mask: false, together: true, ..Output::BOTH },
                 as_image: true,
                 keep_rgb: true,
                 folder: Some(r"D:\Trykk = klar\æøå".into()),

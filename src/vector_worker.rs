@@ -138,7 +138,7 @@ mod tests {
             let new = save(todo, &saving, &mut made).unwrap();
             new.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
         };
-        let apart = Output { bleed: true, mask: true, original: false, together: false };
+        let apart = Output { bleed: true, mask: true, original: false, together: false, original_apart: false };
         assert_eq!(try_save(apart, false), ["square bleed.pdf", "square mask.pdf"]);
         assert_eq!(try_save(Output { together: true, ..apart }, false), ["square bleed and mask.pdf"]);
         assert_eq!(try_save(apart, true), ["square bleed.pdf", "square mask.pdf"]);

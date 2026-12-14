@@ -1,7 +1,7 @@
 //! The bar on the right, with every logo from every file whose bleed looks bad.
 //! Each can be moved around and zoomed by itself, and has its own sliders.
 
-use std::cmp::Reverse;
+use std::{cmp::Reverse, time::Instant};
 
 use eframe::egui::{
     self, Align, Button, CursorIcon, Frame, Label, Layout, Margin, Rect, RichText, ScrollArea, Spinner, Stroke, StrokeKind,
@@ -9,11 +9,12 @@ use eframe::egui::{
 };
 
 use crate::{
-    App, Item, Held, SIDE, Shown, Tool, WHOLE_SHEET, auto_button, before_button,
+    App, Item, Held, PICK_A_COLOUR, SIDE, SOLID_IS_ON, Shown, Tool, WHOLE_SHEET, auto_button, before_button,
     bleed::Fix,
     card::Card,
     fix_controls, fix_for,
     look::{self, bold, look, number},
+    outline::Solid,
     parts::{Canvas, Progress, Status, View, file_name},
     settings::{BadBar, Settings},
     sheet::DPI,
@@ -24,7 +25,7 @@ use crate::{
 /// What the rest of the window needs at least.
 const OTHERS: f32 = SIDE + 608.0;
 /// Height of the buttons for a logo that cover the bottom of the sheet, in points.
-const BUTTONS: f32 = 135.0;
+const BUTTONS: f32 = 165.0;
 /// How far the list scrolls for what is one line elsewhere: for a notch of the mouse
 /// wheel, and on a touchpad.
 const FAST: f32 = 3.5;
@@ -151,6 +152,7 @@ impl App {
         }
         if count > 0 {
             let text = match &self.card {
+                _ if self.picking.is_some() => PICK_A_COLOUR.into(),
                 Some((.., tool)) => format!("Scroll to change {}, Escape when done", tool.name()),
                 None if self.over_card => self.keys_for_a_logo(),
                 None if self.focus.is_some() => "The wheel zooms the chosen logo".into(),
@@ -308,7 +310,10 @@ impl App {
         let (back, fixed, found) = (item.looking_back.contains(&logo), item.is_fixed(logo), item.is_found(logo));
         let wanted = (self.wanted, Side::Bleed(item.shown_fix(logo)));
         let old = fix_for(&item.fixes, logo);
+        let outline = item.outline_of(logo);
         let path = &item.path;
+        let picking = self.picking.as_ref().is_some_and(|(file, of)| file == path && of.contains(&logo));
+        let mut picked = None;
         let card = item.cards.as_mut()?.get_mut(number)?;
         let id = card.id();
         let mut pressed = None;
@@ -346,7 +351,7 @@ impl App {
             }
             // Until the right one is ready the last one stays.
             let original = (self.wanted, Side::Original(logo));
-            let wants_original = over && canvas.held(ui, self.settings.original);
+            let wants_original = picking || over && canvas.held(ui, self.settings.original);
             let current = card.has_picture(if wants_original { original } else { wanted });
             let way = if wants_original && current { Some(original) } else { card.drawn };
             let shown = card.pictures.iter_mut().find(|shown| shown.logo() == logo && way.is_some_and(|way| shown.is(way)));
@@ -363,6 +368,13 @@ impl App {
                 let spot = canvas.look(ui, &mut card.view, shown.size, 16.0, zooms);
                 if zooms {
                     ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+                }
+                if picking
+                    && current
+                    && canvas.response.clicked()
+                    && let Some(pointer) = canvas.response.interact_pointer_pos()
+                {
+                    picked = shown.colour_at(spot.on_sheet(pointer, ui.ctx().pixels_per_point()));
                 }
                 card.close = shown.is_too_small(spot.zoom);
                 shown.used = card.seen;
@@ -382,7 +394,7 @@ impl App {
             } else if over && !self.saving {
                 look::corners(ui.painter(), canvas.space.shrink(2.0), 34.0, Stroke::new(4.0, chosen));
             }
-            if canvas.response.clicked() {
+            if canvas.response.clicked() && !picking {
                 // Once more lets it go again.
                 self.focus = (!focused).then(|| (path.clone(), id));
                 (self.focus_ready, self.card) = (true, None);
@@ -395,10 +407,14 @@ impl App {
             // The same keys as on the sheet.
             let keys_work = (over || wheel.is_some() && !self.on_bar) && !self.saving;
             if keys_work && let Some(tool) = Tool::ALL.into_iter().find(|tool| canvas.pressed(ui, tool.key(&self.settings))) {
-                let on = wheel != Some(tool);
-                switch = Some((tool, on));
-                self.card = on.then(|| (path.clone(), id, tool));
-                (self.wheel, self.notches) = (None, 0.0);
+                if old.solid.is_some() {
+                    self.message = Some((SOLID_IS_ON.into(), Instant::now()));
+                } else {
+                    let on = wheel != Some(tool);
+                    switch = Some((tool, on));
+                    self.card = on.then(|| (path.clone(), id, tool));
+                    (self.wheel, self.notches) = (None, 0.0);
+                }
             }
             if keys_work && canvas.pressed(ui, self.settings.auto) {
                 (self.card, self.wheel) = (None, None);
@@ -446,7 +462,7 @@ impl App {
             // So that all of them fit in the narrowest bar.
             (ui.spacing_mut().item_spacing.x, ui.spacing_mut().button_padding.x) = (6.0, 9.0);
             let fixing = App::is_fixing(&self.fixing, path, logo);
-            if ui.add_enabled_ui(!self.saving, |ui| auto_button(ui, fixing, found, &self.settings)).inner {
+            if ui.add_enabled_ui(!self.saving, |ui| auto_button(ui, fixing, found, old.solid.is_some(), &self.settings)).inner {
                 pressed = Some(Pressed::AutoFix);
             }
             let whole = card.view.zoom.is_none();
@@ -475,9 +491,17 @@ impl App {
         });
         let tool = self.card.as_ref().filter(|(file, of, _)| file == path && *of == id).map(|(.., tool)| *tool);
         let room = ui.available_width();
-        let new = ui
-            .add_enabled_ui(!self.saving, |ui| fix_controls(ui, new, &self.settings, tool, Some(room)))
+        let mut pick = false;
+        let mut new = ui
+            .add_enabled_ui(!self.saving, |ui| fix_controls(ui, new, &self.settings, tool, Some(room), outline, &mut pick))
             .inner;
+        if pick {
+            self.picking = Some((path.clone(), logos.clone()));
+        }
+        if let (Some(solid), Some(_)) = (&mut new.solid, picked) {
+            *solid = Solid { colour: picked, ..*solid };
+            self.picking = None;
+        }
         let height = ui.min_rect().height();
         let ui = outer;
         ui.allocate_space(vec2(width, height));
@@ -485,7 +509,7 @@ impl App {
             card.below = height;
             ui.ctx().request_repaint();
         }
-        if tool.is_some_and(|tool| !tool.is_on(&new)) {
+        if tool.is_some_and(|tool| !tool.is_on(&new) || new.solid.is_some()) {
             self.card = None;
         }
         if new != old {
@@ -495,7 +519,7 @@ impl App {
             }
             ui.ctx().request_repaint();
         }
-        canvas.show_cursor(CursorIcon::Grab);
+        canvas.show_cursor(if picking { CursorIcon::Crosshair } else { CursorIcon::Grab });
         pressed
     }
 

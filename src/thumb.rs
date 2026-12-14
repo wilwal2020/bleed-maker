@@ -81,7 +81,7 @@ impl Thumb {
         })
     }
 
-    #[cfg(test)]
+    /// Already multiplied by the opacity.
     pub fn pixel(&self, x: usize, y: usize) -> [u8; 4] {
         std::array::from_fn(|i| self.pixels[(y * self.size[0] + x) * 4 + i])
     }

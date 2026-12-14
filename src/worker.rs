@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use crate::{
     auto::auto_fix,
-    bleed::{Fix, Packed, Patch, add_bleed, change_bleed, cut, find_bad, lift_marks, paint_marks},
+    bleed::{Fix, Packed, Patch, add_bleed, change_bleed, cut, find_bad, lift_marks, outline_colour, paint_marks},
     image_file,
     judge::Bad,
     logos::Logos,
@@ -96,6 +96,8 @@ pub enum ForLogo {
     CutOut { file: PathBuf, bleed: f32, suspect: Arc<Suspect>, side: Side, whole: bool },
     /// Find the settings that make its bleed better.
     AutoFix { file: PathBuf, bleed: f32, logo: usize, from: Artwork },
+    /// Find the colour that most of its edge has.
+    Outline { file: PathBuf, logo: usize, from: Artwork },
 }
 
 /// Where to get the artwork of a logo from.
@@ -121,6 +123,8 @@ pub enum Event {
     CutOut { file: PathBuf, bleed: f32, side: Side, cut_out: Option<CutOut> },
     /// Nothing if the logo has no streaks.
     AutoFix { file: PathBuf, bleed: f32, logo: usize, fix: Option<Fix> },
+    /// Red, green and blue on screen.
+    Outline { file: PathBuf, logo: usize, colour: [u8; 3] },
     After(PathBuf, f32, Vec<Fix>, Arc<Preview>),
     Changed { file: PathBuf, bleed: f32, fix: Fix, patch: Patch },
     Mask(PathBuf, Mask),
@@ -227,6 +231,16 @@ fn start_logos(news: Sender<Event>, wake: impl Fn() + Send + 'static) -> Sender<
                         }
                     }));
                     Event::AutoFix { file, bleed, logo, fix: found.unwrap_or(None) }
+                }
+                ForLogo::Outline { file, logo, from } => {
+                    let found = unless_it_breaks(|| Ok(match from {
+                        Artwork::Open(Original { preview, logos }) => outline_colour(preview.sheet(), [0, 0], &logos, logo),
+                        Artwork::Packed(suspect) => {
+                            let Unpacked { suspect, corner, original } = unpack(&mut last, suspect);
+                            outline_colour(original, *corner, &suspect.logos, logo)
+                        }
+                    }));
+                    Event::Outline { file, logo, colour: found.unwrap_or_default() }
                 }
             };
             let _ = news.send(news_of_it);
@@ -374,18 +388,19 @@ pub fn save_files(
         made.insert(to.clone(), file.to_owned());
         to
     };
-    let Parts { original, art, mask } = parts;
-    if output.one_file() {
+    let Parts { mut original, art, mask } = parts;
+    let one_file = output.one_file();
+    if one_file {
         // From the bottom up.
-        let below = original.map(|sheet| ("Original", Art::Picture(sheet)));
+        let below = original.take_if(|_| output.original_inside()).map(|sheet| ("Original", Art::Picture(sheet)));
         let arts: Vec<(&str, Art)> = below.into_iter().chain(art.map(|art| ("Artwork", art))).collect();
         let mask = mask.map(|(mask, _)| (mask, saving.line_up));
-        return write::save_together(&arts, mask, &place(&saving.together_ending)).map_err(not_saved);
+        write::save_together(&arts, mask, &place(&saving.together_ending)).map_err(not_saved)?;
     }
-    if let Some(art) = art {
+    if let Some(art) = art.filter(|_| !one_file) {
         write::save_art(art, &place(&saving.bleed_ending)).map_err(not_saved)?;
     }
-    if let Some((mask, size)) = mask {
+    if let Some((mask, size)) = mask.filter(|_| !one_file) {
         write::save_mask(mask, saving.line_up, size, &place(&saving.mask_ending)).map_err(not_saved)?;
     }
     if let Some(original) = original {
@@ -470,7 +485,7 @@ mod tests {
         assert_eq!(new, in_folder(&["fox bleed and mask.pdf"]));
 
         // Artwork with the same name from two places, saved in one new folder.
-        let only_bleed = Output { bleed: true, mask: false, original: false, together: true };
+        let only_bleed = Output { bleed: true, mask: false, original: false, together: true, original_apart: false };
         saving = Saving { folder: Some(folder.join("out/new")), grouped: true, bleed: only_bleed, ..Saving::default() };
         let first = save(artwork("a/cow.pdf"), 0.6, &saving, &mut made).unwrap();
         let second = save(artwork("b/cow.pdf"), 0.6, &saving, &mut made).unwrap();
@@ -517,7 +532,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 let (corner, original) = suspect.original.open();
                 let opened = start.elapsed();
-                let fix = Fix { logo: suspect.bad.logo, clean: 2, even: Some(0.5) };
+                let fix = Fix { clean: 2, even: Some(0.5), ..Fix::nothing(suspect.bad.logo) };
                 let start = std::time::Instant::now();
                 let alone = change_bleed(&original, corner, pixels(mm), &logos, fix);
                 let made = start.elapsed();
@@ -544,6 +559,7 @@ mod tests {
                 logo: logos.near(s[0], s[1]).unwrap(),
                 clean: s[2] as usize,
                 even: Some(s[3]).filter(|v| *v >= 0.0),
+                solid: None,
             };
             let fixes: Vec<Fix> = set.chunks(4).map(fix).collect();
             if mm > 0.0 { add_bleed(&mut sheet, pixels(mm), &logos, &fixes) } else { paint_marks(&mut sheet) }

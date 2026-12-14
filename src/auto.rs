@@ -171,7 +171,7 @@ pub fn auto_fix(sheet: &Sheet, corner: [usize; 2], bleed: f32, logos: &Logos, lo
             best = next;
         }
     }
-    Some(Fix { logo, clean, even: best.1 })
+    Some(Fix { clean, even: best.1, ..Fix::nothing(logo) })
 }
 
 #[cfg(test)]

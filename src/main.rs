@@ -11,10 +11,12 @@ mod font;
 mod image;
 mod icon;
 mod image_file;
+mod incoming;
 mod judge;
 mod logos;
 mod look;
 mod marks;
+mod outline;
 mod page;
 mod parts;
 mod paste;
@@ -50,17 +52,20 @@ use eframe::egui::{
     self, Align, Button, CursorIcon, Frame, Layout, Margin, Pos2, Rect, RichText, Slider, Stroke, Ui, UiBuilder, vec2,
 };
 
-use card::Card;
+use card::{Card, plain_colour};
 use bleed::Fix;
 use image_file::{is_image, is_pdf};
+use incoming::News;
 use logos::Logos;
 use look::{bold, choice, choices, look, number, set_style, slide, tab, tick};
+use outline::{MOST_CHOKE, Solid};
 use page::Page;
 use parts::{
     Canvas, Checkers, Footer, Clearing, Picked, Progress, Row, Status, View, WHOLE_SHEET, add_buttons, bleed_field, choose_files, hint, list, list_header,
-    PASTE_HINT, count_saved, message, primary, show_in_folder, status_line, view_buttons,
+    PASTE_HINT, count_saved, message, primary, show_drop, show_in_folder, status_line, view_buttons,
 };
 use paste::{Pasted, paste};
+use picker::{FIELD, colour_button_with};
 use picture::Picture;
 use settings::{Behind, Hold, SMALLEST_WINDOW, Settings};
 use thumb::Thumb;
@@ -93,7 +98,9 @@ fn main() -> eframe::Result {
             .with_maximized(window.maximised)
             .with_min_inner_size(SMALLEST_WINDOW)
             // None from eframe. See `icon`.
-            .with_icon(egui::IconData::default()),
+            .with_icon(egui::IconData::default())
+            // Its own can't take files from a mail. See `incoming`.
+            .with_drag_and_drop(false),
         ..Default::default()
     };
     // Files can also be dropped on the program's icon.
@@ -104,6 +111,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             icon::show_on(cc);
             let mut app = App::new(&cc.egui_ctx);
+            app.incoming = Some(incoming::listen(cc, &cc.egui_ctx));
             app.drop_files(files);
             Ok(Box::new(app))
         }),
@@ -121,6 +129,8 @@ struct Item {
     fixes: Vec<Fix>,
     /// What was found automatically, to be able to undo it.
     found: Vec<Found>,
+    /// The colours most of the edges have, for the logos where that was asked.
+    outlines: Vec<(usize, [u8; 3])>,
     /// The logos that are shown as they were before they were fixed.
     looking_back: Vec<usize>,
     after: Option<After>,
@@ -163,6 +173,7 @@ impl Item {
             self.close();
             self.fixes.clear();
             self.found.clear();
+            self.outlines.clear();
             self.looking_back.clear();
             (self.cards, self.thumb, self.loaded) = (None, None, false);
         }
@@ -192,6 +203,16 @@ impl Item {
         let shown = self.shown_fixes();
         let logos = shown.iter().chain(&after.fixes).map(|fix| fix.logo);
         logos.map(|logo| fix_for(&shown, logo)).find(|fix| *fix != fix_for(&after.fixes, fix.logo))
+    }
+
+    /// Where to get a logo from, if it is open or packed away.
+    fn artwork_of(&self, logo: usize) -> Option<Artwork> {
+        let suspect = || self.cards.iter().flatten().find_map(|card| card.suspect_of(logo));
+        self.original().map(Artwork::Open).or_else(|| suspect().map(Artwork::Packed))
+    }
+
+    fn outline_of(&self, logo: usize) -> Option<[u8; 3]> {
+        self.outlines.iter().find(|(of, _)| *of == logo).map(|(_, colour)| *colour)
     }
 
     /// What a logo goes back to when its automatic fix is undone.
@@ -375,6 +396,15 @@ struct App {
     looking_back: Option<(PathBuf, Vec<usize>, Held)>,
     /// Something to say for a moment.
     message: Option<(String, Instant)>,
+    /// Tells about files that are dragged over the window.
+    incoming: Option<Receiver<News>>,
+    /// Those that are over it now.
+    held: Option<Vec<PathBuf>>,
+    /// How many times something was let go that is still on its way.
+    fetching: usize,
+    /// The logos that get a colour for their outline from where is clicked next, and
+    /// their file.
+    picking: Option<(PathBuf, Vec<usize>)>,
     /// One of the last files that were saved and closed.
     closed: Option<PathBuf>,
     vectors: VectorMode,
@@ -446,6 +476,10 @@ impl App {
             pasting: false,
             looking_back: None,
             message: None,
+            incoming: None,
+            held: None,
+            fetching: 0,
+            picking: None,
             closed: None,
             vectors: VectorMode::new(ctx, DEFAULT_BLEED, files_that_fit() * 3),
             single: SingleMode::new(ctx, DEFAULT_BLEED),
@@ -454,6 +488,7 @@ impl App {
 
     /// Adds files to the list on screen.
     fn drop_files(&mut self, files: Vec<PathBuf>) {
+        self.pasted.extend(files.iter().filter(|file| paste::is_pasted(file)).cloned());
         match self.mode {
             Mode::Bleed => self.add(files),
             Mode::Single => self.single.add(files),
@@ -465,10 +500,7 @@ impl App {
     fn paste(&mut self) {
         let files = match paste() {
             Ok(Pasted::Files(files)) => files,
-            Ok(Pasted::Image(file)) => {
-                self.pasted.push(file.clone());
-                vec![file]
-            }
+            Ok(Pasted::Image(file)) => vec![file],
             Err(why) => {
                 self.message = Some((why, Instant::now()));
                 return;
@@ -484,6 +516,35 @@ impl App {
                     self.select(first);
                 }
             }
+        }
+    }
+
+    /// Takes files that are dropped on the window, and shows that they can be.
+    fn take_dropped(&mut self, ui: &Ui) {
+        while let Some(news) = self.incoming.as_ref().and_then(|incoming| incoming.try_recv().ok()) {
+            match news {
+                News::Over(files) => self.held = Some(files),
+                News::Left => self.held = None,
+                News::Fetching => self.fetching += 1,
+                News::Here(files) => {
+                    self.fetching = self.fetching.saturating_sub(1);
+                    let text = match () {
+                        () if files.is_empty() => "Couldn't get that file. Save it in a folder first, then drop it here",
+                        () if self.page.is_some() => "Added. Close the settings to see it",
+                        () => "",
+                    };
+                    self.message = (!text.is_empty()).then(|| (text.into(), Instant::now()));
+                    if !files.is_empty() {
+                        self.drop_files(files);
+                    }
+                }
+            }
+        }
+        if self.fetching > 0 {
+            self.message = Some(("Getting the file…".into(), Instant::now()));
+        }
+        if let Some(files) = &self.held {
+            show_drop(ui, files);
         }
     }
 
@@ -532,7 +593,7 @@ impl App {
                 logos: None,
                 fixes: Vec::new(),
                 found: Vec::new(),
-                looking_back: Vec::new(),
+                looking_back: Vec::new(), outlines: Vec::new(),
                 after: None,
                 mask: None,
                 cards: None,
@@ -719,6 +780,12 @@ impl App {
                         self.use_auto_fix(fix);
                     }
                 }
+                Event::Outline { file, logo, colour } => {
+                    self.finding = None;
+                    if let Some(item) = self.items.iter_mut().find(|i| i.path == file) {
+                        item.outlines.push((logo, colour));
+                    }
+                }
                 Event::After(path, bleed, fixes, preview) => {
                     self.opening = None;
                     if let Some(item) = self.items.iter_mut().find(|i| i.path == path) {
@@ -745,12 +812,27 @@ impl App {
         }
     }
 
+    /// Stops waiting for a colour if Escape is pressed, or if none is needed any more.
+    fn watch_picking(&mut self, ui: &Ui) {
+        let Some((file, logos)) = &self.picking else { return };
+        let item = self.items.iter().find(|item| item.path == *file);
+        let needed = item.is_some_and(|item| fix_for(&item.fixes, logos[0]).solid.is_some());
+        let gone = self.mode != Mode::Bleed || self.page.is_some() || self.saving;
+        if !needed || gone || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            self.picking = None;
+        }
+    }
+
     /// Fixes logos that look the same, or takes that away again.
     fn start_auto_fix(&mut self, at: usize, logos: &[usize]) {
         if self.fixing.is_some() || self.saving {
             return;
         }
         let item = &mut self.items[at];
+        if fix_for(&item.fixes, logos[0]).solid.is_some() {
+            self.message = Some((SOLID_IS_ON.into(), Instant::now()));
+            return;
+        }
         if item.is_found(logos[0]) {
             for &logo in logos {
                 item.change(item.fix_before(logo));
@@ -777,6 +859,17 @@ impl App {
         if self.finding.is_some() || self.saving {
             return;
         }
+        // The colour of an outline comes first, as its button is waiting for it.
+        let outline = self.items.iter().find_map(|item| {
+            let is_unknown = |fix: &&Fix| fix.solid.is_some_and(|solid| solid.colour.is_none()) && item.outline_of(fix.logo).is_none();
+            let logo = item.fixes.iter().find(is_unknown)?.logo;
+            Some((item.path.clone(), logo, item.artwork_of(logo)?))
+        });
+        if let Some((file, logo, from)) = outline {
+            self.finding = Some((file.clone(), logo));
+            let _ = self.finds.send(ForLogo::Outline { file, logo, from });
+            return;
+        }
         let wanted = self.wanted;
         let next = match &self.fixing {
             Some((file, all)) => {
@@ -793,14 +886,9 @@ impl App {
             }
         };
         let Some((item, logo)) = next else { return };
-        let suspect = item.cards.iter().flatten().find_map(|card| card.suspect_of(logo));
-        let from = match (item.original(), suspect) {
-            (Some(original), _) => Artwork::Open(original),
-            (None, Some(suspect)) => Artwork::Packed(suspect),
-            (None, None) => {
-                self.fixing = None;
-                return;
-            }
+        let Some(from) = item.artwork_of(logo) else {
+            self.fixing = None;
+            return;
         };
         let file = item.path.clone();
         self.finding = Some((file.clone(), logo));
@@ -927,6 +1015,7 @@ impl App {
         for item in &mut self.items {
             item.close();
             item.looking_back.clear();
+            item.outlines.clear();
             (item.cards, item.thumb, item.progress, item.loaded) = (None, None, None, false);
         }
     }
@@ -1154,8 +1243,9 @@ impl App {
         let (canvas, below) = Canvas::board(ui);
         status_line(ui, below, |ui| self.say_what_to_do(ui));
         self.space = canvas.space.size() * ui.ctx().pixels_per_point();
+        let picking = self.picking.as_ref().is_some_and(|(file, _)| Some(file) == self.selected.as_ref());
         let shown_now = match () {
-            () if canvas.held(ui, self.settings.original) => Shown::Original,
+            () if picking || canvas.held(ui, self.settings.original) => Shown::Original,
             () if canvas.held(ui, self.settings.path) => Shown::Mask,
             () => self.shown,
         };
@@ -1188,6 +1278,29 @@ impl App {
             picture::draw_path(&painter, mask, spot.centre, spot.middle, spot.zoom);
         }
         let scale = ui.ctx().pixels_per_point();
+        if picking {
+            if canvas.response.clicked()
+                && let (Some(pointer), Some(before)) = (canvas.response.interact_pointer_pos(), &item.before)
+            {
+                let (place, preview) = (spot.on_sheet(pointer, scale), before.preview());
+                let on_sheet = place.x >= 0.0 && place.y >= 0.0 && place.x < sheet.x && place.y < sheet.y;
+                let at = place.y as usize * preview.sheet().width + place.x as usize;
+                if on_sheet
+                    && let Some(colour) = plain_colour(preview.sheet().visible(at))
+                    && let Some((_, logos)) = self.picking.take()
+                {
+                    for logo in logos {
+                        let fix = fix_for(&item.fixes, logo);
+                        item.change(Fix { solid: fix.solid.map(|solid| Solid { colour: Some(colour), ..solid }), ..fix });
+                    }
+                    if self.settings.saving.bleed.bleed {
+                        item.status.save_again();
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+            return canvas.show_cursor(CursorIcon::Crosshair);
+        }
         if shown_now != Shown::Bleed || item.after.is_none() || self.saving {
             return canvas.show_cursor(CursorIcon::Grab);
         }
@@ -1213,10 +1326,15 @@ impl App {
         if let Some(logo) = over.or(self.logo).filter(|_| !self.on_bar)
             && let Some(tool) = Tool::ALL.into_iter().find(|tool| canvas.pressed(ui, tool.key(&self.settings)))
         {
-            let again = self.logo == Some(logo) && self.wheel == Some(tool);
-            switch = Some((tool, !again));
-            (self.logo, self.wheel, self.notches) = (Some(logo), (!again).then_some(tool), 0.0);
-            self.card = None;
+            if fix_for(&item.fixes, logo).solid.is_some() {
+                self.logo = Some(logo);
+                self.message = Some((SOLID_IS_ON.into(), Instant::now()));
+            } else {
+                let again = self.logo == Some(logo) && self.wheel == Some(tool);
+                switch = Some((tool, !again));
+                (self.logo, self.wheel, self.notches) = (Some(logo), (!again).then_some(tool), 0.0);
+                self.card = None;
+            }
         }
         let mut auto = None;
         if let Some(logo) = over.or(self.logo).filter(|_| !self.on_bar)
@@ -1259,6 +1377,7 @@ impl App {
             }
             let fixing = Self::is_fixing(&self.fixing, &item.path, logo);
             let found = item.is_found(logo);
+            let (outline, mut pick) = (item.outline_of(logo), false);
             let after = canvas.bar(ui, |ui| {
                 ui.horizontal(|ui| {
                     let name = |ui: &mut Ui, key: Hold| {
@@ -1266,7 +1385,7 @@ impl App {
                             ui.label(RichText::new(key.name()).weak());
                         }
                     };
-                    if auto_button(ui, fixing, found, &self.settings) {
+                    if auto_button(ui, fixing, found, after.solid.is_some(), &self.settings) {
                         auto = Some(logo);
                     }
                     name(ui, self.settings.auto);
@@ -1277,9 +1396,12 @@ impl App {
                     name(ui, self.settings.before);
                 });
                 ui.add_space(4.0);
-                fix_controls(ui, after, &self.settings, self.wheel, None)
+                fix_controls(ui, after, &self.settings, self.wheel, None, outline, &mut pick)
             });
-            self.wheel = self.wheel.filter(|tool| tool.is_on(&after));
+            if pick {
+                self.picking = Some((item.path.clone(), vec![logo]));
+            }
+            self.wheel = self.wheel.filter(|tool| tool.is_on(&after) && after.solid.is_none());
             if after != before {
                 item.change(after);
                 if self.settings.saving.bleed.bleed {
@@ -1303,6 +1425,11 @@ impl App {
     }
 }
 
+const PICK_A_COLOUR: &str = "Click the colour you want, or press Escape";
+
+/// For the keys and buttons that do nothing then.
+const SOLID_IS_ON: &str = "Turn off Solid colour outline first";
+
 const NOT_FIXED: &str = "Nothing was done to this logo yet";
 
 /// The button that shows a logo without any fix while it is held.
@@ -1315,8 +1442,6 @@ fn before_button(ui: &mut Ui, name: &str, fixed: bool, back: bool, settings: &Se
 fn before_hint(settings: &Settings) -> String {
     format!("Shows it without any fix, for as long as you hold this. Or hold {} on it", settings.before.name())
 }
-
-/// The name of the button for that.
 
 /// What is held down to see logos as they were.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1359,6 +1484,10 @@ impl App {
     /// What is going on with the file on screen, or what can be done with it.
     fn say_what_to_do(&self, ui: &mut Ui) {
         let Some(item) = self.current() else { return };
+        if self.picking.as_ref().is_some_and(|(file, _)| *file == item.path) {
+            ui.label(PICK_A_COLOUR);
+            return;
+        }
         if !item.has_bleed(self.wanted) && !matches!(item.status, Status::Unreadable(_)) {
             ui.add(egui::Spinner::new().size(14.0));
             let text = match item {
@@ -1396,7 +1525,7 @@ impl eframe::App for App {
             ..Settings::load()
         }.save();
         for file in &self.pasted {
-            let _ = std::fs::remove_file(file);
+            paste::throw_away(file);
         }
     }
 
@@ -1404,6 +1533,7 @@ impl eframe::App for App {
         theme::wear(ui.ctx(), self.settings.theme, &self.settings.own_themes);
         self.watch_window(ui);
         self.stop_looking_back(ui);
+        self.watch_picking(ui);
         let saving = self.all_saving();
         self.take_news();
         self.single.work(&self.settings);
@@ -1412,11 +1542,7 @@ impl eframe::App for App {
         self.make_card();
         self.open_next();
         self.find_next();
-        let dropped: Vec<PathBuf> =
-            ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        if !dropped.is_empty() {
-            self.drop_files(dropped);
-        }
+        self.take_dropped(ui);
 
         self.watch_paste_keys(ui);
         self.show_message(ui);
@@ -1481,25 +1607,38 @@ impl eframe::App for App {
 // ---------------------------------------------------------------------- parts
 
 /// The button that finds the settings for logos, or undoes that.
-fn auto_button(ui: &mut Ui, fixing: bool, found: bool, settings: &Settings) -> bool {
+fn auto_button(ui: &mut Ui, fixing: bool, found: bool, solid: bool, settings: &Settings) -> bool {
     let (text, about) = match () {
         () if fixing => ("Fixing…", "Trying the settings"),
         () if found => ("Undo fix", "Takes the automatic settings away again"),
         () => ("Auto fix", "Finds the settings that take the streaks out of this logo's bleed"),
     };
-    let button = ui.add_enabled(!fixing, Button::new(text).min_size(vec2(78.0, 0.0)));
+    let button = ui.add_enabled(!fixing && !solid, Button::new(text).min_size(vec2(78.0, 0.0)));
+    let button = if solid { button.on_disabled_hover_text(SOLID_IS_ON) } else { button };
     button.on_hover_text(format!("{about}. Or press {} on it", settings.auto.name())).clicked()
 }
 
 /// A tick for each thing that can be done for a logo, and a slider for how much.
-/// Made to fit if there isn't much room.
-fn fix_controls(ui: &mut Ui, before: Fix, settings: &Settings, wheel: Option<Tool>, room: Option<f32>) -> Fix {
+/// Made to fit if there isn't much room. `outline` is the colour most of the edge has,
+/// once that is known. Sets `pick` if a colour has to be picked from the picture.
+fn fix_controls(
+    ui: &mut Ui,
+    before: Fix,
+    settings: &Settings,
+    wheel: Option<Tool>,
+    room: Option<f32>,
+    outline: Option<[u8; 3]>,
+    pick: &mut bool,
+) -> Fix {
     /// Room for the longest amount.
     const AMOUNT: f32 = 70.0;
     let mut fix = before;
+    // An outline of one colour leaves nothing for the others to do.
+    let free = fix.solid.is_none();
     let tick_for = |ui: &mut Ui, fix: &mut Fix, tool: Tool, about: &str| {
         let mut on = tool.is_on(fix);
-        if tick(ui, &mut on, tool.name()).on_hover_text(about).changed() {
+        let ticked = ui.add_enabled_ui(free, |ui| tick(ui, &mut on, tool.name())).inner.on_hover_text(about);
+        if ticked.on_disabled_hover_text(SOLID_IS_ON).changed() {
             tool.switch(fix, on);
         }
         if room.is_some() {
@@ -1511,8 +1650,8 @@ fn fix_controls(ui: &mut Ui, before: Fix, settings: &Settings, wheel: Option<Too
         ui.label(RichText::new(short).weak()).on_hover_text(format!("Or press {} on a logo", key.name()));
         on
     };
-    let amount = |ui: &mut Ui, tool: Tool, on: bool, text: String| {
-        let colour = if on || wheel == Some(tool) { look(ui).accent } else { look(ui).soft };
+    let amount = |ui: &mut Ui, tool: Option<Tool>, on: bool, text: String| {
+        let colour = if on || tool.is_some() && wheel == tool { look(ui).accent } else { look(ui).soft };
         // Wide enough for the longest, so that the bar keeps its size.
         ui.allocate_ui_with_layout(vec2(AMOUNT, 28.0), Layout::right_to_left(Align::Center), |ui| {
             ui.set_min_width(AMOUNT);
@@ -1521,33 +1660,87 @@ fn fix_controls(ui: &mut Ui, before: Fix, settings: &Settings, wheel: Option<Too
     };
     let gap = if room.is_some() { 10.0 } else { 16.0 };
     let width = room.map_or(200.0, |room| (room - 112.0 - AMOUNT - 2.0 * gap).max(50.0));
-    egui::Grid::new("fix").min_row_height(28.0).spacing(vec2(gap, 0.0)).show(ui, |ui| {
-
+    // As close together as the rows of the grid.
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let grid = egui::Grid::new("fix").min_row_height(28.0).spacing(vec2(gap, 0.0)).show(ui, |ui| {
         let about = "Gives odd pixels on the edge the colour of the edge around them";
         let on = tick_for(ui, &mut fix, Tool::Clean, about);
         let mut depth = if on { fix.clean } else { DEFAULT_CLEAN };
         let slider = Slider::new(&mut depth, 1..=MOST_CLEAN).show_value(false);
-        let slider = ui.add_enabled_ui(on, |ui| slide(ui, slider, width)).inner.on_hover_text("How far in from the edge to clean");
+        let slider = ui.add_enabled_ui(on && free, |ui| slide(ui, slider, width)).inner.on_hover_text("How far in from the edge to clean");
         slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, on, "How far to clean"));
         if on {
             fix.clean = depth;
         }
-        amount(ui, Tool::Clean, on, format!("{depth} px"));
+        amount(ui, Some(Tool::Clean), on && free, format!("{depth} px"));
         ui.end_row();
 
         let on = tick_for(ui, &mut fix, Tool::Smooth, "Takes the streaks out of the bleed");
         let mut even = fix.even.unwrap_or(DEFAULT_EVEN);
         let slider = Slider::new(&mut even, 0.0..=1.0).show_value(false);
-        let slider = ui.add_enabled_ui(on, |ui| slide(ui, slider, width)).inner.on_hover_text("Left follows the edge, right is one colour");
+        let slider = ui.add_enabled_ui(on && free, |ui| slide(ui, slider, width)).inner.on_hover_text("Left follows the edge, right is one colour");
         slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, on, "Smoothness"));
         if on {
             fix.even = Some(even);
         }
         let text = if even > 0.995 { "One colour".into() } else { format!("{:.0} %", even * 100.0) };
-        amount(ui, Tool::Smooth, on, text);
+        amount(ui, Some(Tool::Smooth), on && free, text);
         ui.end_row();
     });
+    let wide = grid.response.rect.width();
+    let line = Layout::left_to_right(Align::Center);
+    ui.allocate_ui_with_layout(vec2(wide, 28.0), line, |ui| {
+        let mut on = fix.solid.is_some();
+        let about = "Gives the bleed and the edge one colour, instead of the other fixes";
+        if tick(ui, &mut on, "Solid colour outline").on_hover_text(about).changed() {
+            fix.solid = on.then_some(Solid::USUAL);
+        }
+        if let Some(solid) = &mut fix.solid {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| outline_button(ui, solid, outline, pick));
+        }
+    });
+    if let Some(solid) = &mut fix.solid {
+        ui.allocate_ui_with_layout(vec2(wide, 28.0), line, |ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            ui.allocate_ui_with_layout(vec2(wide - width - AMOUNT - 2.0 * gap, 28.0), line, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.label("Choke");
+            });
+            let slider = Slider::new(&mut solid.choke, 0..=MOST_CHOKE).show_value(false);
+            let slider = slide(ui, slider, width).on_hover_text("How far the colour goes in over the logo, to cover wrong pixels on its edge");
+            slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "Choke"));
+            amount(ui, None, true, format!("{} px", solid.choke));
+        });
+    }
     fix
+}
+
+/// Shows the colour of an outline, and opens what is needed to choose another.
+fn outline_button(ui: &mut Ui, solid: &mut Solid, outline: Option<[u8; 3]>, pick: &mut bool) {
+    /// Until it is known.
+    const GREY: [u8; 3] = [128; 3];
+    let now = solid.colour.or(outline).unwrap_or(GREY);
+    let (mut new, mut automatic, chosen) = (now, false, solid.colour.is_some());
+    let button = colour_button_with(ui, vec2(52.0, 22.0), &mut new, "Colour of the outline", |ui| {
+        ui.horizontal(|ui| {
+            let size = vec2((FIELD.x - ui.spacing().item_spacing.x) / 2.0, 28.0);
+            if ui.add_sized(size, Button::new("Pick from logo")).on_hover_text("Click a colour in the picture").clicked() {
+                *pick = true;
+                ui.close();
+            }
+            let about = "The colour that most of the edge has";
+            automatic = ui.add_enabled(chosen, Button::new("Automatic").min_size(size)).on_hover_text(about).clicked();
+        });
+    });
+    button.on_hover_text(match chosen {
+        true => "The colour you chose. Click to change it",
+        false => "The colour that most of the edge has. Click to choose another",
+    });
+    if automatic {
+        solid.colour = None;
+    } else if new != now {
+        solid.colour = Some(new);
+    }
 }
 
 fn stamp(file: &Path) -> Option<Stamp> {
@@ -1615,7 +1808,7 @@ mod tests {
             logos: None,
             fixes: Vec::new(),
             found: Vec::new(),
-            looking_back: Vec::new(),
+            looking_back: Vec::new(), outlines: Vec::new(),
             after: Some(After { bleed: DEFAULT_BLEED, fixes: Vec::new(), picture: picture() }),
             mask: None,
             cards: None,
@@ -1696,7 +1889,7 @@ mod tests {
             }
         };
         app.items[0].status = Status::Saved(Vec::new());
-        app.items[0].fixes = vec![Fix { logo: 0, clean: 0, even: Some(0.5) }];
+        app.items[0].fixes = vec![Fix { even: Some(0.5), ..Fix::nothing(0) }];
         settle(&mut app);
         let smooth = bleed_row(&app);
         let most = |row: &[sheet::Pixel]| row.windows(2).map(|p| p[0][1].abs_diff(p[1][1])).max().unwrap();
@@ -1837,7 +2030,7 @@ mod tests {
         let key = |key, pressed| Input::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
         frame(&mut app, vec![key(egui::Key::C, true)]);
         frame(&mut app, vec![key(egui::Key::C, false)]);
-        assert_eq!(app.items[3].fixes, [Fix { logo: 0, clean: DEFAULT_CLEAN, even: None }]);
+        assert_eq!(app.items[3].fixes, [Fix { clean: DEFAULT_CLEAN, ..Fix::nothing(0) }]);
         assert!(app.card.is_some() && app.logo.is_none());
         let streaks = |app: &App, at: usize| app.items[at].cards.as_ref().unwrap()[0].colours_above(315);
         settle(&mut app);
@@ -1870,7 +2063,7 @@ mod tests {
         low(&mut app, vec![key(egui::Key::C, true)]);
         low(&mut app, vec![key(egui::Key::C, false)]);
         turn(&mut app, -1.0, none);
-        assert_eq!(app.items[0].fixes, [Fix { logo: 0, clean: DEFAULT_CLEAN - 1, even: None }]);
+        assert_eq!(app.items[0].fixes, [Fix { clean: DEFAULT_CLEAN - 1, ..Fix::nothing(0) }]);
         assert!(app.card.is_some() && app.bar_offset == 0.0);
         low(&mut app, vec![key(egui::Key::Escape, true)]);
         for _ in 0..2 {
@@ -1960,7 +2153,7 @@ mod tests {
         assert!(open(&app)[3] && app.items[3].after.as_ref().unwrap().fixes == app.items[3].fixes);
 
         // On the sheet it works too, instead of what was set by hand.
-        let by_hand = vec![Fix { logo: 0, clean: 1, even: Some(0.9) }];
+        let by_hand = vec![Fix { clean: 1, even: Some(0.9), ..Fix::nothing(0) }];
         app.items[3].fixes = by_hand.clone();
         settle(&mut app);
         frame(&mut app, vec![Input::PointerMoved(egui::pos2(400.0, 800.0))]);

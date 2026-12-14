@@ -21,6 +21,7 @@ use crate::{
     even::Field,
     judge::{self, Bad},
     logos::Logos,
+    outline::{self, Solid},
     sheet::{Pixel, Sheet},
 };
 
@@ -116,11 +117,13 @@ pub struct Fix {
     pub clean: usize,
     /// Evens out the bleed, from 0, a little, to 1, one colour.
     pub even: Option<f32>,
+    /// An outline of one colour. The other two do nothing as long as it has that.
+    pub solid: Option<Solid>,
 }
 
 impl Fix {
     pub fn nothing(logo: usize) -> Self {
-        Self { logo, clean: 0, even: None }
+        Self { logo, clean: 0, even: None, solid: None }
     }
 }
 
@@ -198,6 +201,19 @@ pub fn change_bleed(sheet: &Sheet, corner: [usize; 2], width: f32, logos: &Logos
     paint_marks(&mut part);
     let pixels = part.pixels.iter().zip(own).map(|(&pixel, own)| own.then_some(pixel)).collect();
     Patch { left, top, width: part.width, pixels, rgb: part.rgb }
+}
+
+/// The colour that most of the edge of a logo has, as it looks on screen. `sheet` is the
+/// same as for `change_bleed`.
+pub fn outline_colour(sheet: &Sheet, corner: [usize; 2], logos: &Logos, logo: usize) -> [u8; 3] {
+    let ([left, top], mut part) = cut(sheet, corner, logos.area(logo), CONTEXT);
+    lift_marks(&mut part);
+    let shape = find_shape(&part);
+    let ring = find_ring(&part, &shape);
+    let inks = edge_colours(&part, &shape, &ring);
+    let is_own = |p: &RingPixel| logos.of(p.x as usize + left, p.y as usize + top) == Some(logo);
+    let own: Vec<Ink> = ring.pixels.iter().zip(inks).filter(|(p, _)| is_own(p)).map(|(_, ink)| ink).collect();
+    part.seen(outline::most_common(&own)).map(|v| v.round().clamp(0.0, 255.0) as u8)
 }
 
 /// A copy of an area with this much room around it, and where it starts.
@@ -284,16 +300,27 @@ fn extend(
     let shape = find_shape(sheet);
     let ring = find_ring(sheet, &shape);
     let logo_of = |p: &RingPixel| logos.of(p.x as usize + corner[0], p.y as usize + corner[1]);
-    for fix in fixes.iter().filter(|fix| fix.clean > 0) {
+    for fix in fixes.iter().filter(|fix| fix.clean > 0 && fix.solid.is_none()) {
         let own = ring.pixels.iter().filter(|p| logo_of(p) == Some(fix.logo));
         let edge: Vec<(u32, u32)> = own.map(|p| (p.x, p.y)).collect();
         clean(sheet, &shape, &edge, corner, fix.clean);
     }
 
-    let inks = edge_colours(sheet, &shape, &ring);
+    let mut inks = edge_colours(sheet, &shape, &ring);
+    for (logo, solid) in fixes.iter().filter_map(|fix| Some((fix.logo, fix.solid?))) {
+        let own: Vec<usize> = (0..inks.len()).filter(|&i| logo_of(&ring.pixels[i]) == Some(logo)).collect();
+        let ink = match solid.colour {
+            Some(colour) => outline::ink_like(sheet, corner, logos, logo, colour),
+            None => outline::most_common(&own.iter().map(|&i| inks[i]).collect::<Vec<_>>()),
+        };
+        own.iter().for_each(|&i| inks[i] = ink);
+        let edge: Vec<(u32, u32)> = own.iter().map(|&i| (ring.pixels[i].x, ring.pixels[i].y)).collect();
+        outline::paint(sheet, &shape, &edge, solid.choke, ink, |x, y| logos.of(x + corner[0], y + corner[1]) == Some(logo));
+    }
 
     let fields: Vec<(usize, Field)> = fixes
         .iter()
+        .filter(|fix| fix.solid.is_none())
         .filter_map(|fix| Some((fix.logo, fix.even?)))
         .map(|(logo, amount)| {
             let own = ring.pixels.iter().zip(&inks).filter(|(p, _)| logo_of(p) == Some(logo));
@@ -654,11 +681,16 @@ mod tests {
             }
             changed.clone()
         };
-        let one = Fix { logo: 0, clean: 0, even: Some(0.5) };
-        let two = Fix { logo: 1, clean: 3, even: Some(0.9) };
+        let one = Fix { even: Some(0.5), ..Fix::nothing(0) };
+        let two = Fix { clean: 3, even: Some(0.9), ..Fix::nothing(1) };
         assert!(change(one) == made(&[one]));
         assert!(change(two) == made(&[one, two]));
         let three = Fix { clean: 2, ..two };
+        assert!(change(three) == made(&[one, three]));
+        for colour in [None, Some([200, 40, 90])] {
+            let solid = Fix { solid: Some(Solid { colour, choke: 3 }), ..two };
+            assert!(change(solid) == made(&[one, solid]));
+        }
         assert!(change(three) == made(&[one, three]));
         assert!(change(Fix::nothing(0)) == made(&[three]));
         assert!(change(Fix::nothing(1)) == made(&[]));

@@ -74,6 +74,12 @@ pub struct Alone {
     pub used: u64,
 }
 
+/// Red, green and blue without the opacity, unless it is mostly see-through.
+pub fn plain_colour([r, g, b, opacity]: [u8; 4]) -> Option<[u8; 3]> {
+    let plain = |v: u8| (f32::from(v) * 255.0 / f32::from(opacity)).round().min(255.0) as u8;
+    (opacity >= 128).then(|| [r, g, b].map(plain))
+}
+
 impl Alone {
     pub fn is(&self, (bleed, side): Way) -> bool {
         self.way.0 == bleed && self.way.1 == side
@@ -93,6 +99,23 @@ impl Alone {
     fn leave_screen(&mut self) {
         self.small.leave_screen();
         self.whole.iter_mut().for_each(Picture::leave_screen);
+    }
+
+    /// The colour on screen at a place in the picture, unless it is empty there.
+    pub fn colour_at(&self, place: Vec2) -> Option<[u8; 3]> {
+        let inside = place.x >= 0.0 && place.y >= 0.0 && place.x < self.size.x && place.y < self.size.y;
+        let pixel = match &self.whole {
+            _ if !inside => return None,
+            Some(whole) => {
+                let whole = whole.preview();
+                whole.sheet().visible(place.y as usize * whole.sheet().width + place.x as usize)
+            }
+            None => {
+                let spot = place * self.small.size() / self.size;
+                self.small.pixel(spot.x as usize, spot.y as usize)
+            }
+        };
+        plain_colour(pixel)
     }
 
     pub fn draw(&mut self, ui: &Ui, space: Rect, spot: Spot) {

@@ -25,7 +25,7 @@
 
 ## What it does
 
-**Add bleed.** Drop in PDFs or images and press **Save**. Each one gets a file with bleed and a file
+**Add bleed.** Drop in PDFs or images, from a folder or straight from a mail, and press **Save**. Each one gets a file with bleed and a file
 with the mask path, or both in one PDF with the mask as a layer on top. Right-click a file in the list
 to save only that one, or tick **Close files when saved** to have them taken off the list. The bleed carries the colour of the artwork's own edge
 outwards. Registration marks get none.
@@ -35,6 +35,9 @@ outwards. Registration marks get none.
 - **Smooth bleed** (S) takes the streaks out of its bleed.
 - **Auto fix** (A) tries the settings of both. It cleans odd pixels off the edge, takes the streaks out
   of the bleed, and changes as little else as it can. The same key undoes it.
+- **Solid colour outline** gives the bleed one colour instead: the one most of the edge has, or one you
+  choose or pick from the artwork. **Choke** sets how far that colour goes in over the logo, to cover
+  wrong pixels on its edge. The other fixes do nothing while it is on.
 
 After C or S, the mouse wheel moves the slider. Escape gives the wheel back to zooming, and
 the same key again turns the fix off. Hold B, or hold the **Before** button, to see the logo
@@ -52,7 +55,7 @@ such as 15 cm, and press **Add second size** for the next one. Every size has it
 separate pictures that move and zoom together, or in one picture with a line between them that you can
 drag. The page can end right at the logo and its bleed, with no empty space around it. Each size is saved
 as its own files: the bleed, the mask path and, if you like, the original without bleed. All in one PDF
-they are layers, with the original at the bottom.
+they are layers, with the original at the bottom, or the original stays a separate file.
 
 ![One logo in two sizes with different bleed, divided by a line](docs/single-logo.png)
 
@@ -61,7 +64,8 @@ shapes or as an image.
 
 ## Good to know
 
-- Opens PDF, PNG, JPG, TIFF, WebP, BMP and GIF. You can also paste an image with Ctrl+V.
+- Opens PDF, PNG, JPG, TIFF, WebP, BMP and GIF. You can also paste an image with Ctrl+V. What comes
+  from the clipboard or a mail is saved in the folder Bleed Maker in your pictures.
 - Files are saved beside the original, which is never changed. The folder and the names can be
   changed under **Settings**.
 - The mask can get tiny dots in two corners, an empty frame, or both, so that it is as large as the

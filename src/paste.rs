@@ -1,11 +1,11 @@
 //! Takes images and files from the clipboard.
 //!
-//! A pasted image has no file of its own. It is kept as one in the folder for
+//! A pasted image has no file of its own, and neither has one from a mail. It is kept as one in the folder for
 //! temporary files while the app is open, so it works like any other image.
 
 use std::{
     fs,
-    io::BufWriter,
+    io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
 
@@ -22,6 +22,8 @@ use windows_sys::Win32::{
     },
 };
 
+use crate::incoming;
+
 pub enum Pasted {
     /// Files that were copied in another program.
     Files(Vec<PathBuf>),
@@ -36,6 +38,10 @@ pub fn paste() -> Result<Pasted, String> {
     if let Ok(files) = clipboard.get().file_list()
         && !files.is_empty()
     {
+        return Ok(Pasted::Files(files));
+    }
+    let files = incoming::from_clipboard();
+    if !files.is_empty() {
         return Ok(Pasted::Files(files));
     }
     let image = clipboard.get_image().map_err(|why| match why {
@@ -76,6 +82,33 @@ fn keep(folder: &Path, pixels: &[u8], width: usize, height: usize) -> Result<Pat
     Ok(to)
 }
 
+/// Keeps a file that isn't in a folder of its own, under the name it has.
+pub fn keep_file(name: &str, contents: &[u8]) -> std::io::Result<PathBuf> {
+    // The name goes into those of the results, so it stays as it is.
+    let folders = (1..).map(|number| if number == 1 { folder() } else { folder().join(number.to_string()) });
+    for folder in folders {
+        fs::create_dir_all(&folder)?;
+        let to = folder.join(name);
+        match fs::File::create_new(&to) {
+            Ok(mut file) => return file.write_all(contents).map(|()| to),
+            // The same one again.
+            Err(_) if fs::read(&to).is_ok_and(|old| old == contents) => return Ok(to),
+            Err(why) if why.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(why) => return Err(why),
+        }
+    }
+    unreachable!("there is always a free number")
+}
+
+/// Removes a file that was only kept for as long as the app was open.
+pub fn throw_away(file: &Path) {
+    if is_pasted(file) {
+        let _ = fs::remove_file(file);
+        // Only works once it is empty.
+        let _ = file.parent().map(fs::remove_dir);
+    }
+}
+
 fn now() -> SYSTEMTIME {
     let mut time = SYSTEMTIME::default();
     // SAFETY: only fills in the struct.
@@ -89,7 +122,7 @@ fn folder() -> PathBuf {
 }
 
 pub fn is_pasted(file: &Path) -> bool {
-    file.parent() == Some(&folder())
+    file.starts_with(folder())
 }
 
 /// Where files made from pasted images go, as there is no artwork to put them

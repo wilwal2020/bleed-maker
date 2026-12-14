@@ -170,7 +170,7 @@ mod tests {
         let logos = Logos::find(&original);
         let made = |clean| {
             let mut sheet = original.clone();
-            add_bleed(&mut sheet, 12.0, &logos, &[Fix { logo: 0, clean, even: None }]);
+            add_bleed(&mut sheet, 12.0, &logos, &[Fix { clean, ..Fix::nothing(0) }]);
             sheet.pixels
         };
         let close = |a: Pixel, b: Pixel| (0..5).all(|i| a[i].abs_diff(b[i]) <= 3);
@@ -198,7 +198,7 @@ mod tests {
             let logos = Logos::find(&original);
             for clean in [1, 2, 5] {
                 let mut sheet = original.clone();
-                add_bleed(&mut sheet, 12.0, &logos, &[Fix { logo: 0, clean, even: None }]);
+                add_bleed(&mut sheet, 12.0, &logos, &[Fix { clean, ..Fix::nothing(0) }]);
                 for (i, (new, old)) in sheet.pixels.iter().zip(&original.pixels).enumerate().filter(|(_, p)| p.1[4] > 0) {
                     let wanted = if *old == RED { PINK } else { *old };
                     assert!((0..5).all(|c| new[c].abs_diff(wanted[c]) <= 3), "{thick} {clean} {i}: {new:?} {old:?}");
@@ -217,7 +217,7 @@ mod tests {
         }
         let logos = Logos::find(&original);
         let mut sheet = original.clone();
-        add_bleed(&mut sheet, 12.0, &logos, &[Fix { logo: 0, clean: 2, even: None }]);
+        add_bleed(&mut sheet, 12.0, &logos, &[Fix { clean: 2, ..Fix::nothing(0) }]);
         // Apart from right where the two colours meet.
         for (from, to) in [(0, 130), (170, 300)] {
             assert!((from * 300..to * 300).all(|i| original.pixels[i][4] == 0 || sheet.pixels[i] == original.pixels[i]));
