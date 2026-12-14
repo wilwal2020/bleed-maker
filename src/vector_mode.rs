@@ -10,7 +10,7 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Button, Color32, ComboBox, CursorIcon, DragValue, Label, Layout, RichText, ScrollArea, Sense, Slider, Stroke,
+    self, Button, Color32, ComboBox, CursorIcon, DragValue, Label, Layout, RichText, Sense, Slider, Stroke,
     StrokeKind, Ui, vec2,
 };
 
@@ -18,8 +18,9 @@ use crate::{
     image_file::{is_image, is_pdf},
     look::{self, choices as choose_one, number, slide},
     parts::{
+        scroll_controls,
         Canvas, Checkers, Footer, Picked, Progress, Row, Status, View, WHOLE_SHEET, bleed_field, choose_files, hint, list,
-        Clearing, add_buttons, list_header, millimetres, status_line, view_buttons, warning_colour,
+        Clearing, add_buttons, list_header, millimetres, status_line, view_buttons, warning_colour, count_saved,
     },
     picture::{Picture, draw_path},
     preview::{Photo, screen},
@@ -83,6 +84,8 @@ pub struct VectorMode {
     /// How many images are kept in memory.
     room: usize,
     pub saving: bool,
+    /// One of the last files that were saved and closed.
+    pub closed: Option<PathBuf>,
     shown: Shown,
     clearing: bool,
     view: View,
@@ -109,6 +112,7 @@ impl VectorMode {
             busy: None,
             room,
             saving: false,
+            closed: None,
             shown: Shown::Vector,
             clearing: false,
             view: WHOLE_SHEET,
@@ -319,6 +323,14 @@ impl VectorMode {
         let _ = self.commands.send(Command::Save { files, saving: settings.saving.clone() });
     }
 
+    /// Takes the saved files off the list, and tells how many those were.
+    pub fn close_saved(&mut self) -> usize {
+        let (count, made) = count_saved(self.items.iter().map(|item| &item.status));
+        self.closed = made.or(self.closed.take());
+        self.take_off(|item| matches!(item.status, Status::Saved(_)));
+        count
+    }
+
     /// Puts files that were already saved back in line.
     pub fn save_again(&mut self) {
         self.items.iter_mut().for_each(|item| item.status.save_again());
@@ -339,6 +351,7 @@ impl VectorMode {
             Some(Clearing::All) => {
                 self.items.clear();
                 (self.selected, self.clearing, self.view) = (None, false, WHOLE_SHEET);
+                self.closed = None;
             }
             Some(Clearing::Saved) => self.take_off(|item| matches!(item.status, Status::Saved(_))),
             None => {}
@@ -348,11 +361,14 @@ impl VectorMode {
             Status::Saved(made) => made.first().cloned(),
             _ => None,
         });
+        let saved = saved.or_else(|| self.closed.clone());
         let footer = Footer {
             saving: self.saving,
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
             output: &mut settings.saving.vector,
             as_image: Some(&mut settings.saving.as_image),
+            with_original: false,
+            close_saved: &mut settings.close_saved,
             saved: saved.as_deref(),
         };
         let room = (ui.available_height() - footer.height()).max(60.0);
@@ -392,7 +408,7 @@ impl VectorMode {
         let before = choices.clone();
         let swatches = item.result.as_ref().map(|result| result.plain.preview());
         ui.add_enabled_ui(!self.saving, |ui| {
-            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            scroll_controls(ui, |ui| {
                 colour_count(ui, source, choices);
                 ui.add_space(10.0);
                 if let Some(drawn) = &swatches {

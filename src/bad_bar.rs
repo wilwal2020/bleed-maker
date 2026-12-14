@@ -1,7 +1,7 @@
 //! The bar on the right, with every logo from every file whose bleed looks bad.
 //! Each can be moved around and zoomed by itself, and has its own sliders.
 
-use std::{cmp::Reverse, time::Instant};
+use std::cmp::Reverse;
 
 use eframe::egui::{
     self, Align, Button, CursorIcon, Frame, Label, Layout, Margin, Rect, RichText, ScrollArea, Spinner, Stroke, StrokeKind,
@@ -9,7 +9,7 @@ use eframe::egui::{
 };
 
 use crate::{
-    App, Item, NOT_FIXED, SIDE, Shown, Tool, WHOLE_SHEET, auto_button, before_hint,
+    App, Item, Held, SIDE, Shown, Tool, WHOLE_SHEET, auto_button, before_button,
     bleed::Fix,
     card::Card,
     fix_controls, fix_for,
@@ -40,8 +40,8 @@ const CORNER: [f32; 2] = [40.0, 10.0];
 enum Pressed {
     ShowOnSheet,
     AutoFix,
-    /// Shows it as it was before it was fixed, or as it is now.
-    LookBack(bool),
+    /// Shows it without any fix for as long as this is held.
+    LookBack(Held),
     Hide,
 }
 
@@ -246,14 +246,7 @@ impl App {
         match what {
             Pressed::ShowOnSheet => self.show_on_sheet(at, card, ui.ctx().pixels_per_point()),
             Pressed::AutoFix => self.start_auto_fix(at, &logos),
-            Pressed::LookBack(back) => {
-                if logos.iter().any(|&logo| self.items[at].is_fixed(logo)) {
-                    self.items[at].look_back(&logos, back);
-                } else {
-                    self.message = Some((NOT_FIXED.into(), Instant::now()));
-                }
-                ui.ctx().request_repaint();
-            }
+            Pressed::LookBack(held) => self.start_looking_back(ui.ctx(), at, logos, held),
             Pressed::Hide => {
                 if let Some(cards) = &mut self.items[at].cards {
                     cards[card].hidden = true;
@@ -387,18 +380,12 @@ impl App {
             if focused || wheel.is_some() {
                 ui.painter().rect_stroke(canvas.space, 0.0, Stroke::new(4.0, chosen), StrokeKind::Inside);
             } else if over && !self.saving {
-                look::corners(ui.painter(), canvas.space.shrink(1.5), Stroke::new(3.0, pointed_at));
+                look::corners(ui.painter(), canvas.space.shrink(2.0), 34.0, Stroke::new(4.0, chosen));
             }
             if canvas.response.clicked() {
                 // Once more lets it go again.
                 self.focus = (!focused).then(|| (path.clone(), id));
                 (self.focus_ready, self.card) = (true, None);
-            }
-            if fixed {
-                let corner = pos2(canvas.space.left(), corners) + Vec2::splat(CORNER[1]);
-                if look::either(ui, corner, ["Before", "After"], !back, &before_hint(&self.settings)) {
-                    pressed = Some(Pressed::LookBack(!back));
-                }
             }
             let corner = pos2(canvas.space.right() - CORNER[1] - CORNER[0], corners + CORNER[1]);
             let corner = Rect::from_min_size(corner, Vec2::splat(CORNER[0]));
@@ -418,7 +405,7 @@ impl App {
                 pressed = Some(Pressed::AutoFix);
             }
             if keys_work && canvas.pressed(ui, self.settings.before) {
-                pressed = Some(Pressed::LookBack(!back));
+                pressed = Some(Pressed::LookBack(Held::Key));
             }
             let taken = self.card.as_ref().is_some_and(|(file, of, _)| file == path && *of == id);
             if taken && over {
@@ -427,6 +414,10 @@ impl App {
             }
         } else {
             card.leave_view();
+            if focused {
+                // Out of sight, so the next one to be clicked starts afresh.
+                (self.focus, self.focus_ready) = (None, false);
+            }
         }
 
         let mut new = old;
@@ -452,7 +443,8 @@ impl App {
             choose_twin(ui, card);
         }
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
+            // So that all of them fit in the narrowest bar.
+            (ui.spacing_mut().item_spacing.x, ui.spacing_mut().button_padding.x) = (6.0, 9.0);
             let fixing = App::is_fixing(&self.fixing, path, logo);
             if ui.add_enabled_ui(!self.saving, |ui| auto_button(ui, fixing, found, &self.settings)).inner {
                 pressed = Some(Pressed::AutoFix);
@@ -471,8 +463,11 @@ impl App {
                     _ => WHOLE_SHEET,
                 };
             }
+            if before_button(ui, "Before", fixed, back, &self.settings) {
+                pressed = Some(Pressed::LookBack(Held::Button));
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.add_space(4.0);
+                ui.spacing_mut().button_padding.x = 4.0;
                 if ui.add(Button::new(RichText::new("Hide").weak()).frame(false)).on_hover_text("Takes it off this list").clicked() {
                     pressed = Some(Pressed::Hide);
                 }

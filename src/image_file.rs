@@ -212,11 +212,22 @@ impl Opened {
                 let (x, y) = (x as usize, y as usize);
                 pixel.0[3] > 0 && (x < room || y < room || x + room >= w || y + room >= h)
             });
-        let room = if close { room } else { 0 };
+        Self { pixels: picture, ..self }.fill(rgb, if close { room } else { 0 })
+    }
+
+    /// Every pixel as it is, with nothing around them.
+    pub fn to_plain_sheet(self, keep_rgb: bool) -> Sheet {
+        let rgb = keep_rgb && !self.inks;
+        self.fill(rgb, 0)
+    }
+
+    /// Puts the image on a sheet with this much room around it.
+    fn fill(self, rgb: bool, room: usize) -> Sheet {
+        let (w, h) = (self.pixels.width() as usize, self.pixels.height() as usize);
         let mut sheet = Sheet::new(w + 2 * room, h + 2 * room);
         (sheet.rgb, sheet.profile) = (rgb, self.profile.filter(|_| rgb));
         let wide = sheet.width;
-        let (pixels, _) = picture.as_raw().as_chunks::<4>();
+        let (pixels, _) = self.pixels.as_raw().as_chunks::<4>();
         let rows = sheet.pixels.par_chunks_mut(wide).skip(room).zip(pixels.par_chunks(w));
         rows.for_each(|(row, pixels)| {
             // Neighbours are often the same.

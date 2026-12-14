@@ -1,0 +1,173 @@
+//! Opens logos and makes them in every size, away from the window.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread,
+};
+
+use crate::{
+    settings::Saving,
+    single::{Choices, Made, Size, Source, cut, make},
+    worker::{self, Parts, save_files, unless_it_breaks},
+    write::Art,
+};
+
+pub enum Command {
+    Open { file: PathBuf, keep_rgb: bool },
+    /// Make one size, which has this number.
+    Make { file: PathBuf, number: u64, source: Arc<Source>, choices: Choices },
+    Save { files: Vec<ToSave>, saving: Saving },
+}
+
+/// A logo to save, with whatever is already worked out for it.
+pub struct ToSave {
+    pub file: PathBuf,
+    pub source: Option<Arc<Source>>,
+    /// None if it was never opened.
+    pub sizes: Vec<(Size, Option<Made>)>,
+    /// For when there are no sizes yet, in millimetres.
+    pub bleed: f32,
+}
+
+pub enum Event {
+    Opened(PathBuf, Arc<Source>),
+    Unreadable(PathBuf, String),
+    Made(PathBuf, u64, Result<Made, String>),
+    Saving(PathBuf),
+    Saved(PathBuf, Vec<PathBuf>),
+    NotSaved(PathBuf, String),
+    SavingDone,
+}
+
+pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Event>) {
+    let (commands, todo) = channel();
+    let (news, events) = channel();
+    thread::spawn(move || {
+        let tell = |event| {
+            let _ = news.send(event);
+            wake();
+        };
+        let mut made = worker::Made::new();
+        for command in todo {
+            match command {
+                Command::Open { file, keep_rgb } => match unless_it_breaks(|| Source::open(&file, keep_rgb)) {
+                    Ok(source) => tell(Event::Opened(file, Arc::new(source))),
+                    Err(why) => tell(Event::Unreadable(file, why)),
+                },
+                Command::Make { file, number, source, choices } => {
+                    let result = unless_it_breaks(|| make(&source, &choices));
+                    // Not kept here, so that it can make room for something else.
+                    drop(source);
+                    tell(Event::Made(file, number, result));
+                }
+                Command::Save { files, saving } => {
+                    for todo in files {
+                        let file = todo.file.clone();
+                        tell(Event::Saving(file.clone()));
+                        match unless_it_breaks(|| save(todo, &saving, &mut made)) {
+                            Ok(made) => tell(Event::Saved(file, made)),
+                            Err(why) => tell(Event::NotSaved(file, why)),
+                        }
+                    }
+                    tell(Event::SavingDone);
+                }
+            }
+        }
+    });
+    (commands, events)
+}
+
+fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<PathBuf>, String> {
+    let ToSave { file, source, mut sizes, bleed } = todo;
+    let output = saving.single;
+    let open = |file: &Path| Source::open(file, saving.keep_rgb).map(Arc::new);
+    let source = source.map_or_else(|| open(&file), Ok)?;
+    if sizes.is_empty() {
+        sizes.push((source.own_size(true, bleed, saving.trim), None));
+    }
+    let mut new = Vec::new();
+    for (size, ready) in sizes {
+        let choices = Choices { size, trim: saving.trim };
+        let result = ready.filter(|ready| ready.choices == choices).map_or_else(|| make(&source, &choices), Ok)?;
+        let original = match output.original {
+            true => {
+                let (sheet, logo) = source.place(&choices)?;
+                // By itself it needs no room for bleed. Its middle is still that of
+                // the others.
+                Some(if saving.trim && !output.one_file() { cut(&sheet, logo) } else { sheet })
+            }
+            false => None,
+        };
+        let sheet = result.after.sheet();
+        let parts = Parts {
+            original: original.as_ref(),
+            art: output.bleed.then_some(Art::Picture(sheet)),
+            mask: output.mask.then_some((&result.mask[..], (sheet.width, sheet.height))),
+        };
+        save_files(&file, &format!(" {}", size.name()), saving, output, made, parts, &mut new)?;
+    }
+    Ok(new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{read::read_sheet, settings::Output};
+
+    #[test]
+    fn every_size_gets_its_own_files() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-single-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let picture = image::RgbaImage::from_fn(600, 500, |x, y| {
+            let inside = (100..500).contains(&x) && (100..300).contains(&y);
+            image::Rgba(if inside { [200, 0, 0, 255] } else { [0; 4] })
+        });
+        let file = folder.join("Cat original.png");
+        picture.save(&file).unwrap();
+        let mut saving = Saving { folder: Some(folder.join("out")), ..Saving::default() };
+        let mut made = worker::Made::new();
+        let sizes = [(true, 2.0, 1.0), (false, 3.0, 4.0)].map(|(tall, cm, bleed)| (Size { tall, cm, bleed }, None));
+        let mut try_save = |output: Output, saving: &mut Saving| {
+            saving.single = output;
+            let todo = ToSave {
+                file: file.clone(),
+                source: None,
+                sizes: sizes.to_vec(),
+                bleed: 1.0,
+            };
+            let files = save(todo, saving, &mut made).unwrap();
+            files.iter().map(|to| crate::parts::file_name(to)).collect::<Vec<_>>()
+        };
+        let all = Output { bleed: true, mask: true, original: true, together: false };
+        let names = try_save(all, &mut saving);
+        let expected = ["2 cm tall bleed", "2 cm tall mask", "2 cm tall original", "3 cm wide bleed", "3 cm wide mask", "3 cm wide original"];
+        assert_eq!(names, expected.map(|name| format!("Cat {name}.pdf")));
+
+        // The original is cut off right at the logo, the bleed right at its edge.
+        let read = |name: &str| read_sheet(&folder.join("out").join(name), false).unwrap();
+        let (bleed, original) = (read("Cat 2 cm tall bleed.pdf"), read("Cat 2 cm tall original.pdf"));
+        let high = (2.0 / 2.54 * 300.0_f64).round() as usize;
+        assert!(original.height.abs_diff(high) <= 1 && original.width.abs_diff(2 * high) <= 1);
+        assert_eq!((bleed.width - original.width, bleed.height - original.height), (24, 24));
+        assert!(original.pixels.iter().all(|pixel| pixel[4] > 60));
+
+        // In one file the original is at the bottom and the mask on top.
+        let names = try_save(Output { together: true, ..all }, &mut saving);
+        assert_eq!(names, ["Cat 2 cm tall bleed and mask.pdf", "Cat 3 cm wide bleed and mask.pdf"]);
+        let bytes = std::fs::read(folder.join("out").join(&names[0])).unwrap();
+        let text = String::from_utf8_lossy(&bytes);
+        let at = |name: &str| text.find(&format!("/Name ({name})")).unwrap();
+        assert!(at("Original") < at("Artwork") && at("Artwork") < at("Mask"));
+        // Without the mask it looks like the artwork with bleed.
+        let names = try_save(Output { together: true, mask: false, ..all }, &mut saving);
+        assert!(read(&names[0]).pixels == bleed.pixels);
+
+        // Saving again replaces them.
+        assert_eq!(try_save(Output { together: true, ..all }, &mut saving), names);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}

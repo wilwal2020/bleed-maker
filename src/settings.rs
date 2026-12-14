@@ -25,7 +25,7 @@ pub struct Settings {
     pub clean: Hold,
     pub smooth: Hold,
     pub auto: Hold,
-    /// Pressed on a logo to see it before it was fixed, and again to see it after.
+    /// Held on a logo to see it without any fix.
     pub before: Hold,
     pub behind_path: Behind,
     /// How bright the see-through background is, from 0 to 1.
@@ -34,6 +34,11 @@ pub struct Settings {
     pub own_themes: Vec<Own>,
     pub window: Window,
     pub bad: BadBar,
+    /// Show the sizes of a single logo as one picture that is divided, instead of side by
+    /// side.
+    pub divided: bool,
+    /// Take files off the list once they are saved.
+    pub close_saved: bool,
 }
 
 /// The most bleed that can be chosen, in millimetres.
@@ -49,7 +54,7 @@ pub struct BadBar {
 }
 
 impl BadBar {
-    pub const NARROWEST: f32 = 300.0;
+    pub const NARROWEST: f32 = 340.0;
     const STANDARD: Self = Self { shown: true, width: 340.0, follow: true };
 }
 
@@ -82,9 +87,13 @@ pub const SMALLEST_WINDOW: [f32; 2] = [1160.0, 600.0];
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Saving {
-    /// What to make when adding bleed, and when turning images into vectors.
+    /// What to make when adding bleed, for a single logo, and when turning images into
+    /// vectors.
     pub bleed: Output,
+    pub single: Output,
     pub vector: Output,
+    /// No empty space around a single logo.
+    pub trim: bool,
     /// Save vector artwork as an image after all.
     pub as_image: bool,
     /// Keep the red, green and blue of RGB artwork that bleed is added to.
@@ -96,6 +105,7 @@ pub struct Saving {
     /// What is added to the end of the names.
     pub bleed_ending: String,
     pub mask_ending: String,
+    pub original_ending: String,
     pub together_ending: String,
     /// What makes the mask as large as the artwork, to line the two up.
     pub line_up: LineUp,
@@ -116,20 +126,26 @@ pub struct LineUp {
 pub struct Output {
     pub bleed: bool,
     pub mask: bool,
-    /// Put those two in one file.
+    /// The artwork as it was, only for a single logo.
+    pub original: bool,
+    /// Put all of those in one file.
     pub together: bool,
 }
 
 impl Output {
-    const BOTH: Self = Self { bleed: true, mask: true, together: false };
+    const BOTH: Self = Self { bleed: true, mask: true, original: false, together: false };
 
     /// Whether there is anything to save.
     pub fn any(self) -> bool {
-        self.bleed || self.mask
+        self.bleed || self.mask || self.original
     }
 
     pub fn one_file(self) -> bool {
-        self.bleed && self.mask && self.together
+        self.together && self.more_than_one()
+    }
+
+    pub fn more_than_one(self) -> bool {
+        [self.bleed, self.mask, self.original].into_iter().filter(|&on| on).count() > 1
     }
 }
 
@@ -149,6 +165,8 @@ impl Default for Settings {
             own_themes: Vec::new(),
             window: Window { size: [1240.0, 800.0], maximised: false },
             bad: BadBar::STANDARD,
+            divided: false,
+            close_saved: false,
         }
     }
 }
@@ -157,12 +175,15 @@ impl Default for Saving {
     fn default() -> Self {
         Self {
             bleed: Output::BOTH,
+            single: Output::BOTH,
             vector: Output::BOTH,
+            trim: true,
             as_image: false,
             folder: None,
             grouped: false,
             bleed_ending: " bleed".into(),
             mask_ending: " mask".into(),
+            original_ending: " original".into(),
             together_ending: " bleed and mask".into(),
             keep_rgb: false,
             line_up: LineUp { dots: true, frame: false },
@@ -271,6 +292,13 @@ impl Settings {
                 "bleed" => me.saving.bleed.bleed = value == "yes",
                 "mask" => me.saving.bleed.mask = value == "yes",
                 "together" => me.saving.bleed.together = value == "yes",
+                "single bleed" => me.saving.single.bleed = value == "yes",
+                "single mask" => me.saving.single.mask = value == "yes",
+                "single original" => me.saving.single.original = value == "yes",
+                "single together" => me.saving.single.together = value == "yes",
+                "single without space" => me.saving.trim = value == "yes",
+                "sizes divided" => me.divided = value == "yes",
+                "close saved" => me.close_saved = value == "yes",
                 "vector bleed" => me.saving.vector.bleed = value == "yes",
                 "vector mask" => me.saving.vector.mask = value == "yes",
                 "vector together" => me.saving.vector.together = value == "yes",
@@ -280,6 +308,7 @@ impl Settings {
                 "grouped" => me.saving.grouped = value == "yes",
                 "bleed ending" => me.saving.bleed_ending = ending(),
                 "mask ending" => me.saving.mask_ending = ending(),
+                "original ending" => me.saving.original_ending = ending(),
                 "together ending" => me.saving.together_ending = ending(),
                 "mask dots" => me.saving.line_up.dots = value == "yes",
                 "mask frame" => me.saving.line_up.frame = value == "yes",
@@ -354,6 +383,13 @@ impl Settings {
             ("bleed", yes_no(saving.bleed.bleed)),
             ("mask", yes_no(saving.bleed.mask)),
             ("together", yes_no(saving.bleed.together)),
+            ("single bleed", yes_no(saving.single.bleed)),
+            ("single mask", yes_no(saving.single.mask)),
+            ("single original", yes_no(saving.single.original)),
+            ("single together", yes_no(saving.single.together)),
+            ("single without space", yes_no(saving.trim)),
+            ("sizes divided", yes_no(self.divided)),
+            ("close saved", yes_no(self.close_saved)),
             ("vector bleed", yes_no(saving.vector.bleed)),
             ("vector mask", yes_no(saving.vector.mask)),
             ("vector together", yes_no(saving.vector.together)),
@@ -362,6 +398,7 @@ impl Settings {
             ("grouped", yes_no(saving.grouped)),
             ("bleed ending", &saving.bleed_ending),
             ("mask ending", &saving.mask_ending),
+            ("original ending", &saving.original_ending),
             ("together ending", &saving.together_ending),
             ("mask dots", yes_no(saving.line_up.dots)),
             ("mask frame", yes_no(saving.line_up.frame)),
@@ -401,9 +438,14 @@ mod tests {
     #[test]
     fn settings_survive_a_round_trip() {
         let settings = Settings {
+            divided: true,
+            close_saved: true,
             saving: Saving {
-                bleed: Output { bleed: false, mask: true, together: true },
-                vector: Output { bleed: true, mask: false, together: true },
+                bleed: Output { bleed: false, mask: true, original: false, together: true },
+                single: Output { bleed: true, mask: false, original: true, together: true },
+                trim: false,
+                original_ending: " first".into(),
+                vector: Output { bleed: true, mask: false, original: false, together: true },
                 as_image: true,
                 keep_rgb: true,
                 folder: Some(r"D:\Trykk = klar\æøå".into()),
@@ -442,7 +484,7 @@ mod tests {
         assert_eq!([old.clean, old.smooth, old.auto], [Hold::Key(Key::C), Hold::Key(Key::E), Hold::Key(Key::S)]);
         // A window too small to use is left out.
         assert_eq!(Settings::parse("window=3x2\nwindow=NaNxinf"), Settings::default());
-        assert_eq!(Settings::parse("bad bleed width=2").bad, BadBar { width: 300.0, ..BadBar::STANDARD });
+        assert_eq!(Settings::parse("bad bleed width=2").bad, BadBar { width: 340.0, ..BadBar::STANDARD });
         assert_eq!(Settings::parse("background=7").backdrop, 1.0);
         // One from before the window had to be larger grows a little.
         assert_eq!(Settings::parse("window=900x700").window.size, [SMALLEST_WINDOW[0], 700.0]);

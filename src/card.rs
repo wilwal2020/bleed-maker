@@ -263,7 +263,7 @@ impl App {
             let logo = card.logo();
             let side = Side::Bleed(item.shown_fix(logo));
             let back = item.looking_back.contains(&logo);
-            let other = if back { fix_for(&item.fixes, logo) } else { item.fix_before(logo) };
+            let other = if back { fix_for(&item.fixes, logo) } else { Fix::nothing(logo) };
             let (fits, side, whole) = match step {
                 0 => (card.in_view, side, card.close),
                 1 => (card.in_view, Side::Bleed(other), card.close),

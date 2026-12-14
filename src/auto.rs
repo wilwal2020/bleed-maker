@@ -26,11 +26,10 @@ use crate::{
 const FIRST: [Option<f32>; 2] = [None, Some(0.5)];
 const LESS: [f32; 3] = [0.35, 0.2, 0.0];
 const MORE: [f32; 2] = [0.7, 1.0];
-/// How deep to try to clean the edge, in pixels. First the one that takes odd
-/// pixels away and nearly always leaves the rest as it was. Never further in, as
-/// there it is more often the artwork that changes.
-const USUAL: usize = 2;
-const DEPTHS: [usize; 3] = [USUAL, 0, 1];
+/// How deep to try to clean the edge, in pixels. Never further in, as there it is
+/// more often the artwork that changes. What streaks are left are smoothed.
+const USUAL: usize = 1;
+const DEPTHS: [usize; 2] = [USUAL, 0];
 /// How much it counts when more of the bleed changes than there were streaks.
 const BLEED: f32 = 0.1;
 /// How much streaks count that are there without smoothing.
@@ -206,7 +205,7 @@ mod tests {
         }
         let logos = Logos::find(&bad);
         let fix = auto_fix(&bad, [0, 0], 20.0, &logos, 0).unwrap();
-        assert!((1..=2).contains(&fix.clean), "{fix:?}");
+        assert_eq!(fix.clean, 1, "{fix:?}");
         add_bleed(&mut bad, 20.0, &logos, &[fix]);
         let pixels = bad.pixels.iter().zip(&good.pixels).filter(|(_, good)| good[4] > 0);
         assert!(pixels.clone().all(|(new, good)| (0..4).all(|i| new[i].abs_diff(good[i]) <= 5)), "{fix:?}");

@@ -197,7 +197,7 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> Workers {
 }
 
 /// One file that something is wrong with must not keep all the others waiting forever.
-fn unless_it_breaks<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+pub fn unless_it_breaks<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|_| Err("Something went wrong with this file".into()))
 }
 
@@ -313,7 +313,7 @@ fn with_bleed(before: &Original, bleed: f32, fixes: &[Fix]) -> Sheet {
     sheet
 }
 
-fn pixels(mm: f32) -> f32 {
+pub fn pixels(mm: f32) -> f32 {
     mm / 25.4 * DPI as f32
 }
 
@@ -342,40 +342,56 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
     let size = after.as_ref().or(opened_one).map_or((0, 0), |sheet| sheet.size());
     let mask = output.mask.then(|| mask.unwrap_or_else(|| Arc::new(trace(opened().preview.sheet()))));
     let art = after.as_ref().map(|after| Art::Picture(after.sheet()));
-    save_files(&file, saving, output, made, art, mask.as_ref().map(|mask| (&mask[..], size)))
+    let (mask, mut new) = (mask.as_ref().map(|mask| (&mask[..], size)), Vec::new());
+    save_files(&file, "", saving, output, made, Parts { original: None, art, mask }, &mut new)?;
+    Ok(new)
 }
 
-/// Saves the artwork and the mask, on their own or together.
+/// What can be saved of one artwork. All of the same size, unless they get their own
+/// files.
+pub struct Parts<'a> {
+    pub original: Option<&'a Sheet>,
+    pub art: Option<Art<'a>>,
+    /// With the size of its page.
+    pub mask: Option<(&'a [Shape], (usize, usize))>,
+}
+
+/// Saves these, on their own or together. `label` comes after the name of the artwork,
+/// and the files are added to those that are new.
 pub fn save_files(
     file: &Path,
+    label: &str,
     saving: &Saving,
     output: Output,
     made: &mut Made,
-    art: Option<Art>,
-    mask: Option<(&[Shape], (usize, usize))>,
-) -> Result<Vec<PathBuf>, String> {
+    parts: Parts,
+    new: &mut Vec<PathBuf>,
+) -> Result<(), String> {
     make_folder(&saving.folder_for(file))?;
-    let mut new = Vec::new();
     let mut place = |ending: &str| {
-        let to = free_place(file, saving, ending, made, &new);
+        let to = free_place(file, saving, &format!("{label}{ending}"), made, new);
         new.push(to.clone());
+        made.insert(to.clone(), file.to_owned());
         to
     };
-    match (art, mask) {
-        (Some(art), Some((mask, _))) if output.one_file() => {
-            write::save_together(art, mask, saving.line_up, &place(&saving.together_ending)).map_err(not_saved)?;
-        }
-        (art, mask) => {
-            if let Some(art) = art {
-                write::save_art(art, &place(&saving.bleed_ending)).map_err(not_saved)?;
-            }
-            if let Some((mask, size)) = mask {
-                write::save_mask(mask, saving.line_up, size, &place(&saving.mask_ending)).map_err(not_saved)?;
-            }
-        }
+    let Parts { original, art, mask } = parts;
+    if output.one_file() {
+        // From the bottom up.
+        let below = original.map(|sheet| ("Original", Art::Picture(sheet)));
+        let arts: Vec<(&str, Art)> = below.into_iter().chain(art.map(|art| ("Artwork", art))).collect();
+        let mask = mask.map(|(mask, _)| (mask, saving.line_up));
+        return write::save_together(&arts, mask, &place(&saving.together_ending)).map_err(not_saved);
     }
-    made.extend(new.iter().map(|to| (to.clone(), file.to_owned())));
-    Ok(new)
+    if let Some(art) = art {
+        write::save_art(art, &place(&saving.bleed_ending)).map_err(not_saved)?;
+    }
+    if let Some((mask, size)) = mask {
+        write::save_mask(mask, saving.line_up, size, &place(&saving.mask_ending)).map_err(not_saved)?;
+    }
+    if let Some(original) = original {
+        write::save_pdf(original, &place(&saving.original_ending)).map_err(not_saved)?;
+    }
+    Ok(())
 }
 
 fn not_saved(e: std::io::Error) -> String {
@@ -400,7 +416,7 @@ fn free_place(artwork: &Path, saving: &Saving, ending: &str, made: &Made, new: &
 }
 
 /// Whether this app made the file, going by the signature near its end.
-fn is_ours(file: &Path) -> bool {
+pub fn is_ours(file: &Path) -> bool {
     let read = || -> std::io::Result<bool> {
         let mut file = std::fs::File::open(file)?;
         let size = file.metadata()?.len();
@@ -454,7 +470,7 @@ mod tests {
         assert_eq!(new, in_folder(&["fox bleed and mask.pdf"]));
 
         // Artwork with the same name from two places, saved in one new folder.
-        let only_bleed = Output { bleed: true, mask: false, together: true };
+        let only_bleed = Output { bleed: true, mask: false, original: false, together: true };
         saving = Saving { folder: Some(folder.join("out/new")), grouped: true, bleed: only_bleed, ..Saving::default() };
         let first = save(artwork("a/cow.pdf"), 0.6, &saving, &mut made).unwrap();
         let second = save(artwork("b/cow.pdf"), 0.6, &saving, &mut made).unwrap();

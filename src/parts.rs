@@ -96,6 +96,19 @@ pub enum Clearing {
     Saved,
 }
 
+/// The controls on the right. The scroll bar goes in the margin beside them, not on top of them.
+pub fn scroll_controls(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let wide = ui.available_width();
+    let mut place = ui.available_rect_before_wrap();
+    ui.advance_cursor_after_rect(place);
+    place.max.x += 14.0;
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(place));
+    ScrollArea::vertical().auto_shrink([false, false]).show(&mut ui, |ui| {
+        ui.set_max_width(wide);
+        add(ui);
+    });
+}
+
 /// The files, with a picture of each on a background this bright. They can be saved
 /// one by one if there is something to make, and not while others are being saved.
 pub fn list<'a>(
@@ -162,7 +175,11 @@ fn draw_row(ui: &mut Ui, item: &Row, backdrop: f32) -> Response {
                 }
                 Status::Saved(made) => {
                     let names: Vec<String> = made.iter().map(|to| file_name(to)).collect();
-                    let text = RichText::new(format!("Saved as {}", names.join(" and ")));
+                    let text = match names.len() {
+                        ..=3 => format!("Saved as {}", names.join(" and ")),
+                        many => format!("Saved as {many} files"),
+                    };
+                    let text = RichText::new(text);
                     ui.add(Label::new(text.color(good_colour(ui))).wrap());
                 }
                 Status::Unreadable(why) | Status::NotSaved(why) => {
@@ -239,6 +256,12 @@ pub fn list_header<'a>(
     clear
 }
 
+/// How many files were saved, and one of the files that were made.
+pub fn count_saved<'a>(all: impl Iterator<Item = &'a Status>) -> (usize, Option<PathBuf>) {
+    let saved = all.filter_map(|status| if let Status::Saved(made) = status { Some(made) } else { None });
+    saved.fold((0, None), |(count, _), made| (count + 1, made.first().cloned()))
+}
+
 // --------------------------------------------------------------------- footer
 
 /// Everything below the list.
@@ -249,6 +272,10 @@ pub struct Footer<'a> {
     pub output: &'a mut Output,
     /// Whether vector artwork is saved as an image.
     pub as_image: Option<&'a mut bool>,
+    /// Whether the artwork as it was can be saved too.
+    pub with_original: bool,
+    /// Take files off the list once they are saved.
+    pub close_saved: &'a mut bool,
     /// The last file that was made.
     pub saved: Option<&'a Path>,
 }
@@ -272,7 +299,7 @@ const GAP: f32 = 8.0;
 impl Footer<'_> {
     pub fn height(&self) -> f32 {
         let more = f32::from(self.as_image.is_some()) * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP);
-        42.0 + 2.0 * (THIN + GAP) + more + 20.0
+        42.0 + 3.0 * (THIN + GAP) + more + 20.0
     }
 
     pub fn show(mut self, ui: &mut Ui) -> Pressed {
@@ -295,14 +322,34 @@ impl Footer<'_> {
                 pressed.save = ui.add_enabled(ready, button).clicked();
             });
             ui.add_space(2.0);
+            line(ui, THIN, &mut |ui| {
+                let about = "Takes files off the list once they are saved. One that couldn't be saved stays";
+                pressed.changed |= tick(ui, self.close_saved, "Close files when saved").on_hover_text(about).changed();
+            });
 
             let (before, output) = (*self.output, &mut *self.output);
             line(ui, THIN, &mut |ui| {
-                let both = output.bleed && output.mask;
-                ui.add_enabled_ui(!self.saving && both, |ui| tick(ui, &mut output.together, "Both in one file"))
+                let (name, about, when) = match self.with_original {
+                    true => (
+                        "All in one",
+                        "One PDF with a layer for each: the original at the bottom, then the artwork with bleed, and the mask path on top",
+                        "For when more than one of the files is ticked",
+                    ),
+                    false => (
+                        "Both in one file",
+                        "One PDF with two layers: the artwork with bleed, and the mask path on top",
+                        "For when both the bleed file and the mask file are ticked",
+                    ),
+                };
+                ui.spacing_mut().item_spacing.x = 16.0;
+                if self.with_original {
+                    let about = "The logo without bleed, in the same size";
+                    ui.add_enabled_ui(!self.saving, |ui| tick(ui, &mut output.original, "Original file")).inner.on_hover_text(about);
+                }
+                ui.add_enabled_ui(!self.saving && output.more_than_one(), |ui| tick(ui, &mut output.together, name))
                     .inner
-                    .on_hover_text("One PDF with two layers: the artwork with bleed, and the mask path on top")
-                    .on_disabled_hover_text("For when both the bleed file and the mask file are ticked");
+                    .on_hover_text(about)
+                    .on_disabled_hover_text(when);
             });
             line(ui, THIN, &mut |ui| {
                 ui.add_enabled_ui(!self.saving, |ui| {
@@ -328,6 +375,7 @@ impl Footer<'_> {
             pressed.changed |= before != *output;
             pressed.again |= output.bleed && !before.bleed
                 || output.mask && !before.mask
+                || output.original && !before.original
                 || output.one_file() != before.one_file();
             if let Some(to) = self.saved {
                 line(ui, LINE, &mut |ui| {
@@ -491,6 +539,22 @@ impl Canvas {
         Self { space, response, margin: 10.0 }
     }
 
+    /// Only this part of the window, that is dragged along with the rest.
+    pub fn part(&self, space: Rect) -> Self {
+        Self { space, response: self.response.clone(), margin: self.margin }
+    }
+
+    /// How wide a whole sheet of this size is in the window, when it just fits.
+    pub fn fit(&self, ui: &Ui, sheet: Vec2) -> f32 {
+        let scale = ui.ctx().pixels_per_point();
+        sheet.x * self.zoom_to_fit(scale, sheet) / scale
+    }
+
+    fn zoom_to_fit(&self, scale: f32, sheet: Vec2) -> f32 {
+        let room = (self.space.size() * scale - Vec2::splat(2.0 * self.margin * scale)).max(Vec2::splat(20.0));
+        (room.x / sheet.x).min(room.y / sheet.y)
+    }
+
     /// The crop marks around this part of the sheet, given in sheet pixels, and its
     /// size.
     pub fn marks(&self, ui: &Ui, spot: Spot, artwork: Rect, about: &str) {
@@ -561,8 +625,7 @@ impl Canvas {
         let (space, response) = (self.space, &self.response);
         let scale = ui.ctx().pixels_per_point();
         let screen = space.size() * scale;
-        let room = (screen - Vec2::splat(2.0 * self.margin * scale)).max(Vec2::splat(20.0));
-        let fit = (room.x / sheet.x).min(room.y / sheet.y);
+        let fit = self.zoom_to_fit(scale, sheet);
         let mut zoom = view.zoom.unwrap_or(fit);
         let mut middle = if view.zoom.is_some() { view.middle } else { sheet / 2.0 };
 
@@ -745,7 +808,7 @@ pub fn file_name(path: &Path) -> String {
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
-fn show_in_folder(file: &Path) {
+pub fn show_in_folder(file: &Path) {
     use std::os::windows::process::CommandExt;
     let _ = Process::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn();
 }

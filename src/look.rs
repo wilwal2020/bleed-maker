@@ -320,32 +320,6 @@ pub fn wide_scroll_bar(ui: &mut Ui) -> egui::Visuals {
     before
 }
 
-/// Two buttons on top of a picture, to switch between what it shows. Gives whether
-/// the other one was pressed.
-pub fn either(ui: &mut Ui, corner: egui::Pos2, names: [&str; 2], second: bool, about: &str) -> bool {
-    let look = look(ui);
-    let font = TextStyle::Button.resolve(ui.style());
-    let mut pressed = false;
-    let mut left = corner.x;
-    for (i, name) in names.into_iter().enumerate() {
-        let chosen = second == (i == 1);
-        let text = ui.painter().layout_no_wrap(name.into(), font.clone(), Color32::PLACEHOLDER);
-        let place = Rect::from_min_size(egui::pos2(left, corner.y), vec2(text.size().x + 18.0, 26.0));
-        left = place.right();
-        let response = ui.interact(place, ui.scope_id().with(name), Sense::click());
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, chosen, name));
-        let (fill, ink) = match chosen {
-            true => (look.accent, look.on_accent),
-            false if response.hovered() => (look.row, look.ink),
-            false => (look.header, look.ink),
-        };
-        ui.painter().rect(place, 0.0, fill, Stroke::new(1.0, look.edge), egui::StrokeKind::Inside);
-        ui.painter().galley(place.center() - text.size() / 2.0, text, ink);
-        pressed |= response.on_hover_text(about).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() && !chosen;
-    }
-    pressed
-}
-
 /// A line across the whole panel.
 pub fn divider(ui: &mut Ui) {
     let (place, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
@@ -372,9 +346,9 @@ pub fn crop_marks(painter: &Painter, sheet: Rect, colour: Color32) {
     }
 }
 
-/// The corners of a frame.
-pub fn corners(painter: &Painter, place: Rect, line: Stroke) {
-    let long = 12.0f32.min(place.width() / 3.0).min(place.height() / 3.0);
+/// The corners of a frame, with sides of at most this length.
+pub fn corners(painter: &Painter, place: Rect, long: f32, line: Stroke) {
+    let long = long.min(place.width() / 3.0).min(place.height() / 3.0);
     for (corner, x, y) in [
         (place.left_top(), long, long),
         (place.right_top(), -long, long),

@@ -24,6 +24,9 @@ mod preview;
 mod read;
 mod settings;
 mod sheet;
+mod single;
+mod single_mode;
+mod single_worker;
 mod theme;
 mod thumb;
 mod trace;
@@ -55,12 +58,13 @@ use look::{bold, choice, choices, look, number, set_style, slide, tab, tick};
 use page::Page;
 use parts::{
     Canvas, Checkers, Footer, Clearing, Picked, Progress, Row, Status, View, WHOLE_SHEET, add_buttons, bleed_field, choose_files, hint, list, list_header,
-    PASTE_HINT, message, primary, status_line, view_buttons,
+    PASTE_HINT, count_saved, message, primary, show_in_folder, status_line, view_buttons,
 };
 use paste::{Pasted, paste};
 use picture::Picture;
 use settings::{Behind, Hold, SMALLEST_WINDOW, Settings};
 use thumb::Thumb;
+use single_mode::SingleMode;
 use vector_mode::VectorMode;
 use worker::{Artwork, Command, Event, ForLogo, Mask, Original, ToSave};
 
@@ -190,14 +194,14 @@ impl Item {
         logos.map(|logo| fix_for(&shown, logo)).find(|fix| *fix != fix_for(&after.fixes, fix.logo))
     }
 
-    /// What a logo had before it was fixed automatically, or before anything was done.
+    /// What a logo goes back to when its automatic fix is undone.
     fn fix_before(&self, logo: usize) -> Fix {
         self.found.iter().find(|found| found.fix.logo == logo).map_or(Fix::nothing(logo), |found| found.before)
     }
 
-    /// Whether a logo looks different from before.
+    /// Whether anything was done to a logo, so that it has a before.
     fn is_fixed(&self, logo: usize) -> bool {
-        fix_for(&self.fixes, logo) != self.fix_before(logo)
+        fix_for(&self.fixes, logo) != Fix::nothing(logo)
     }
 
     fn is_found(&self, logo: usize) -> bool {
@@ -205,14 +209,14 @@ impl Item {
         self.found.iter().any(|found| found.fix == fix && found.before != fix)
     }
 
-    /// The fix of a logo to show, which can be the one from before.
+    /// The fix of a logo to show. Looking back shows it without any.
     fn shown_fix(&self, logo: usize) -> Fix {
-        if self.looking_back.contains(&logo) { self.fix_before(logo) } else { fix_for(&self.fixes, logo) }
+        if self.looking_back.contains(&logo) { Fix::nothing(logo) } else { fix_for(&self.fixes, logo) }
     }
 
     fn shown_fixes(&self) -> Vec<Fix> {
         let mut fixes = self.fixes.clone();
-        self.looking_back.iter().for_each(|&logo| set_fix(&mut fixes, self.fix_before(logo)));
+        self.looking_back.iter().for_each(|&logo| set_fix(&mut fixes, Fix::nothing(logo)));
         fixes
     }
 
@@ -367,9 +371,14 @@ struct App {
     pasted: Vec<PathBuf>,
     /// Whether the keys for pasting were already down.
     pasting: bool,
+    /// The logos that are shown as they were before, and what is held down for that.
+    looking_back: Option<(PathBuf, Vec<usize>, Held)>,
     /// Something to say for a moment.
     message: Option<(String, Instant)>,
+    /// One of the last files that were saved and closed.
+    closed: Option<PathBuf>,
     vectors: VectorMode,
+    single: SingleMode,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -382,6 +391,7 @@ enum Shown {
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Bleed,
+    Single,
     Vector,
 }
 
@@ -434,8 +444,11 @@ impl App {
             mode: Mode::Bleed,
             pasted: Vec::new(),
             pasting: false,
+            looking_back: None,
             message: None,
+            closed: None,
             vectors: VectorMode::new(ctx, DEFAULT_BLEED, files_that_fit() * 3),
+            single: SingleMode::new(ctx, DEFAULT_BLEED),
         }
     }
 
@@ -443,6 +456,7 @@ impl App {
     fn drop_files(&mut self, files: Vec<PathBuf>) {
         match self.mode {
             Mode::Bleed => self.add(files),
+            Mode::Single => self.single.add(files),
             Mode::Vector => self.vectors.add(files),
         }
     }
@@ -463,6 +477,7 @@ impl App {
         let first = files[0].clone();
         self.drop_files(files);
         match self.mode {
+            Mode::Single => self.single.show(&first),
             Mode::Vector => self.vectors.show(&first),
             Mode::Bleed => {
                 if self.items.iter().any(|i| i.path == first && !matches!(i.status, Status::Unreadable(_))) {
@@ -877,6 +892,7 @@ impl App {
         let example = Path::new(r"C:\Artwork\Cat - original.pdf");
         let on_screen = match self.mode {
             Mode::Bleed => self.current().map(|item| item.path.as_path()),
+            Mode::Single => self.single.selected(),
             Mode::Vector => self.vectors.selected(),
         };
         let artwork = on_screen.unwrap_or(example).to_owned();
@@ -884,6 +900,7 @@ impl App {
         page.unsaved |= self.settings != before;
         if self.settings.saving.keep_rgb != before.saving.keep_rgb {
             self.open_again(ui.ctx());
+            self.single.open_again(ui.ctx());
         }
         // Not for every step of a colour that is being dragged.
         if page.unsaved && (close || !ui.input(|i| i.pointer.any_down())) {
@@ -894,6 +911,7 @@ impl App {
             self.page = Some(page);
         } else if page.before.saving != self.settings.saving {
             self.save_again();
+            self.single.save_again();
             self.vectors.save_again();
         }
     }
@@ -922,6 +940,38 @@ impl App {
     fn clear(&mut self) {
         self.items.clear();
         (self.selected, self.logo, self.clearing, self.view) = (None, None, false, WHOLE_SHEET);
+        self.closed = None;
+    }
+
+    /// Which of the modes are saving.
+    fn all_saving(&self) -> [bool; 3] {
+        [self.saving, self.single.saving, self.vectors.saving]
+    }
+
+    /// Closes what was saved by the modes that were saving and are done now.
+    fn close_saved(&mut self, before: [bool; 3]) {
+        if !self.settings.close_saved {
+            return;
+        }
+        let now = self.all_saving();
+        let done = |mode: usize| before[mode] && !now[mode];
+        let mut count = 0;
+        if done(0) {
+            let (saved, made) = count_saved(self.items.iter().map(|item| &item.status));
+            self.closed = made.or(self.closed.take());
+            self.take_off(|item| matches!(item.status, Status::Saved(_)));
+            count += saved;
+        }
+        if done(1) {
+            count += self.single.close_saved();
+        }
+        if done(2) {
+            count += self.vectors.close_saved();
+        }
+        if count > 0 {
+            let files = if count == 1 { "1 file".into() } else { format!("{count} files") };
+            self.message = Some((format!("Saved and closed {files}"), Instant::now()));
+        }
     }
 
     /// Takes these off the list. The files themselves stay where they are.
@@ -944,18 +994,24 @@ impl App {
 
             let left = &mut ui.new_child(part(Layout::left_to_right(Align::Center)));
             left.spacing_mut().item_spacing.x = 20.0;
-            for (mode, name) in [(Mode::Bleed, "Add bleed"), (Mode::Vector, "Image to vector")] {
+            for (mode, name) in [(Mode::Bleed, "Add bleed"), (Mode::Single, "Single logo"), (Mode::Vector, "Image to vector")] {
                 if tab(left, name, self.mode == mode).clicked() {
                     self.mode = mode;
                 }
             }
 
             let right = &mut ui.new_child(part(Layout::right_to_left(Align::Center)));
-            let saving = self.saving || self.vectors.saving;
+            let saving = self.saving || self.single.saving || self.vectors.saving;
             if right.add_enabled(!saving, Button::new("Settings")).clicked() {
                 self.open_settings();
             }
             if empty {
+                return;
+            }
+            if self.mode == Mode::Single {
+                self.single.view_buttons(right);
+                look::backdrop_slider(right, &mut self.settings.backdrop);
+                self.single.choose_shown(ui, &self.settings);
                 return;
             }
             if self.mode == Mode::Vector {
@@ -987,6 +1043,7 @@ impl App {
     fn welcome(&mut self, ui: &mut Ui) {
         let (title, about) = match self.mode {
             Mode::Bleed => ("Drop your artwork here", "PDFs or images, before any bleed is added."),
+            Mode::Single => ("Drop your logo here", "A PDF or an image of one logo, to make in one or more sizes."),
             Mode::Vector => ("Drop your images here", "PNG, JPG and other images, or PDFs, to turn into shapes."),
         };
         let look = look(ui);
@@ -996,7 +1053,7 @@ impl App {
         ui.painter().rect_filled(sheet, 0.0, look.panel);
         look::crop_marks(ui.painter(), sheet, look.marks);
         ui.scope_builder(UiBuilder::new().max_rect(sheet).layout(Layout::top_down(Align::Center)), |ui| {
-            ui.add_space((sheet.height() - 190.0) / 2.0);
+            ui.add_space((sheet.height() - 230.0) / 2.0);
             ui.label(bold(title, 22.0));
             ui.add_space(2.0);
             ui.label(RichText::new(about).weak());
@@ -1004,12 +1061,24 @@ impl App {
             if ui.add(primary(ui, "Choose files").min_size(vec2(180.0, 42.0))).clicked() {
                 match self.mode {
                     Mode::Bleed => self.choose(),
+                    Mode::Single => self.single.choose(),
                     Mode::Vector => self.vectors.choose(),
                 }
             }
             ui.add_space(2.0);
             if ui.add(Button::new("Paste").min_size(vec2(180.0, 34.0))).on_hover_text(PASTE_HINT).clicked() {
                 self.paste();
+            }
+            let closed = match self.mode {
+                Mode::Bleed => &self.closed,
+                Mode::Single => &self.single.closed,
+                Mode::Vector => &self.vectors.closed,
+            };
+            if let Some(made) = closed {
+                ui.add_space(2.0);
+                if ui.add(Button::new("Show saved files").min_size(vec2(180.0, 34.0))).clicked() {
+                    show_in_folder(made);
+                }
             }
         });
     }
@@ -1042,11 +1111,14 @@ impl App {
             Status::Saved(made) => made.first().cloned(),
             _ => None,
         });
+        let saved = saved.or_else(|| self.closed.clone());
         let footer = Footer {
             saving: self.saving,
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
             output: &mut self.settings.saving.bleed,
             as_image: None,
+            with_original: false,
+            close_saved: &mut self.settings.close_saved,
             saved: saved.as_deref(),
         };
         let room = (ui.available_height() - footer.height()).max(60.0);
@@ -1157,10 +1229,7 @@ impl App {
         if let Some(logo) = over.or(self.logo).filter(|_| !self.on_bar)
             && canvas.pressed(ui, self.settings.before)
         {
-            match item.is_fixed(logo) {
-                true => look_back = Some((logo, !item.looking_back.contains(&logo))),
-                false => self.message = Some((NOT_FIXED.into(), Instant::now())),
-            }
+            look_back = Some((logo, Held::Key));
             self.logo = Some(logo);
         }
         let around = |logo: usize| {
@@ -1172,10 +1241,10 @@ impl App {
         let frame = ui.painter().with_clip_rect(canvas.space);
         let [chosen, pointed_at] = look::on_backdrop(ui, self.settings.backdrop);
         if let Some(logo) = over.filter(|_| over != self.logo) {
-            look::corners(&frame, around(logo), Stroke::new(1.5, pointed_at));
+            look::corners(&frame, around(logo), 12.0, Stroke::new(1.5, pointed_at));
         }
         if let Some(logo) = self.logo {
-            look::corners(&frame, around(logo), Stroke::new(2.0, chosen));
+            look::corners(&frame, around(logo), 12.0, Stroke::new(2.0, chosen));
             let before = fix_for(&item.fixes, logo);
             let mut after = before;
             let (back, fixed) = (item.looking_back.contains(&logo), item.is_fixed(logo));
@@ -1202,15 +1271,9 @@ impl App {
                     }
                     name(ui, self.settings.auto);
                     ui.add_space(8.0);
-                    ui.add_enabled_ui(fixed, |ui| {
-                        for (text, side) in [("Before", true), ("After", false)] {
-                            let button = choice(ui, text, fixed && back == side);
-                            let button = button.on_hover_text(before_hint(&self.settings));
-                            if button.on_disabled_hover_text("For when something was done to this logo").clicked() {
-                                look_back = Some((logo, side));
-                            }
-                        }
-                    });
+                    if before_button(ui, "Hold for before", fixed, back, &self.settings) {
+                        look_back = Some((logo, Held::Button));
+                    }
                     name(ui, self.settings.before);
                 });
                 ui.add_space(4.0);
@@ -1225,13 +1288,15 @@ impl App {
                 ui.ctx().request_repaint();
             }
         }
-        if let Some((logo, back)) = look_back {
-            item.look_back(&[logo], back);
-            ui.ctx().request_repaint();
+        let at = self.items.iter().position(|item| Some(&item.path) == self.selected.as_ref());
+        if let Some((logo, held)) = look_back
+            && let Some(at) = at
+        {
+            self.start_looking_back(ui.ctx(), at, vec![logo], held);
         }
         canvas.show_cursor(if over.is_some() { CursorIcon::PointingHand } else { CursorIcon::Grab });
         if let Some(logo) = auto
-            && let Some(at) = self.items.iter().position(|item| Some(&item.path) == self.selected.as_ref())
+            && let Some(at) = at
         {
             self.start_auto_fix(at, &[logo]);
         }
@@ -1240,11 +1305,57 @@ impl App {
 
 const NOT_FIXED: &str = "Nothing was done to this logo yet";
 
+/// The button that shows a logo without any fix while it is held.
+fn before_button(ui: &mut Ui, name: &str, fixed: bool, back: bool, settings: &Settings) -> bool {
+    let button = ui.add_enabled_ui(fixed, |ui| choice(ui, name, back)).inner;
+    let button = button.on_hover_text(before_hint(settings));
+    button.on_disabled_hover_text("For when something was done to this logo").is_pointer_button_down_on()
+}
+
 fn before_hint(settings: &Settings) -> String {
-    format!("Shows it before it was fixed, or after. Or press {} on it", settings.before.name())
+    format!("Shows it without any fix, for as long as you hold this. Or hold {} on it", settings.before.name())
+}
+
+/// The name of the button for that.
+
+/// What is held down to see logos as they were.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    Button,
+    Key,
 }
 
 impl App {
+    /// Shows logos as they were before they were fixed, until this is let go.
+    fn start_looking_back(&mut self, ctx: &egui::Context, at: usize, logos: Vec<usize>, held: Held) {
+        if self.looking_back.is_some() {
+            return;
+        }
+        let item = &mut self.items[at];
+        if !logos.iter().any(|&logo| item.is_fixed(logo)) {
+            self.message = Some((NOT_FIXED.into(), Instant::now()));
+            return;
+        }
+        item.look_back(&logos, true);
+        self.looking_back = Some((item.path.clone(), logos, held));
+        ctx.request_repaint();
+    }
+
+    fn stop_looking_back(&mut self, ui: &Ui) {
+        let before = self.settings.before;
+        let is_held = |held: &Held| {
+            ui.input(|i| match held {
+                Held::Button => i.pointer.primary_down(),
+                Held::Key => before.is_held(i),
+            })
+        };
+        if let Some((path, logos, _)) = self.looking_back.take_if(|(_, _, held)| !is_held(held))
+            && let Some(item) = self.items.iter_mut().find(|item| item.path == path)
+        {
+            item.look_back(&logos, false);
+        }
+    }
+
     /// What is going on with the file on screen, or what can be done with it.
     fn say_what_to_do(&self, ui: &mut Ui) {
         let Some(item) = self.current() else { return };
@@ -1292,11 +1403,15 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         theme::wear(ui.ctx(), self.settings.theme, &self.settings.own_themes);
         self.watch_window(ui);
+        self.stop_looking_back(ui);
+        let saving = self.all_saving();
         self.take_news();
+        self.single.work(&self.settings);
+        self.vectors.work();
+        self.close_saved(saving);
         self.make_card();
         self.open_next();
         self.find_next();
-        self.vectors.work();
         let dropped: Vec<PathBuf> =
             ui.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
         if !dropped.is_empty() {
@@ -1314,7 +1429,7 @@ impl eframe::App for App {
             egui::CentralPanel::default().frame(frame).show(ui, |ui| self.settings_page(ui));
             return;
         }
-        let empty = self.items.is_empty() && self.vectors.is_empty();
+        let empty = self.items.is_empty() && self.single.is_empty() && self.vectors.is_empty();
         self.header(ui, empty);
         if empty {
             egui::CentralPanel::default().frame(board).show(ui, |ui| self.welcome(ui));
@@ -1323,6 +1438,15 @@ impl eframe::App for App {
         let panel = Frame::new().fill(look.panel).inner_margin(Margin::symmetric(16, 14));
         egui::Panel::left("files").resizable(false).exact_size(SIDE).frame(panel).show(ui, |ui| match self.mode {
             Mode::Bleed => self.side(ui),
+            Mode::Single => {
+                let wishes = self.single.side(ui, &mut self.settings);
+                if wishes.keep_settings {
+                    self.keep_settings();
+                }
+                if wishes.paste {
+                    self.paste();
+                }
+            }
             Mode::Vector => {
                 let wishes = self.vectors.side(ui, &mut self.settings);
                 if wishes.keep_settings {
@@ -1333,17 +1457,22 @@ impl eframe::App for App {
                 }
             }
         });
-        if self.mode == Mode::Vector {
-            egui::Panel::right("controls")
-                .resizable(false)
-                .exact_size(290.0)
-                .frame(panel)
-                .show(ui, |ui| self.vectors.controls(ui));
-        } else {
-            self.show_bad_bar(ui);
+        let controls = egui::Panel::right("controls").resizable(false).exact_size(290.0).frame(panel);
+        match self.mode {
+            Mode::Bleed => self.show_bad_bar(ui),
+            Mode::Single => {
+                let keep = controls.show(ui, |ui| self.single.controls(ui, &mut self.settings)).inner;
+                if keep {
+                    self.keep_settings();
+                }
+            }
+            Mode::Vector => {
+                controls.show(ui, |ui| self.vectors.controls(ui));
+            }
         }
         egui::CentralPanel::default().frame(board).show(ui, |ui| match self.mode {
             Mode::Bleed => self.preview(ui),
+            Mode::Single => self.single.preview(ui, &self.settings, &mut self.checkers),
             Mode::Vector => self.vectors.preview(ui, &self.settings, &mut self.checkers),
         });
     }
@@ -1673,6 +1802,7 @@ mod tests {
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1300.0, height)));
             let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
             let _ = ctx.run_ui(input, |ui| {
+                app.stop_looking_back(ui);
                 app.take_news();
                 app.make_card();
                 app.open_next();
@@ -1770,16 +1900,13 @@ mod tests {
         assert!(app.fixing.is_none() && is_auto(&app, 2));
         settle(&mut app);
         assert!(streaks(&app, 2) < 20, "{:?}", app.items[2].fixes);
-        // Another key shows it as it was before, without changing anything.
-        let flip = |app: &mut App| {
-            frame(app, vec![key(egui::Key::B, true)]);
-            frame(app, vec![key(egui::Key::B, false)]);
-        };
-        flip(&mut app);
+        // Another key shows it as it was before while it is held, without changing anything.
+        frame(&mut app, vec![key(egui::Key::B, true)]);
         settle(&mut app);
         assert!(streaks(&app, 2) > 150 && is_auto(&app, 2) && app.items[2].looking_back == [0]);
-        flip(&mut app);
+        frame(&mut app, vec![key(egui::Key::B, false)]);
         frame(&mut app, vec![]);
+        assert!(app.looking_back.is_none());
         assert!(streaks(&app, 2) < 20 && is_auto(&app, 2) && app.items[2].looking_back.is_empty());
         press(&mut app);
         settle(&mut app);
@@ -1807,9 +1934,18 @@ mod tests {
         assert!(down > 0.0 && zoom(&app) == zoomed);
         turn(&mut app, 1.0, none);
         assert!(app.bar_offset < down && zoom(&app) == zoomed);
-        // Escape lets it go.
+        // Escape lets it go, and so does scrolling until it is out of sight.
         low(&mut app, vec![key(egui::Key::Escape, true)]);
         assert!(app.focus.is_none());
+        turn(&mut app, 50.0, none);
+        let again = app.items[0].cards.as_ref().unwrap()[0].place().center();
+        click(&mut app, again);
+        assert!(app.focus.is_some());
+        low(&mut app, vec![Input::PointerMoved(place.center_bottom() + vec2(0.0, 20.0))]);
+        turn(&mut app, -50.0, none);
+        assert!(app.focus.is_none() && app.bar_offset > 300.0);
+        turn(&mut app, 50.0, none);
+        assert!(app.focus.is_none() && app.bar_offset == 0.0);
         (0..3).for_each(|_| frame(&mut app, vec![]));
 
         // The button in its corner shows it in its own file.
@@ -1834,9 +1970,12 @@ mod tests {
         let shown = |app: &App| app.items[3].after.as_ref().unwrap().fixes.clone();
         assert_eq!(shown(&app), app.items[3].fixes);
         frame(&mut app, vec![key(egui::Key::B, true)]);
+        settle(&mut app);
+        // Without any fix, also not the one that was set by hand.
+        assert!(shown(&app).is_empty() && is_auto(&app, 3));
         frame(&mut app, vec![key(egui::Key::B, false)]);
         settle(&mut app);
-        assert!(shown(&app) == by_hand && is_auto(&app, 3));
+        assert!(shown(&app) == app.items[3].fixes);
         // What is saved is the fixed one.
         assert!(!app.items[3].needs_work(app.wanted) && app.items[3].fixes != by_hand);
         // There is nothing to fix on a good one.
@@ -2028,6 +2167,27 @@ mod tests {
         assert_eq!((app.items.len(), app.selected.as_ref()), (2, Some(&files[0])));
         app.take_off(|item| item.path == files[0]);
         assert_eq!((app.items.len(), app.selected.as_ref()), (1, Some(&files[2])));
+
+        // Saved files are closed by themselves if that is wanted, and only those.
+        app.add(files[..2].to_vec());
+        let missing = folder.join("missing.png");
+        app.add(vec![missing.clone()]);
+        for close in [false, true] {
+            app.settings.close_saved = close;
+            app.save(|item| item.path != files[2]);
+            let before = app.all_saving();
+            assert_eq!(before, [true, false, false]);
+            app.close_saved(before);
+            assert_eq!(app.items.len(), 4);
+            while app.saving {
+                app.take_news();
+                assert!(start.elapsed().as_secs() < 60);
+            }
+            app.close_saved(before);
+            assert_eq!(app.items.len(), if close { 2 } else { 4 });
+        }
+        assert!(app.items.iter().all(|item| item.path == files[2] || item.path == missing));
+        assert!(app.closed.as_ref().unwrap().exists() && app.message.is_some() && app.current().is_some());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

@@ -102,19 +102,19 @@ pub enum Art<'a> {
 pub fn save_art(art: Art, to: &Path) -> std::io::Result<()> {
     match art {
         Art::Picture(sheet) => save_pdf(sheet, to),
-        Art::Vector(_) => save_layers(art, None, to),
+        Art::Vector(_) => save_layers(&[("Artwork", art)], None, to),
     }
 }
 
-/// Saves the artwork and its mask on one page, as two layers. The mask lies on
-/// top. It is set to overprint, so it only ends up on the plate of its own spot
+/// Saves artwork and its mask on one page, as layers with names, the lowest first. The
+/// mask lies on top. It is set to overprint, so it only ends up on the plate of its own spot
 /// colour, and the artwork below stays whole on the others.
-pub fn save_together(art: Art, mask: &[Shape], line_up: LineUp, to: &Path) -> std::io::Result<()> {
-    save_layers(art, Some((mask, line_up)), to)
+pub fn save_together(arts: &[(&str, Art)], mask: Option<(&[Shape], LineUp)>, to: &Path) -> std::io::Result<()> {
+    save_layers(arts, mask, to)
 }
 
-fn save_layers(art: Art, mask: Option<(&[Shape], LineUp)>, to: &Path) -> std::io::Result<()> {
-    let (w, h) = match art {
+fn save_layers(arts: &[(&str, Art)], mask: Option<(&[Shape], LineUp)>, to: &Path) -> std::io::Result<()> {
+    let (w, h) = match arts[0].1 {
         Art::Picture(sheet) => (sheet.width, sheet.height),
         Art::Vector(drawing) => (drawing.width, drawing.height),
     };
@@ -122,48 +122,70 @@ fn save_layers(art: Art, mask: Option<(&[Shape], LineUp)>, to: &Path) -> std::io
     let (mut page, mut spaces, mut extra) = (String::new(), String::new(), String::new());
     // The first seven have a fixed number, and are filled in at the end.
     let mut objects: Vec<Vec<u8>> = vec![Vec::new(); 7];
-    let (mut root, mut on_top) = (String::new(), String::new());
+    let mut filled = Vec::new();
     let mut add = |object: Vec<u8>| {
         objects.push(object);
         objects.len()
     };
-    if let Some((mask, line_up)) = mask {
-        let [below, above] = ["Artwork", "Mask"].map(|name| add(format!("<< /Type /OCG /Name ({name}) >>").into_bytes()));
-        root = format!(" /Version /1.5 /OCProperties << /OCGs [{below} 0 R {above} 0 R] /D << /Order [{above} 0 R {below} 0 R] /ON [{below} 0 R {above} 0 R] >> >>");
-        let tint = add(spot_tint().into_bytes());
+    // Only worth a name when there are more of them.
+    let names: Vec<&str> = arts.iter().map(|(name, _)| *name).chain(mask.map(|_| "Mask")).collect();
+    let layered = names.len() > 1;
+    let mut root = String::new();
+    if layered {
+        let layers: Vec<String> =
+            names.iter().map(|name| format!("{} 0 R", add(format!("<< /Type /OCG /Name ({name}) >>").into_bytes()))).collect();
+        let (all, from_top) = (layers.join(" "), layers.iter().rev().cloned().collect::<Vec<_>>().join(" "));
+        root = format!(" /Version /1.5 /OCProperties << /OCGs [{all}] /D << /Order [{from_top}] /ON [{all}] >> >>");
         let apart = add(b"<< /Type /ExtGState /OP false /op false /OPM 0 >>".to_vec());
         let over = add(b"<< /Type /ExtGState /OP true /op true /OPM 0 >>".to_vec());
+        let numbered: String = layers.iter().enumerate().map(|(i, layer)| format!(" /MC{i} {layer}")).collect();
+        extra = format!(" /ExtGState << /op0 {apart} 0 R /op1 {over} 0 R >> /Properties <<{numbered} >>");
+    }
+    let mut pictures_used = String::new();
+    for (i, (_, art)) in arts.iter().enumerate() {
+        if layered {
+            page += &format!("/OC /MC{i} BDC\nq\n/op0 gs\n");
+        }
+        match art {
+            Art::Picture(sheet) => {
+                page += &format!("q\n{wide:.6} 0 0 {high:.6} 0 0 cm\n/Im{i} Do\nQ\n");
+                // The opacity gets its number first, as the inks refer to it.
+                let opacity_at = add(Vec::new());
+                let [inks, opacity] = pictures(sheet, opacity_at);
+                let inks = add(inks);
+                pictures_used += &format!(" /Im{i} {inks} 0 R");
+                // Every picture of one artwork has the same.
+                if let Some(profile) = sheet.profile.as_ref().filter(|_| spaces.is_empty()) {
+                    let (name, channels) = colours(sheet);
+                    let profile = add(stream(&format!("/N {channels}"), profile));
+                    spaces += &format!(" /Default{name} [/ICCBased {profile} 0 R]");
+                }
+                filled.push((opacity_at, opacity));
+            }
+            Art::Vector(drawing) => {
+                for layer in &drawing.layers {
+                    let ink = layer.ink.map(|v| format!("{:.4}", f64::from(v) / 255.0)).join(" ");
+                    page += &format!("{ink} k\n{}f*\n", path(&layer.shapes, high));
+                }
+            }
+        }
+        if layered {
+            page += "Q\nEMC\n";
+        }
+    }
+    if !pictures_used.is_empty() {
+        extra += &format!(" /XObject <<{pictures_used} >>");
+    }
+    if let Some((mask, line_up)) = mask {
+        let tint = add(spot_tint().into_bytes());
         spaces += &format!(" /{SPOT} [/Separation /{SPOT} /DeviceCMYK {tint} 0 R]");
-        extra = format!(
-            " /ExtGState << /op0 {apart} 0 R /op1 {over} 0 R >> /Properties << /MC0 {below} 0 R /MC1 {above} 0 R >>"
-        );
-        page += "/OC /MC0 BDC\nq\n/op0 gs\n";
         let [frame, path, dots] = [frame(line_up, wide, high), path(mask, high), dots(line_up, wide, high)];
-        on_top = format!("Q\nEMC\n/OC /MC1 BDC\nq\n{frame}/op1 gs\n/{SPOT} cs 1.000000 scn\n{path}{dots}f*\nQ\nEMC\n");
+        let i = arts.len();
+        page += &format!("/OC /MC{i} BDC\nq\n{frame}/op1 gs\n/{SPOT} cs 1.000000 scn\n{path}{dots}f*\nQ\nEMC\n");
     }
-    match art {
-        Art::Picture(sheet) => {
-            page += &format!("q\n{wide:.6} 0 0 {high:.6} 0 0 cm\n/Im0 Do\nQ\n");
-            // The opacity gets its number first, as the inks refer to it.
-            let opacity_at = add(Vec::new());
-            let [inks, opacity] = pictures(sheet, opacity_at);
-            let inks = add(inks);
-            extra += &format!(" /XObject << /Im0 {inks} 0 R >>");
-            if let Some(profile) = &sheet.profile {
-                let (name, channels) = colours(sheet);
-                let profile = add(stream(&format!("/N {channels}"), profile));
-                spaces += &format!(" /Default{name} [/ICCBased {profile} 0 R]");
-            }
-            objects[opacity_at - 1] = opacity;
-        }
-        Art::Vector(drawing) => {
-            for layer in &drawing.layers {
-                let ink = layer.ink.map(|v| format!("{:.4}", f64::from(v) / 255.0)).join(" ");
-                page += &format!("{ink} k\n{}f*\n", path(&layer.shapes, high));
-            }
-        }
+    for (at, object) in filled {
+        objects[at - 1] = object;
     }
-    page += &on_top;
     let fixed = [
         format!("<< /Type /Catalog /Pages 2 0 R{root} >>"),
         "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".into(),

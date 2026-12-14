@@ -27,7 +27,7 @@
 
 **Add bleed.** Drop in PDFs or images and press **Save**. Each one gets a file with bleed and a file
 with the mask path, or both in one PDF with the mask as a layer on top. Right-click a file in the list
-to save only that one. The bleed carries the colour of the artwork's own edge
+to save only that one, or tick **Close files when saved** to have them taken off the list. The bleed carries the colour of the artwork's own edge
 outwards. Registration marks get none.
 
 **Fix one logo.** Click a logo on the sheet, or point at it and press a key:
@@ -37,15 +37,24 @@ outwards. Registration marks get none.
   of the bleed, and changes as little else as it can. The same key undoes it.
 
 After C or S, the mouse wheel moves the slider. Escape gives the wheel back to zooming, and
-the same key again turns the fix off. **Before and after** (B) shows the logo as it was before it was
-fixed, and back.
+the same key again turns the fix off. Hold B, or hold the **Before** button, to see the logo
+without any fix.
 
 **Find bad bleed.** The bar on the right shows the logos that have streaks in their bleed, from every
 file. They come from a few leftover pixels on the edge, and each logo has its own sliders to fix it.
 The mouse wheel scrolls the list. Click a logo to zoom it with the wheel instead, and drag to move it
-around. The button in its corner shows it on its sheet. Drag the side of the bar to make it wider.
+around, until it is scrolled out of view. The button in its corner shows it on its sheet. Drag the side of the bar to make it wider.
 Files that were added last come first. A logo that is on a sheet more than once is listed once, and
 what you do to it there is done to all of them.
+
+**Single logo.** For one logo that is printed in more than one size. Type how tall or wide it should be,
+such as 15 cm, and press **Add second size** for the next one. Every size has its own bleed. See them in
+separate pictures that move and zoom together, or in one picture with a line between them that you can
+drag. The page can end right at the logo and its bleed, with no empty space around it. Each size is saved
+as its own files: the bleed, the mask path and, if you like, the original without bleed. All in one PDF
+they are layers, with the original at the bottom.
+
+![One logo in two sizes with different bleed, divided by a line](docs/single-logo.png)
 
 **Image to vector.** Choose how many colours, make some of them see-through, add bleed, and save it as
 shapes or as an image.

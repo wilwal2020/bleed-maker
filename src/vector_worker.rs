@@ -14,7 +14,7 @@ use crate::{
     preview::Photo,
     settings::Saving,
     vector::{Choices, Drawing, Drawn, Source, from_sheet, open_image},
-    worker::{Made, load, save_files},
+    worker::{Made, Parts, load, save_files},
     write::Art,
 };
 
@@ -110,7 +110,9 @@ fn save(todo: ToSave, saving: &Saving, made: &mut Made) -> Result<Vec<PathBuf>, 
     let sheet = (output.bleed && saving.as_image).then(|| drawing.to_sheet());
     let art = output.bleed.then(|| sheet.as_ref().map_or(Art::Vector(&drawing), Art::Picture));
     let mask = output.mask.then_some((&drawing.mask[..], (drawing.width, drawing.height)));
-    save_files(&file, saving, output, made, art, mask)
+    let mut new = Vec::new();
+    save_files(&file, "", saving, output, made, Parts { original: None, art, mask }, &mut new)?;
+    Ok(new)
 }
 
 #[cfg(test)]
@@ -136,7 +138,7 @@ mod tests {
             let new = save(todo, &saving, &mut made).unwrap();
             new.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
         };
-        let apart = Output { bleed: true, mask: true, together: false };
+        let apart = Output { bleed: true, mask: true, original: false, together: false };
         assert_eq!(try_save(apart, false), ["square bleed.pdf", "square mask.pdf"]);
         assert_eq!(try_save(Output { together: true, ..apart }, false), ["square bleed and mask.pdf"]);
         assert_eq!(try_save(apart, true), ["square bleed.pdf", "square mask.pdf"]);

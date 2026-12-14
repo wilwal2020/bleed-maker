@@ -54,7 +54,7 @@ enum Action {
 }
 
 impl Action {
-    const ALL: [Self; 6] = [Self::Original, Self::Path, Self::Clean, Self::Smooth, Self::Auto, Self::Before];
+    const ALL: [Self; 6] = [Self::Original, Self::Path, Self::Before, Self::Clean, Self::Smooth, Self::Auto];
 
     fn name(self) -> &'static str {
         match self {
@@ -63,7 +63,7 @@ impl Action {
             Self::Clean => "Clean edge",
             Self::Smooth => "Smooth bleed",
             Self::Auto => "Auto fix",
-            Self::Before => "Before and after",
+            Self::Before => "Logo without any fix",
         }
     }
 
@@ -308,7 +308,8 @@ impl Page {
         for (text, ending) in [
             ("Bleed file", &mut saving.bleed_ending),
             ("Mask file", &mut saving.mask_ending),
-            ("Both in one file", &mut saving.together_ending),
+            ("Original file", &mut saving.original_ending),
+            ("All in one file", &mut saving.together_ending),
         ] {
             row(ui, text, |ui| {
                 let label = ui.label(text).id;
@@ -356,7 +357,7 @@ impl Page {
             });
         }
         ui.add_space(6.0);
-        let about = "After the first two, the mouse wheel moves the slider. The last one shows a logo as it was before it was fixed, and after.";
+        let about = "After the first two, the mouse wheel moves the slider.";
         ui.add(Label::new(RichText::new(about).weak()).wrap());
         let mut standard = Settings::default();
         let changed = Action::ALL.iter().any(|action| action.key(settings) != action.key(&mut standard));

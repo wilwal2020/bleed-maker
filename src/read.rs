@@ -28,6 +28,21 @@ pub const HAS_INKS: &str = "It has inks";
 /// Red, green and blue become inks. They can also be kept, if nothing on the page
 /// has inks.
 pub fn read_sheet(file: &Path, keep_rgb: bool) -> Result<Sheet> {
+    draw_sheet(file, keep_rgb, DPI).map(|drawn| drawn.sheet)
+}
+
+/// A page, and what it was made of.
+pub struct Drawn {
+    pub sheet: Sheet,
+    /// Whether anything on it is sharp at any size.
+    pub shapes: bool,
+    /// Pixels per inch of the largest picture on it.
+    pub picture_dpi: Option<f64>,
+}
+
+/// The same with another number of pixels per inch. Marks in a flat picture are only
+/// set apart at the usual number.
+pub fn draw_sheet(file: &Path, keep_rgb: bool, dpi: f64) -> Result<Drawn> {
     let doc = Document::load(file).map_err(|e| format!("Can't read this PDF ({e})"))?;
     let pages = doc.get_pages();
     if pages.len() != 1 {
@@ -42,7 +57,7 @@ pub fn read_sheet(file: &Path, keep_rgb: bool) -> Result<Sheet> {
     let [a, b, c, d] = edges[..] else { return Err("This PDF has no page size".into()) };
     let (left, top) = (a.min(c), b.max(d));
     let unit = page.get(b"UserUnit").ok().and_then(number).unwrap_or(1.0);
-    let scale = unit * DPI / 72.0;
+    let scale = unit * dpi / 72.0;
     // Photoshop drops the part of a pixel left over at the edge.
     let pixels = |points: f64| (points * scale + 0.05).floor() as usize;
     let (width, height) = (pixels((c - a).abs()), pixels((d - b).abs()));
@@ -54,27 +69,28 @@ pub fn read_sheet(file: &Path, keep_rgb: bool) -> Result<Sheet> {
     let bytes = doc.get_page_content(page_id);
     let matrix = Matrix([scale, 0.0, 0.0, -scale, -left * scale, top * scale]);
     // Also tells whether there was anything with red, green and blue.
-    let draw = |rgb: bool| -> Result<(Sheet, bool)> {
+    let draw = |rgb: bool| -> Result<(Drawn, bool)> {
         let mut sheet = Sheet::new(width, height);
         (sheet.rgb, sheet.profile) = (rgb, resources.and_then(|r| profile(&doc, r, rgb)));
-        let mut painter = Painter { doc: &doc, hidden: hidden_layers(&doc), sheet, depth: 0, was_rgb: false };
+        let mut painter = Painter { doc: &doc, hidden: hidden_layers(&doc), sheet, depth: 0, was_rgb: false, dpi, shapes: false, largest: None };
         let (fill, line) = (Paint::new(rgb), Paint::new(rgb));
         let state = State { matrix, clip: None, fill, line, line_width: 1.0, text: TextState::default() };
         painter.run(&bytes, resources, state)?;
-        Ok((painter.sheet, painter.was_rgb))
+        let picture_dpi = painter.largest.map(|(_, dpi)| dpi);
+        Ok((Drawn { sheet: painter.sheet, shapes: painter.shapes, picture_dpi }, painter.was_rgb))
     };
     if keep_rgb {
         match draw(true) {
-            Ok((sheet, true)) => return Ok(sheet),
+            Ok((drawn, true)) => return Ok(drawn),
             Err(why) if why != HAS_INKS => return Err(why),
             _ => {}
         }
     }
-    let (mut sheet, _) = draw(false)?;
-    if sheet.marks.is_empty() {
-        crate::marks::set_apart(&mut sheet);
+    let (mut drawn, _) = draw(false)?;
+    if drawn.sheet.marks.is_empty() && dpi == DPI {
+        crate::marks::set_apart(&mut drawn.sheet);
     }
-    Ok(sheet)
+    Ok(drawn)
 }
 
 fn bad(e: lopdf::Error) -> String {
@@ -302,6 +318,11 @@ struct Painter<'a> {
     depth: usize,
     /// Whether anything in it was RGB.
     was_rgb: bool,
+    /// Pixels per inch.
+    dpi: f64,
+    shapes: bool,
+    /// How much of the sheet the largest picture covers, and its pixels per inch.
+    largest: Option<(f64, f64)>,
 }
 
 impl<'a> Painter<'a> {
@@ -605,9 +626,10 @@ impl<'a> Painter<'a> {
         let mut cover = Mask::new(wide as u32, high as u32).ok_or("The page is too big")?;
         cover.fill_path(shape, rule, true, tiny_skia::Transform::from_translate(-left, -top));
 
-        let max = MARK_MAX_POINTS * (DPI / 72.0) as f32;
+        let max = MARK_MAX_POINTS * (self.dpi / 72.0) as f32;
         let [c, m, y, k] = paint.ink;
         let is_mark = b.width() <= max && b.height() <= max && k > 250.0 && c.min(m).min(y) > 100.0;
+        self.shapes |= !is_mark;
 
         for row in 0..high {
             let at = (top as usize + row) * self.sheet.width + left as usize;
@@ -721,6 +743,11 @@ impl<'a> Painter<'a> {
     }
 
     fn picture(&mut self, picture: &Picture, now: &State) {
+        let [a, b, c, d, ..] = now.matrix.0;
+        let (wide, covers) = (a.hypot(b), a.hypot(b) * c.hypot(d));
+        if wide > 0.0 && self.largest.is_none_or(|(most, _)| covers > most) {
+            self.largest = Some((covers, picture.width as f64 / wide * self.dpi));
+        }
         // From picture pixels (counted from the top left) to sheet pixels.
         let (pw, ph) = (picture.width as f64, picture.height as f64);
         let place = Matrix([1.0 / pw, 0.0, 0.0, -1.0 / ph, 0.0, 1.0]).then(now.matrix);
