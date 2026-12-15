@@ -1,0 +1,266 @@
+//! Looks into PDFs before they are added. Those with more pages ask which of them to add, and
+//! every page then becomes a file of its own.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread,
+};
+
+use eframe::egui::{
+    self, Align, Button, Color32, CursorIcon, Frame, Layout, Margin, Modal, Pos2, Rect, RichText, ScrollArea, Sense, Spinner, Stroke,
+    StrokeKind, Ui, UiBuilder, Vec2, vec2,
+};
+
+use crate::{
+    Mode,
+    image_file::is_pdf,
+    look::{self, bold, look},
+    parts::{file_name, primary},
+    pieces,
+    settings::Backdrop,
+    thumb::Thumb,
+    worker::unless_it_breaks,
+};
+
+/// What can happen to files that are brought in.
+pub enum Ready {
+    Add(Vec<PathBuf>, Mode),
+    Problem(String),
+}
+
+enum News {
+    /// Files that can be added right away, and PDFs with this many pages.
+    Counted { files: Vec<PathBuf>, many: Vec<(PathBuf, u32)>, mode: Mode },
+    /// Nothing if it can't be drawn.
+    Page(PathBuf, u32, Option<Thumb>),
+    Taken(Result<Vec<PathBuf>, String>, Mode),
+}
+
+/// A PDF whose pages are being chosen.
+struct Chooser {
+    file: PathBuf,
+    mode: Mode,
+    count: u32,
+    chosen: BTreeSet<u32>,
+    /// A picture of each page that was drawn.
+    thumbs: BTreeMap<u32, Option<Thumb>>,
+    /// Whether the pictures are still wanted, once that was started.
+    open: Option<Arc<AtomicBool>>,
+}
+
+impl Drop for Chooser {
+    fn drop(&mut self) {
+        self.open.iter().for_each(|open| open.store(false, Ordering::Relaxed));
+    }
+}
+
+pub struct Pages {
+    tell: Sender<News>,
+    news: Receiver<News>,
+    ctx: egui::Context,
+    waiting: VecDeque<Chooser>,
+    /// How many are being looked into or taken out.
+    pub busy: usize,
+}
+
+impl Pages {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let (tell, news) = channel();
+        Self { tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), busy: 0 }
+    }
+
+    /// Does this next to the window, and tells what came out.
+    fn start(&mut self, work: impl FnOnce(&Sender<News>) -> Option<News> + Send + 'static) {
+        let (tell, ctx) = (self.tell.clone(), self.ctx.clone());
+        thread::spawn(move || {
+            if let Some(news) = work(&tell) {
+                let _ = tell.send(news);
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Looks into files before they are added to this mode.
+    pub fn look_into(&mut self, files: Vec<PathBuf>, mode: Mode) {
+        self.busy += 1;
+        self.start(move |_| {
+            let count = |file: &Path| if is_pdf(file) { pieces::count_pages(file) } else { 1 };
+            let counted = files.into_iter().map(|file| (count(&file), file));
+            let (many, files): (Vec<_>, Vec<_>) = counted.partition(|(count, _)| *count > 1);
+            let many = many.into_iter().map(|(count, file)| (file, count)).collect();
+            Some(News::Counted { files: files.into_iter().map(|(_, file)| file).collect(), many, mode })
+        });
+    }
+
+    /// What is finished.
+    pub fn take(&mut self) -> Vec<Ready> {
+        let mut ready = Vec::new();
+        while let Ok(news) = self.news.try_recv() {
+            match news {
+                News::Counted { files, many, mode } => {
+                    self.busy -= 1;
+                    if !files.is_empty() {
+                        ready.push(Ready::Add(files, mode));
+                    }
+                    let chooser = |(file, count)| {
+                        Chooser { file, mode, count, chosen: (1..=count).collect(), thumbs: BTreeMap::new(), open: None }
+                    };
+                    self.waiting.extend(many.into_iter().map(chooser));
+                }
+                News::Page(file, page, thumb) => {
+                    if let Some(chooser) = self.waiting.front_mut().filter(|chooser| chooser.file == file) {
+                        chooser.thumbs.insert(page, thumb);
+                    }
+                }
+                News::Taken(made, mode) => {
+                    self.busy -= 1;
+                    ready.push(match made {
+                        Ok(files) => Ready::Add(files, mode),
+                        Err(why) => Ready::Problem(why),
+                    });
+                }
+            }
+        }
+        if let Some(chooser) = self.waiting.front_mut().filter(|chooser| chooser.open.is_none()) {
+            let (open, file) = (Arc::new(AtomicBool::new(true)), chooser.file.clone());
+            chooser.open = Some(open.clone());
+            let ctx = self.ctx.clone();
+            self.start(move |tell| {
+                pieces::show_pages(&file, |page, thumb| {
+                    let _ = tell.send(News::Page(file.clone(), page, thumb));
+                    ctx.request_repaint();
+                    open.load(Ordering::Relaxed)
+                });
+                None
+            });
+        }
+        ready
+    }
+
+    pub fn is_asking(&self) -> bool {
+        !self.waiting.is_empty()
+    }
+
+    /// Asks which pages to add, if there is something to ask.
+    pub fn show(&mut self, ui: &Ui, backdrop: Backdrop) {
+        let more = self.waiting.len().saturating_sub(1);
+        let Some(chooser) = self.waiting.front_mut() else { return };
+        let room = ui.ctx().content_rect().size();
+        let frame = Frame::new().fill(look(ui).panel).stroke(Stroke::new(1.0, look(ui).edge)).inner_margin(Margin::same(20));
+        let shown = Modal::new(egui::Id::unique("pages")).frame(frame).show(ui.ctx(), |ui| {
+            ui.set_width((room.x - 160.0).clamp(400.0, 780.0));
+            chooser.show(ui, room.y - 260.0, more, backdrop)
+        });
+        let done = match shown.inner {
+            None if shown.should_close() => Some(false),
+            done => done,
+        };
+        if let Some(add) = done
+            && let Some(chooser) = self.waiting.pop_front()
+            && add
+        {
+            let (file, mode) = (chooser.file.clone(), chooser.mode);
+            let pages: Vec<u32> = chooser.chosen.iter().copied().collect();
+            self.busy += 1;
+            self.start(move |_| Some(News::Taken(unless_it_breaks(|| pieces::take_pages(&file, &pages)), mode)));
+        }
+    }
+}
+
+/// Room for the picture of a page, and for that with its number.
+const PICTURE: Vec2 = vec2(146.0, 140.0);
+const TILE: Vec2 = vec2(162.0, 184.0);
+
+impl Chooser {
+    /// Gives whether to add the chosen pages, once that was decided.
+    fn show(&mut self, ui: &mut Ui, high: f32, more: usize, backdrop: Backdrop) -> Option<bool> {
+        let mut done = None;
+        ui.label(bold("Which pages do you want to add?", 19.0));
+        let others = match more {
+            0 => String::new(),
+            1 => ". 1 more PDF after this".into(),
+            more => format!(". {more} more PDFs after this"),
+        };
+        ui.label(RichText::new(format!("{} has {} pages{others}", file_name(&self.file), self.count)).weak());
+        ui.add_space(10.0);
+        ScrollArea::vertical().max_height(high.max(TILE.y)).auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+            ui.horizontal_wrapped(|ui| {
+                for page in 1..=self.count {
+                    let on = self.chosen.contains(&page);
+                    if tile(ui, page, on, self.thumbs.get(&page), backdrop) {
+                        if on { self.chosen.remove(&page) } else { self.chosen.insert(page) };
+                    }
+                }
+            });
+        });
+        ui.add_space(14.0);
+        let row = vec2(ui.available_width(), 36.0);
+        ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
+            let count = self.chosen.len();
+            if ui.add_enabled(count < self.count as usize, Button::new("All")).clicked() {
+                self.chosen = (1..=self.count).collect();
+            }
+            if ui.add_enabled(count > 0, Button::new("None")).clicked() {
+                self.chosen.clear();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let text = if count == 1 { "Add 1 page".into() } else { format!("Add {count} pages") };
+                let add = ui.add_enabled(count > 0, primary(ui, &text).min_size(vec2(130.0, 36.0))).clicked();
+                let enter = count > 0 && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let cancel = ui.add(Button::new("Cancel").min_size(vec2(90.0, 36.0))).clicked();
+                done = match () {
+                    () if add || enter => Some(true),
+                    () if cancel => Some(false),
+                    () => None,
+                };
+            });
+        });
+        done
+    }
+}
+
+/// One page, to click. Tells whether it was.
+fn tile(ui: &mut Ui, page: u32, on: bool, thumb: Option<&Option<Thumb>>, backdrop: Backdrop) -> bool {
+    let (place, response) = ui.allocate_exact_size(TILE, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, format!("Page {page}")));
+    let look = look(ui);
+    let line = match () {
+        () if on => Stroke::new(2.0, look.accent),
+        () if response.hovered() || response.has_focus() => Stroke::new(1.0, look.soft),
+        () => Stroke::new(1.0, look.line),
+    };
+    ui.painter().rect(place, 2.0, if on { look.row } else { look.panel }, line, StrokeKind::Inside);
+    let room = Rect::from_min_size(place.min + vec2((TILE.x - PICTURE.x) / 2.0, 10.0), PICTURE);
+    match thumb {
+        Some(Some(thumb)) => {
+            let size = thumb.size() * (room.width() / thumb.size().x).min(room.height() / thumb.size().y);
+            let sheet = Rect::from_center_size(room.center(), size);
+            ui.painter().rect_filled(sheet, 0.0, look::flat_backdrop(backdrop));
+            let whole = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+            let fade = if on { Color32::WHITE } else { Color32::WHITE.gamma_multiply(0.55) };
+            ui.painter().image(thumb.texture(ui.ctx()).id(), sheet, whole, fade);
+            ui.painter().rect_stroke(sheet, 0.0, Stroke::new(1.0, look.edge), StrokeKind::Outside);
+        }
+        Some(None) => {
+            let font = egui::FontId::proportional(12.0);
+            ui.painter().text(room.center(), egui::Align2::CENTER_CENTER, "Can't be shown", font, look.soft);
+        }
+        None => {
+            let middle = Rect::from_center_size(room.center(), vec2(18.0, 18.0));
+            ui.put(middle, Spinner::new().size(18.0));
+        }
+    }
+    let name = Rect::from_min_max(egui::pos2(place.left() + 10.0, place.bottom() - 30.0), place.max - vec2(10.0, 4.0));
+    let mut ui = ui.new_child(UiBuilder::new().max_rect(name).layout(Layout::left_to_right(Align::Center)));
+    let mut ticked = on;
+    look::tick(&mut ui, &mut ticked, &format!("Page {page}"));
+    // The box itself can be clicked as well as the tile.
+    response.on_hover_cursor(CursorIcon::PointingHand).clicked() || ticked != on
+}

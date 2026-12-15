@@ -11,7 +11,8 @@ use eframe::egui::{InputState, Key, PointerButton};
 use crate::{
     look::BACKDROP,
     paste,
-    theme::{Chosen, Own, READY},
+    single::{LARGEST, SMALLEST, WIDEST as WIDEST_OF_LOGO},
+    theme::{Chosen, Own, READY, from_hex, to_hex},
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -20,16 +21,17 @@ pub struct Settings {
     /// Held down to show the original, or the mask path.
     pub original: Hold,
     pub path: Hold,
-    /// Pressed on a logo to clean its edge, to smooth its bleed, or to find out
-    /// which of those it needs.
+    /// Pressed on a logo to clean its edge, to start its bleed behind that, to smooth its
+    /// bleed, or to find out which of those it needs.
     pub clean: Hold,
+    pub skip: Hold,
     pub smooth: Hold,
     pub auto: Hold,
     /// Held on a logo to see it without any fix.
     pub before: Hold,
     pub behind_path: Behind,
     /// How bright the see-through background is, from 0 to 1.
-    pub backdrop: f32,
+    pub backdrop: Backdrop,
     pub theme: Chosen,
     pub own_themes: Vec<Own>,
     pub window: Window,
@@ -37,8 +39,67 @@ pub struct Settings {
     /// Show the sizes of a single logo as one picture that is divided, instead of side by
     /// side.
     pub divided: bool,
-    /// Take files off the list once they are saved.
-    pub close_saved: bool,
+    /// A change to the bleed of one size of a single logo is made to every size.
+    pub every_size: bool,
+    pub new_logos: NewLogos,
+}
+
+/// What is behind everything see-through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backdrop {
+    /// How bright the squares are, from 0 to 1.
+    pub brightness: f32,
+    /// One colour instead of those, while that is on.
+    pub solid: bool,
+    pub colour: [u8; 3],
+}
+
+/// The sizes that a single logo starts with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NewLogos {
+    /// How many of these are used.
+    pub count: usize,
+    pub sizes: [NewSize; MOST_SIZES],
+}
+
+/// How many sizes one logo can have.
+pub const MOST_SIZES: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NewSize {
+    /// Or else the first is as large as in its file, and the others are half of the one
+    /// before.
+    pub fixed: bool,
+    pub tall: bool,
+    pub cm: f32,
+    /// In millimetres.
+    pub bleed: f32,
+}
+
+impl Default for NewLogos {
+    fn default() -> Self {
+        let size = |cm| NewSize { fixed: false, tall: true, cm, bleed: 0.6 };
+        Self { count: 1, sizes: [20.0, 10.0, 5.0, 2.5].map(size) }
+    }
+}
+
+impl NewSize {
+    fn from_text(text: &str) -> Option<Self> {
+        let [how, cm, bleed] = text.split(' ').collect::<Vec<_>>()[..] else { return None };
+        let number = |text: &str, most: f32| text.parse().ok().filter(|v: &f32| v.is_finite()).map(|v| v.clamp(0.0, most));
+        let (cm, bleed) = (number(cm, LARGEST)?.max(SMALLEST), number(bleed, WIDEST_OF_LOGO)?.max(0.1));
+        Some(Self { fixed: how != "auto" && how != "auto-wide", tall: !how.ends_with("wide"), cm, bleed })
+    }
+
+    fn to_text(self) -> String {
+        let how = match (self.fixed, self.tall) {
+            (true, true) => "tall",
+            (true, false) => "wide",
+            (false, true) => "auto",
+            (false, false) => "auto-wide",
+        };
+        format!("{how} {} {}", self.cm, self.bleed)
+    }
 }
 
 /// The most bleed that can be chosen, in millimetres.
@@ -51,11 +112,33 @@ pub struct BadBar {
     pub width: f32,
     /// Whether the buttons and sliders of a logo stay in view while a part of it is.
     pub follow: bool,
+    pub auto: AutoFix,
 }
 
 impl BadBar {
     pub const NARROWEST: f32 = 340.0;
-    const STANDARD: Self = Self { shown: true, width: 340.0, follow: true };
+    const STANDARD: Self = Self { shown: true, width: 340.0, follow: true, auto: AutoFix::Ahead };
+}
+
+/// When the settings of bad logos are found automatically.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum AutoFix {
+    /// Only once Auto fix is pressed.
+    Pressed,
+    /// For every bad logo, so that they are ready once Auto fix is pressed.
+    Ahead,
+    /// For every bad logo, and they are used at once.
+    All,
+}
+
+impl AutoFix {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pressed => "when pressed",
+            Self::Ahead => "in advance",
+            Self::All => "fix all",
+        }
+    }
 }
 
 /// What to show behind the mask path.
@@ -92,8 +175,6 @@ pub struct Saving {
     pub bleed: Output,
     pub single: Output,
     pub vector: Output,
-    /// No empty space around a single logo.
-    pub trim: bool,
     /// Save vector artwork as an image after all.
     pub as_image: bool,
     /// Keep the red, green and blue of RGB artwork that bleed is added to.
@@ -119,6 +200,12 @@ pub struct LineUp {
     pub dots: bool,
     /// A frame that isn't printed, of the size of the sheet.
     pub frame: bool,
+    /// Only for artwork that has registration marks.
+    pub only_marked: bool,
+}
+
+impl LineUp {
+    pub const NOTHING: Self = Self { dots: false, frame: false, only_marked: false };
 }
 
 /// Which files to make for each artwork.
@@ -126,16 +213,31 @@ pub struct LineUp {
 pub struct Output {
     pub bleed: bool,
     pub mask: bool,
-    /// The artwork as it was, only for a single logo.
+    /// The artwork as it was.
     pub original: bool,
     /// Put all of those in one file.
     pub together: bool,
     /// Except the artwork as it was, which then still gets a file of its own.
     pub original_apart: bool,
+    /// No empty space around the artwork.
+    pub trim: bool,
+    /// Put a path around the artwork with bleed, along the outside of that.
+    pub path: bool,
+    /// Take files off the list once they are saved.
+    pub close: bool,
 }
 
 impl Output {
-    const BOTH: Self = Self { bleed: true, mask: true, original: false, together: false, original_apart: false };
+    pub const BOTH: Self = Self {
+        bleed: true,
+        mask: true,
+        original: false,
+        together: false,
+        original_apart: false,
+        trim: false,
+        path: false,
+        close: false,
+    };
 
     /// Whether there is anything to save.
     pub fn any(self) -> bool {
@@ -165,17 +267,19 @@ impl Default for Settings {
             original: Hold::Mouse(PointerButton::Secondary),
             path: Hold::Key(Key::Space),
             clean: Hold::Key(Key::C),
+            skip: Hold::Key(Key::E),
             smooth: Hold::Key(Key::S),
             auto: Hold::Key(Key::A),
             before: Hold::Key(Key::B),
             behind_path: Behind::Bleed,
-            backdrop: BACKDROP,
+            backdrop: Backdrop { brightness: BACKDROP, solid: false, colour: [255; 3] },
             theme: Chosen::Windows,
             own_themes: Vec::new(),
             window: Window { size: [1240.0, 800.0], maximised: false },
             bad: BadBar::STANDARD,
             divided: false,
-            close_saved: false,
+            every_size: false,
+            new_logos: NewLogos::default(),
         }
     }
 }
@@ -184,9 +288,8 @@ impl Default for Saving {
     fn default() -> Self {
         Self {
             bleed: Output::BOTH,
-            single: Output::BOTH,
+            single: Output { trim: true, ..Output::BOTH },
             vector: Output::BOTH,
-            trim: true,
             as_image: false,
             folder: None,
             grouped: false,
@@ -195,17 +298,48 @@ impl Default for Saving {
             original_ending: " original".into(),
             together_ending: " bleed and mask".into(),
             keep_rgb: false,
-            line_up: LineUp { dots: true, frame: false },
+            line_up: LineUp { dots: true, frame: false, only_marked: false },
         }
     }
 }
 
+/// What the settings file calls everything that can be chosen for each mode, and what goes
+/// before that for the mode itself.
+const OPTIONS: [&str; 8] = ["bleed", "mask", "together", "original", "original apart", "without space", "path around", "close saved"];
+const MODES: [&str; 3] = ["add bleed ", "single ", "vector "];
+
+impl Output {
+    fn options(&mut self) -> [&mut bool; 8] {
+        let Self { bleed, mask, original, together, original_apart, trim, path, close } = self;
+        [bleed, mask, together, original, original_apart, trim, path, close]
+    }
+}
+
 impl Saving {
+    /// The place for an option with this name, if it is one of those that every mode has.
+    fn output_option(&mut self, key: &str) -> Option<&mut bool> {
+        // From before every mode had all of them.
+        let old = ["bleed", "mask", "together"].contains(&key).then_some((0, key));
+        let mut modes = MODES.iter().enumerate();
+        let (mode, option) = old.or_else(|| modes.find_map(|(mode, name)| Some((mode, key.strip_prefix(name)?))))?;
+        let at = OPTIONS.iter().position(|name| *name == option)?;
+        let output = [&mut self.bleed, &mut self.single, &mut self.vector].into_iter().nth(mode)?;
+        output.options().into_iter().nth(at)
+    }
+
+    fn output_options(&self) -> Vec<(String, bool)> {
+        let mut outputs = [self.bleed, self.single, self.vector];
+        let each = outputs.iter_mut().zip(MODES).flat_map(|(output, mode)| {
+            output.options().into_iter().zip(OPTIONS).map(move |(on, name)| (format!("{mode}{name}"), *on))
+        });
+        each.collect()
+    }
+
     /// The folder the files for this artwork go in.
     pub fn folder_for(&self, artwork: &Path) -> PathBuf {
         let folder = match &self.folder {
             Some(folder) => folder.clone(),
-            None if paste::is_pasted(artwork) => paste::folder_for_results(),
+            None if paste::is_pasted(artwork) => paste::home_of(artwork),
             None => artwork.parent().unwrap_or(Path::new("")).to_owned(),
         };
         if self.grouped { folder.join(short_name(artwork)) } else { folder }
@@ -223,7 +357,7 @@ impl Saving {
 }
 
 /// "Name - original.pdf" becomes "Name".
-fn short_name(artwork: &Path) -> String {
+pub fn short_name(artwork: &Path) -> String {
     let stem = artwork.file_stem().unwrap_or_default().to_string_lossy();
     let mut name = stem.trim();
     for ending in ["original", "orginal"] {
@@ -294,24 +428,32 @@ impl Settings {
 
     fn parse(text: &str) -> Self {
         let mut me = Self::default();
-        let mut own_theme = None;
+        let (mut own_theme, mut new_sizes) = (None, 0);
         for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
             let ending = || value.chars().filter(|&c| fits_in_name(c)).collect();
+            if let Some(on) = me.saving.output_option(key) {
+                *on = value == "yes";
+                continue;
+            }
             match key {
-                "bleed" => me.saving.bleed.bleed = value == "yes",
-                "mask" => me.saving.bleed.mask = value == "yes",
-                "together" => me.saving.bleed.together = value == "yes",
-                "single bleed" => me.saving.single.bleed = value == "yes",
-                "single mask" => me.saving.single.mask = value == "yes",
-                "single original" => me.saving.single.original = value == "yes",
-                "single together" => me.saving.single.together = value == "yes",
-                "single original apart" => me.saving.single.original_apart = value == "yes",
-                "single without space" => me.saving.trim = value == "yes",
                 "sizes divided" => me.divided = value == "yes",
-                "close saved" => me.close_saved = value == "yes",
-                "vector bleed" => me.saving.vector.bleed = value == "yes",
-                "vector mask" => me.saving.vector.mask = value == "yes",
-                "vector together" => me.saving.vector.together = value == "yes",
+                "bleed for every size" => me.every_size = value == "yes",
+                // From when it was the same everywhere.
+                "close saved" => {
+                    let saving = &mut me.saving;
+                    for output in [&mut saving.bleed, &mut saving.single, &mut saving.vector] {
+                        output.close = value == "yes";
+                    }
+                }
+                "new logo sizes" => me.new_logos.count = value.parse().unwrap_or(1).clamp(1, MOST_SIZES),
+                "new logo size" => {
+                    if let Some(size) = NewSize::from_text(value)
+                        && let Some(place) = me.new_logos.sizes.get_mut(new_sizes)
+                    {
+                        *place = size;
+                        new_sizes += 1;
+                    }
+                }
                 "vector as image" => me.saving.as_image = value == "yes",
                 "keep rgb" => me.saving.keep_rgb = value == "yes",
                 "folder" => me.saving.folder = Some(value.into()),
@@ -322,9 +464,11 @@ impl Settings {
                 "together ending" => me.saving.together_ending = ending(),
                 "mask dots" => me.saving.line_up.dots = value == "yes",
                 "mask frame" => me.saving.line_up.frame = value == "yes",
+                "mask only with marks" => me.saving.line_up.only_marked = value == "yes",
                 "original" => me.original = Hold::from_name(value).unwrap_or(me.original),
                 "path" => me.path = Hold::from_name(value).unwrap_or(me.path),
                 "clean edge" => me.clean = Hold::from_name(value).unwrap_or(me.clean),
+                "skip edge" => me.skip = Hold::from_name(value).unwrap_or(me.skip),
                 "smooth bleed" => me.smooth = Hold::from_name(value).unwrap_or(me.smooth),
                 "auto fix" => me.auto = Hold::from_name(value).unwrap_or(me.auto),
                 "before fix" => me.before = Hold::from_name(value).unwrap_or(me.before),
@@ -334,8 +478,10 @@ impl Settings {
                 }
                 "background" => {
                     let brightness = value.parse().ok().filter(|v: &f32| v.is_finite());
-                    me.backdrop = brightness.map_or(me.backdrop, |v| v.clamp(0.0, 1.0));
+                    me.backdrop.brightness = brightness.map_or(me.backdrop.brightness, |v| v.clamp(0.0, 1.0));
                 }
+                "background solid" => me.backdrop.solid = value == "yes",
+                "background colour" => me.backdrop.colour = from_hex(value).unwrap_or(me.backdrop.colour),
                 "theme" => {
                     let ready = READY.iter().position(|(name, _)| *name == value);
                     me.theme = ready.map_or(Chosen::Windows, Chosen::Ready);
@@ -355,6 +501,10 @@ impl Settings {
                 "maximised" => me.window.maximised = value == "yes",
                 "bad bleed shown" => me.bad.shown = value == "yes",
                 "bad bleed buttons stay" => me.bad.follow = value == "yes",
+                "auto fix when" => {
+                    let all = [AutoFix::Pressed, AutoFix::Ahead, AutoFix::All];
+                    me.bad.auto = all.into_iter().find(|way| way.name() == value).unwrap_or(me.bad.auto);
+                }
                 "bad bleed width" => {
                     let width = value.parse().ok().filter(|width: &f32| width.is_finite());
                     me.bad.width = width.unwrap_or(me.bad.width).max(BadBar::NARROWEST);
@@ -366,21 +516,13 @@ impl Settings {
             me.theme = Chosen::Own(at);
         }
         // Settings from before these had keys may already use them.
-        let free = |taken: [Hold; 5]| {
-            let mut keys = [Key::C, Key::S, Key::E, Key::B, Key::A, Key::F].into_iter().map(Hold::Key);
-            keys.find(|key| !taken.contains(key)).unwrap_or(Hold::Key(Key::C))
-        };
-        if [me.original, me.path].contains(&me.clean) {
-            me.clean = free([me.original, me.path, me.smooth, me.auto, me.before]);
-        }
-        if [me.original, me.path, me.clean].contains(&me.smooth) {
-            me.smooth = free([me.original, me.path, me.clean, me.auto, me.before]);
-        }
-        if [me.original, me.path, me.clean, me.smooth].contains(&me.auto) {
-            me.auto = free([me.original, me.path, me.clean, me.smooth, me.before]);
-        }
-        if [me.original, me.path, me.clean, me.smooth, me.auto].contains(&me.before) {
-            me.before = free([me.original, me.path, me.clean, me.smooth, me.auto]);
+        let keys = [Key::C, Key::S, Key::E, Key::B, Key::A, Key::F, Key::K].map(Hold::Key);
+        for at in 0..5 {
+            let all = [me.original, me.path, me.clean, me.smooth, me.auto, me.before, me.skip];
+            if all[..at + 2].contains(&all[at + 2]) {
+                let free = keys.into_iter().find(|key| !all.contains(key)).unwrap_or(all[at + 2]);
+                *[&mut me.clean, &mut me.smooth, &mut me.auto, &mut me.before, &mut me.skip][at] = free;
+            }
         }
         me
     }
@@ -390,20 +532,9 @@ impl Settings {
         let saving = &self.saving;
         let [width, height] = self.window.size;
         let lines = [
-            ("bleed", yes_no(saving.bleed.bleed)),
-            ("mask", yes_no(saving.bleed.mask)),
-            ("together", yes_no(saving.bleed.together)),
-            ("single bleed", yes_no(saving.single.bleed)),
-            ("single mask", yes_no(saving.single.mask)),
-            ("single original", yes_no(saving.single.original)),
-            ("single together", yes_no(saving.single.together)),
-            ("single original apart", yes_no(saving.single.original_apart)),
-            ("single without space", yes_no(saving.trim)),
             ("sizes divided", yes_no(self.divided)),
-            ("close saved", yes_no(self.close_saved)),
-            ("vector bleed", yes_no(saving.vector.bleed)),
-            ("vector mask", yes_no(saving.vector.mask)),
-            ("vector together", yes_no(saving.vector.together)),
+            ("bleed for every size", yes_no(self.every_size)),
+            ("new logo sizes", &self.new_logos.count.to_string()),
             ("vector as image", yes_no(saving.as_image)),
             ("keep rgb", yes_no(saving.keep_rgb)),
             ("grouped", yes_no(saving.grouped)),
@@ -413,21 +544,32 @@ impl Settings {
             ("together ending", &saving.together_ending),
             ("mask dots", yes_no(saving.line_up.dots)),
             ("mask frame", yes_no(saving.line_up.frame)),
+            ("mask only with marks", yes_no(saving.line_up.only_marked)),
             ("original", self.original.name()),
             ("path", self.path.name()),
             ("clean edge", self.clean.name()),
+            ("skip edge", self.skip.name()),
             ("smooth bleed", self.smooth.name()),
             ("auto fix", self.auto.name()),
             ("before fix", self.before.name()),
             ("behind path", self.behind_path.name()),
-            ("background", &self.backdrop.to_string()),
+            ("background", &self.backdrop.brightness.to_string()),
+            ("background solid", yes_no(self.backdrop.solid)),
+            ("background colour", &to_hex(self.backdrop.colour)),
             ("window", &format!("{width}x{height}")),
             ("maximised", yes_no(self.window.maximised)),
             ("bad bleed shown", yes_no(self.bad.shown)),
             ("bad bleed buttons stay", yes_no(self.bad.follow)),
+            ("auto fix when", self.bad.auto.name()),
             ("bad bleed width", &self.bad.width.to_string()),
         ];
         let mut text: String = lines.iter().map(|(key, value)| format!("{key}={value}\n")).collect();
+        for (key, on) in saving.output_options() {
+            text.push_str(&format!("{key}={}\n", yes_no(on)));
+        }
+        for size in self.new_logos.sizes {
+            text.push_str(&format!("new logo size={}\n", size.to_text()));
+        }
         if let Some(folder) = &saving.folder {
             text.push_str(&format!("folder={}\n", folder.display()));
         }
@@ -450,11 +592,19 @@ mod tests {
     fn settings_survive_a_round_trip() {
         let settings = Settings {
             divided: true,
-            close_saved: true,
+            every_size: true,
+            new_logos: NewLogos {
+                count: 3,
+                sizes: [
+                    NewSize { fixed: true, tall: false, cm: 10.5, bleed: 1.2 },
+                    NewSize { fixed: true, tall: true, cm: 20.0, bleed: 0.6 },
+                    NewSize { fixed: false, tall: false, cm: 5.0, bleed: 0.1 },
+                    NewSize { fixed: false, tall: true, cm: 2.5, bleed: 10.0 },
+                ],
+            },
             saving: Saving {
-                bleed: Output { bleed: false, mask: true, together: true, ..Output::BOTH },
-                single: Output { bleed: true, mask: false, original: true, together: true, original_apart: true },
-                trim: false,
+                bleed: Output { bleed: false, original: true, together: true, trim: true, close: true, ..Output::BOTH },
+                single: Output { mask: false, original: true, together: true, original_apart: true, path: true, ..Output::BOTH },
                 original_ending: " first".into(),
                 vector: Output { bleed: true, mask: false, together: true, ..Output::BOTH },
                 as_image: true,
@@ -464,22 +614,23 @@ mod tests {
                 bleed_ending: String::new(),
                 mask_ending: " = maske ".into(),
                 together_ending: "_alt".into(),
-                line_up: LineUp { dots: false, frame: true },
+                line_up: LineUp { dots: false, frame: true, only_marked: true },
             },
             original: Hold::Key(Key::Q),
             path: Hold::Mouse(PointerButton::Extra1),
             clean: Hold::Key(Key::S),
+            skip: Hold::Key(Key::Z),
             smooth: Hold::Mouse(PointerButton::Middle),
             auto: Hold::Key(Key::F),
             before: Hold::Key(Key::V),
             behind_path: Behind::Nothing,
-            backdrop: 0.25,
+            backdrop: Backdrop { brightness: 0.25, solid: true, colour: [12, 200, 255] },
             theme: Chosen::Own(1),
             own_themes: ["Natt", "Dag = lys"]
                 .map(|name| Own { name: name.into(), colours: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [250; 3], [0; 3]] })
                 .into(),
             window: Window { size: [1300.5, 900.0], maximised: true },
-            bad: BadBar { shown: false, width: 512.5, follow: false },
+            bad: BadBar { shown: false, width: 512.5, follow: false, auto: AutoFix::All },
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
         assert_eq!(Settings::parse(&Settings::default().to_text()), Settings::default());
@@ -496,7 +647,12 @@ mod tests {
         // A window too small to use is left out.
         assert_eq!(Settings::parse("window=3x2\nwindow=NaNxinf"), Settings::default());
         assert_eq!(Settings::parse("bad bleed width=2").bad, BadBar { width: 340.0, ..BadBar::STANDARD });
-        assert_eq!(Settings::parse("background=7").backdrop, 1.0);
+        assert_eq!(Settings::parse("background=7").backdrop.brightness, 1.0);
+        // Those from before every mode had the same choices.
+        let old = Settings::parse("bleed=no\nsingle original=yes\nsingle without space=no\nvector together=yes\nclose saved=yes").saving;
+        assert!(!old.bleed.bleed && old.bleed.close && old.vector.together && old.vector.close);
+        assert_eq!(old.single, Output { original: true, close: true, ..Output::BOTH });
+        assert_eq!(Settings::parse("new logo sizes=9\nnew logo size=tall x 2").new_logos, NewLogos { count: 4, ..Default::default() });
         // One from before the window had to be larger grows a little.
         assert_eq!(Settings::parse("window=900x700").window.size, [SMALLEST_WINDOW[0], 700.0]);
     }

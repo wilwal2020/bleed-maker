@@ -114,6 +114,51 @@ pub struct Drawing {
     pub switched: Vec<[f32; 2]>,
 }
 
+/// Left, top, right and bottom of everything in these shapes, in whole pixels.
+pub fn bounds<'a>(shapes: impl Iterator<Item = &'a Shape>) -> Option<[usize; 4]> {
+    let mut whole = PathBuilder::new();
+    for shape in shapes {
+        if let Some(path) = path(std::slice::from_ref(shape)) {
+            whole.push_path(&path);
+        }
+    }
+    let around = whole.finish()?.compute_tight_bounds()?;
+    let [left, top] = [around.left(), around.top()].map(|v| v.floor().max(0.0) as usize);
+    let [right, bottom] = [around.right(), around.bottom()].map(|v| v.ceil().max(0.0) as usize);
+    (right > left && bottom > top).then_some([left, top, right, bottom])
+}
+
+/// The same shapes on a page that starts here instead of in its corner.
+pub fn shifted(shapes: &[Shape], [left, top]: [usize; 2]) -> Vec<Shape> {
+    let to = |[x, y]: Point| [x - left as f64, y - top as f64];
+    shapes.iter().map(|shape| moved(shape.clone(), to)).collect()
+}
+
+impl Drawing {
+    /// Everything there is on the page.
+    pub fn area(&self) -> [usize; 4] {
+        let shapes = self.layers.iter().flat_map(|layer| &layer.shapes).chain(&self.mask);
+        let [left, top, right, bottom] = bounds(shapes).unwrap_or([0, 0, self.width, self.height]);
+        [left, top, right.min(self.width).max(left + 1), bottom.min(self.height).max(top + 1)]
+    }
+
+    /// Only this part of the page.
+    pub fn cropped(&self, [left, top, right, bottom]: [usize; 4]) -> Self {
+        let shapes = |shapes: &[Shape]| shifted(shapes, [left, top]);
+        Self {
+            width: right - left,
+            height: bottom - top,
+            margin: self.margin,
+            scale: self.scale,
+            swatches: self.swatches.clone(),
+            layers: self.layers.iter().map(|layer| Layer { ink: layer.ink, shapes: shapes(&layer.shapes) }).collect(),
+            mask: shapes(&self.mask),
+            bleed: self.bleed,
+            switched: self.switched.clone(),
+        }
+    }
+}
+
 pub struct Source {
     pub image: Image,
     /// Size of the image in the file. Small images are enlarged.
@@ -889,6 +934,8 @@ pub struct Drawn {
     /// Leaves out the bleed.
     clip: Option<Vec<tiny_skia::Path>>,
     levels: usize,
+    /// Left, top, right and bottom of everything on it, with its bleed.
+    pub area: [usize; 4],
 }
 
 impl Drawn {
@@ -901,7 +948,8 @@ impl Drawn {
         let layers = layers.collect();
         let clip = (!with_bleed).then(|| each(&drawing.mask));
         let longest = drawing.width.max(drawing.height);
-        Self { layers, clip, levels: LARGER + (longest / 100).max(1).ilog2() as usize, drawing }
+        let area = drawing.area();
+        Self { layers, clip, area, levels: LARGER + (longest / 100).max(1).ilog2() as usize, drawing }
     }
 }
 

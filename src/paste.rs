@@ -6,7 +6,9 @@
 use std::{
     fs,
     io::{BufWriter, Write},
+    collections::BTreeMap,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
 
 use image::{
@@ -123,6 +125,31 @@ fn folder() -> PathBuf {
 
 pub fn is_pasted(file: &Path) -> bool {
     file.starts_with(folder())
+}
+
+/// The artwork that pieces were taken from.
+static TAKEN_FROM: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
+
+/// A place for a piece of this artwork, kept for as long as the app is open. What is
+/// made from it goes where the files of the artwork itself go.
+pub fn place_for_piece(artwork: &Path, name: &str, numbered: bool) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(folder())?;
+    let mut all = TAKEN_FROM.lock().unwrap_or_else(|broken| broken.into_inner());
+    let names = (1..).map(|number| if number == 1 && !numbered { format!("{name}.pdf") } else { format!("{name} {number}.pdf") });
+    let mut places = names.map(|name| folder().join(name));
+    let to = places.find(|place| !place.exists() && !all.contains_key(place)).expect("there is always a free number");
+    all.insert(to.clone(), artwork.to_owned());
+    Ok(to)
+}
+
+/// Where files made from something that is only kept while the app is open go.
+pub fn home_of(file: &Path) -> PathBuf {
+    let from = TAKEN_FROM.lock().unwrap_or_else(|broken| broken.into_inner()).get(file).cloned();
+    match from {
+        Some(artwork) if is_pasted(&artwork) => home_of(&artwork),
+        Some(artwork) => artwork.parent().unwrap_or(Path::new("")).to_owned(),
+        None => folder_for_results(),
+    }
 }
 
 /// Where files made from pasted images go, as there is no artwork to put them

@@ -3,13 +3,14 @@
 use std::{io::Cursor, path::Path};
 
 use image::{
-    DynamicImage, ImageDecoder, ImageReader, Limits, RgbaImage,
+    DynamicImage, GrayImage, ImageDecoder, ImageReader, Limits, RgbaImage,
     imageops::{self, FilterType},
     metadata::Orientation,
 };
 use rayon::prelude::*;
 
 use crate::{
+    edit::{self, Edits},
     preview::screen,
     sheet::{DPI, Sheet},
     vector::ink_from_rgb,
@@ -37,13 +38,23 @@ pub struct Opened {
     /// Red, green, blue and opacity, or cyan, magenta, yellow and black.
     pub pixels: RgbaImage,
     pub inks: bool,
+    /// How much of every pixel there is when it has inks, if a background was taken away.
+    pub opacity: Option<GrayImage>,
     /// Pixels per inch on paper.
     pub dpi: f64,
     /// The colour profile that goes with red, green and blue.
     pub profile: Option<Vec<u8>>,
 }
 
+/// An image with what was done to it.
 pub fn open(file: &Path) -> Result<Opened, String> {
+    let mut opened = open_plain(file)?;
+    opened.edit(&edit::of(file));
+    Ok(opened)
+}
+
+/// An image as it is in its file.
+pub fn open_plain(file: &Path) -> Result<Opened, String> {
     let failed = |why: String| format!("Can't open this image ({why})");
     let bytes = std::fs::read(file).map_err(|e| failed(e.to_string()))?;
     let reader = || ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|e| failed(e.to_string()));
@@ -73,7 +84,7 @@ pub fn open(file: &Path) -> Result<Opened, String> {
         None => DynamicImage::from_decoder(decoder).map_err(|e| failed(e.to_string()))?,
     };
     picture.apply_orientation(turn);
-    Ok(Opened { pixels: picture.into_rgba8(), inks: is_inks, dpi: real_dpi(dpi(&bytes)), profile })
+    Ok(Opened { pixels: picture.into_rgba8(), inks: is_inks, opacity: None, dpi: real_dpi(dpi(&bytes)), profile })
 }
 
 fn jpeg_inks(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -182,6 +193,44 @@ pub fn resize(mut picture: RgbaImage, to: (u32, u32), inks: bool) -> RgbaImage {
 }
 
 impl Opened {
+    /// Makes the background see-through, if it was clicked.
+    fn edit(&mut self, edits: &Edits) {
+        let (w, h) = self.pixels.dimensions();
+        if let Some(gone) = edit::erased(w as usize, h as usize, &edits.erased) {
+            let pixels = self.pixels.as_flat_samples_mut().samples;
+            pixels.par_chunks_mut(4).zip(&gone).filter(|(_, gone)| **gone).for_each(|(pixel, _)| pixel.fill(0));
+            if let Some(opacity) = &mut self.opacity {
+                opacity.par_iter_mut().zip(&gone).filter(|(_, gone)| **gone).for_each(|(opacity, _)| *opacity = 0);
+            } else if self.inks {
+                let opacity = gone.iter().map(|&gone| if gone { 0 } else { 255 }).collect();
+                self.opacity = GrayImage::from_raw(w, h, opacity);
+            }
+        }
+        if edits.cut.points.is_empty() {
+            return;
+        }
+        let mut colours = self.pixels.as_raw().as_chunks::<4>().0.to_vec();
+        let mut opacity: Vec<u8> = match self.inks {
+            // What was deleted stays deleted.
+            true => self.opacity.as_ref().map_or_else(|| vec![255; colours.len()], |opacity| opacity.as_raw().clone()),
+            false => colours.par_iter_mut().map(|colour| std::mem::take(&mut colour[3])).collect(),
+        };
+        let inks = self.inks;
+        let seen = |colour: [u8; 4]| match inks {
+            true => screen(colour),
+            false => std::array::from_fn(|i| f32::from(colour[i])),
+        };
+        edit::cut(w as usize, &mut colours, &mut opacity, seen, &edits.cut, 1.0);
+        if inks {
+            self.opacity = GrayImage::from_raw(w, h, opacity);
+        } else {
+            colours.par_iter_mut().zip(opacity).for_each(|(colour, opacity)| {
+                *colour = if opacity > 0 { [colour[0], colour[1], colour[2], opacity] } else { [0; 4] };
+            });
+        }
+        self.pixels = RgbaImage::from_raw(w, h, colours.into_flattened()).expect("there are as many pixels as before");
+    }
+
     /// The image as it looks on screen.
     pub fn to_screen(mut self) -> RgbaImage {
         if self.inks {
@@ -189,6 +238,9 @@ impl Opened {
                 let [r, g, b] = screen(pixel.0).map(|v| (v + 0.5) as u8);
                 pixel.0 = [r, g, b, 255];
             });
+            if let Some(opacity) = &self.opacity {
+                self.pixels.pixels_mut().zip(opacity.as_raw()).for_each(|(pixel, opacity)| pixel.0[3] = *opacity);
+            }
         }
         self.pixels
     }
@@ -202,17 +254,23 @@ impl Opened {
         let new = |size: u32| ((f64::from(size) * times).round() as u32).max(1);
         // Being a few pixels off isn't worth changing every pixel for.
         let to = if (times - 1.0).abs() < 0.003 { (w, h) } else { (new(w), new(h)) };
+        let filled = self.inks && self.opacity.is_none();
+        let opacity = self.opacity.map(|opacity| match opacity.dimensions() == to {
+            true => opacity,
+            false => imageops::resize(&opacity, to.0, to.1, FilterType::Triangle),
+        });
         let picture = resize(self.pixels, to, self.inks);
         let (w, h) = (to.0 as usize, to.1 as usize);
 
         // Artwork that comes close to the edge gets room for its bleed.
         let room = (ROOM / 25.4 * DPI).ceil() as usize + 1;
-        let close = self.inks
+        let close = filled
             || picture.enumerate_pixels().any(|(x, y, pixel)| {
+                let there = opacity.as_ref().map_or(pixel.0[3], |opacity| opacity.get_pixel(x, y).0[0]);
                 let (x, y) = (x as usize, y as usize);
-                pixel.0[3] > 0 && (x < room || y < room || x + room >= w || y + room >= h)
+                there > 0 && (x < room || y < room || x + room >= w || y + room >= h)
             });
-        Self { pixels: picture, ..self }.fill(rgb, if close { room } else { 0 })
+        Self { pixels: picture, opacity, ..self }.fill(rgb, if close { room } else { 0 })
     }
 
     /// Every pixel as it is, with nothing around them.
@@ -247,6 +305,12 @@ impl Opened {
                 }
             }
         });
+        if let Some(opacity) = &self.opacity {
+            let rows = sheet.pixels.par_chunks_mut(wide).skip(room).zip(opacity.as_raw().par_chunks(w));
+            rows.for_each(|(row, opacity)| {
+                row[room..].iter_mut().zip(opacity).for_each(|(out, &opacity)| if opacity > 0 { out[4] = opacity } else { *out = [0; 5] });
+            });
+        }
         sheet
     }
 }
@@ -296,7 +360,7 @@ mod tests {
                 image::Rgba(if inside { [200, 0, 0, 255] } else { [9, 9, 9, 0] })
             })
         };
-        let image = |pixels, inks, dpi| Opened { pixels, inks, dpi, profile: Some(vec![1]) };
+        let image = |pixels, inks, dpi| Opened { pixels, inks, opacity: None, dpi, profile: Some(vec![1]) };
         let sheet = image(picture(80), false, DPI).to_sheet(false);
         assert!(!sheet.rgb && sheet.profile.is_none());
         assert_eq!((sheet.width, sheet.height), (400, 300));

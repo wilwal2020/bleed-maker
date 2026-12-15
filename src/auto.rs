@@ -1,45 +1,64 @@
 //! Finds the settings that fix the bleed of one logo.
 //!
-//! Tries them, and looks for streaks in what comes out the same way as they
-//! were found in the first place. Smoothing hides streaks in the bleed, but what
-//! caused them is still there: a few odd pixels on the edge of the logo. So those
-//! are cleaned away too, unless that only makes the edge more uneven. Of the
-//! settings that do equally well, the one that changes least is used.
+//! Tries them, and looks for streaks in what comes out the same way as they were found in
+//! the first place. Smoothing hides streaks in the bleed, but what caused them is still
+//! there: odd pixels on the edge of the logo. So those are cleaned away too, or the bleed
+//! starts behind them if the whole edge has them.
 //!
-//! The weights were chosen by damaging real logos in many ways, and comparing
-//! their fixed bleed with that of the undamaged logo.
+//! The bleed should also look like it belongs to the logo. So a colour counts against the
+//! settings when the edge has none like it nearby, and less so when it is the steady
+//! colour of an outline. Of the settings that do equally well, the one that changes least
+//! is used.
+//!
+//! The weights were chosen with logos whose bleed had gone wrong, and by damaging good
+//! ones in many ways and comparing their fixed bleed with that of the undamaged logo.
 
 use rayon::prelude::*;
 
 use crate::{
-    bleed::{CONTEXT, Fix, Ink, Ring, cut, edge_colours, find_ring, find_shape, lift_marks},
+    bleed::{CONTEXT, Fix, Ink, Ring, cut, edge_colours, find_ring, find_shape, lift_marks, ring_layers},
     clean::clean,
     even::Field,
-    judge::Outline,
+    follow::{self, DEEPEST, Stretch},
+    inset::start_further_in,
+    judge::{Artwork, Outline},
     logos::Logos,
-    sheet::Sheet,
+    sheet::{Pixel, Sheet},
 };
 
-/// How smooth to try to make the bleed. The first ones are enough to find out how
-/// deep to clean the edge. After that a little less and a little more are tried, and
-/// what lies further that way only as long as it keeps getting better.
-const FIRST: [Option<f32>; 2] = [None, Some(0.5)];
-const LESS: [f32; 3] = [0.35, 0.2, 0.0];
-const MORE: [f32; 2] = [0.7, 1.0];
-/// How deep to try to clean the edge, in pixels. Never further in, as there it is
-/// more often the artwork that changes. What streaks are left are smoothed.
-const USUAL: usize = 1;
-const DEPTHS: [usize; 2] = [USUAL, 0];
-/// How much it counts when more of the bleed changes than there were streaks.
-const BLEED: f32 = 0.1;
-/// How much streaks count that are there without smoothing.
-const EDGE: f32 = 0.3;
-/// How much each odd pixel counts that stays on the edge, compared with that
-/// depth, and each one that is cleaned further in.
-const LEFT: f32 = 0.1;
-const DEEPER: f32 = 0.3;
-/// How much any change of the bleed counts, to choose between equals.
-const ANY: f32 = 0.03;
+/// How smooth to try to make the bleed: first these, to find out what to do with the
+/// edge, and then the others for the best few ways to treat that.
+const FIRST: [Option<f32>; 2] = [None, Some(0.35)];
+const THEN: [Option<f32>; 4] = [Some(0.2), Some(0.5), Some(0.7), Some(1.0)];
+const BEST: usize = 2;
+/// How deep to clean the edge, in pixels. Never further in, as there it is more often the
+/// artwork that changes.
+const CLEAN: usize = 1;
+/// How far in the bleed may start, in pixels.
+const FURTHEST: usize = 4;
+/// Behind leftovers the colour gets steadier with every pixel, and behind a real outline
+/// it gets less steady first. It may by this part, and by this much.
+const LESS_STEADY: f32 = 1.15;
+const A_LITTLE: f32 = 0.02;
+/// How much each pixel of streaks counts that is left.
+const STREAK: f32 = 3.0;
+/// How much it counts for each pixel of edge when the logo has no colour like that of the
+/// bleed there, what is added for a colour that is less steady than the steadiest one, and
+/// for the one that most of the edge has instead of this bit of it.
+const FOREIGN: f32 = 0.6;
+const STEADY: f32 = 0.7;
+const USUAL: f32 = 0.1;
+/// How much it counts when the bleed has another colour than the edge it touches, unless
+/// the edge is this steady or more: then that is odd pixels on a good outline.
+const RIM: f32 = 0.6;
+const OUTLINE: f32 = 0.4;
+/// How much any change of the bleed counts, and each pixel of the logo that is painted. It
+/// is worse when that was darker than what it becomes, as leftovers are mostly light.
+const CHANGED: f32 = 0.02;
+const PAINTED: f32 = 0.05;
+const DARKER: f32 = 4.0;
+/// How much lighter it has to get for that, of 255.
+const LIGHTER: f32 = 30.0;
 
 /// The edge of one logo.
 struct Edge {
@@ -57,9 +76,9 @@ impl Edge {
         (0..self.own.len()).filter(|&i| self.own[i])
     }
 
-    /// How many pixels of streaks there are with these colours.
-    fn streaks(&self, sheet: &Sheet, inks: &[Ink]) -> f32 {
-        self.outline.streaks(sheet, &self.shape, &self.places, inks)
+    /// How many pixels of streaks there are with these colours on screen.
+    fn streaks(&self, artwork: &Artwork, colours: &Vec<[f32; 3]>) -> f32 {
+        self.outline.streaks(artwork, &self.places, colours)
     }
 
     /// The colours of the bleed once it is smoothed this much.
@@ -67,7 +86,7 @@ impl Edge {
         let [left, top] = self.corner.map(|v| v as u32);
         let edge: Vec<(u32, u32, Ink)> =
             self.own().map(|i| (self.places[i].0 + left, self.places[i].1 + top, inks[i])).collect();
-        let field = Field::even(&edge, bleed, amount);
+        let field = Field::even_at_edge(&edge, bleed, amount);
         let mut smooth = inks.to_vec();
         for i in self.own() {
             let (x, y) = self.places[i];
@@ -82,9 +101,127 @@ fn change(sheet: &Sheet, from: Ink, to: Ink) -> f32 {
     if from == to {
         return 0.0;
     }
-    let (from, to) = (sheet.seen(from), sheet.seen(to));
+    differ(sheet.seen(from), sheet.seen(to))
+}
+
+/// The same for colours on screen.
+fn differ(from: [f32; 3], to: [f32; 3]) -> f32 {
     let far = (0..3).map(|i| (from[i] - to[i]).powi(2)).sum::<f32>().sqrt();
     ((far - 25.0) / 50.0).clamp(0.0, 1.0)
+}
+
+/// A way to treat the edge, and what comes of it.
+struct Way {
+    clean: usize,
+    skip: usize,
+    /// The colours at the edge, without smoothing.
+    inks: Vec<Ink>,
+    /// The pixels of the artwork that change. While this is tried on the sheet, what those
+    /// were before.
+    changed: Vec<(usize, Pixel)>,
+    /// What it costs that the artwork changes.
+    cost: f32,
+}
+
+/// Puts pixels on the sheet, and keeps those that were there. The next time it puts those back.
+fn swap(sheet: &mut Sheet, pixels: &mut [(usize, Pixel)]) {
+    pixels.iter_mut().for_each(|(at, pixel)| std::mem::swap(&mut sheet.pixels[*at], pixel));
+}
+
+/// Finds the best settings for one logo.
+struct Search<'a> {
+    /// The original, except for the changes of the way that is tried.
+    sheet: Sheet,
+    edge: Edge,
+    /// The edge pixels of the logo.
+    own: Vec<usize>,
+    /// The colours of the bleed without any fix.
+    before: Vec<Ink>,
+    /// And as they look on screen.
+    seen: Vec<[f32; 3]>,
+    /// The colours on screen at each depth, and how steady those are.
+    layers: [Vec<[f32; 3]>; DEEPEST + 1],
+    stretches: Vec<Stretch>,
+    /// What the usual colour of those looks like on screen.
+    usual: Vec<[f32; 3]>,
+    logos: &'a Logos,
+    logo: usize,
+}
+
+impl Search<'_> {
+    fn unsteady(&self, depth: usize) -> f32 {
+        self.own.iter().map(|&i| self.stretches[i].unsteady[depth]).sum::<f32>() / self.own.len() as f32
+    }
+
+    /// How many pixels in the bleed may start: not behind a real outline.
+    fn furthest(&self) -> usize {
+        let most = self.unsteady(0) * LESS_STEADY + A_LITTLE;
+        (1..=FURTHEST).take_while(|&depth| self.unsteady(depth) <= most).count()
+    }
+
+    /// Cleans or skips this many pixels.
+    fn way(&mut self, clean_by: usize, skip: usize) -> Way {
+        let Edge { corner, shape, ring, places, .. } = &self.edge;
+        let (mut inks, mut changed) = (self.before.clone(), Vec::new());
+        if clean_by > 0 {
+            let edge: Vec<(u32, u32)> = self.own.iter().map(|&i| places[i]).collect();
+            changed = clean(&self.sheet, shape, &edge, *corner, clean_by);
+            swap(&mut self.sheet, &mut changed);
+            inks = edge_colours(&self.sheet, shape, ring);
+            swap(&mut self.sheet, &mut changed);
+        } else if skip > 0 {
+            changed = start_further_in(&self.sheet, shape, ring, &self.own, &mut inks, skip, (self.logos, self.logo, *corner));
+        }
+        let light = |ink: Ink| {
+            let [r, g, b] = self.sheet.seen(ink);
+            0.3 * r + 0.59 * g + 0.11 * b
+        };
+        let painted = |([c, m, y, k, _], old): (Pixel, Pixel)| {
+            let (new, old) = ([c, m, y, k], [old[0], old[1], old[2], old[3]]);
+            let part = change(&self.sheet, old, new);
+            if part > 0.0 && light(new) - light(old) > LIGHTER { part * DARKER } else { part }
+        };
+        let pixels = changed.par_iter().map(|&(at, new)| (new, self.sheet.pixels[at]));
+        let painted: Vec<f32> = pixels.filter(|(new, old)| new != old && old[4] > 127).map(painted).collect();
+        // The least of what makes no difference.
+        let cost = PAINTED * painted.iter().sum::<f32>() + 0.01 * (clean_by + skip) as f32;
+        Way { clean: clean_by, skip, inks, changed, cost }
+    }
+
+    /// What it costs to do it with one of these amounts of smoothing: the least, and for which
+    /// of them that is.
+    fn least(&mut self, way: &mut Way, amounts: &[Option<f32>], bleed: f32) -> (f32, Option<f32>) {
+        swap(&mut self.sheet, &mut way.changed);
+        let artwork = Artwork::new(&self.sheet, &self.edge.shape);
+        let costs: Vec<_> = amounts.par_iter().map(|&even| (self.cost(way, &artwork, even, bleed), even)).collect();
+        swap(&mut self.sheet, &mut way.changed);
+        costs.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).expect("some")
+    }
+
+    /// While its changes are on the sheet.
+    fn cost(&self, way: &Way, artwork: &Artwork, even: Option<f32>, bleed: f32) -> f32 {
+        let smooth = even.map(|amount| self.edge.smooth(&way.inks, bleed, amount));
+        let inks = smooth.as_deref().unwrap_or(&way.inks);
+        let seen = self.sheet.all_seen(inks);
+        let touched = |&(x, y): &(u32, u32)| {
+            let [c, m, ye, k, _] = self.sheet.pixels[y as usize * self.sheet.width + x as usize];
+            [c, m, ye, k]
+        };
+        let touched = self.sheet.all_seen(&self.edge.places.iter().map(touched).collect::<Vec<_>>());
+        let at = |&i: &usize| {
+            let Stretch { unsteady, .. } = &self.stretches[i];
+            let least = unsteady.iter().copied().fold(f32::MAX, f32::min);
+            let steady = |depth: usize| STEADY * (unsteady[depth] - least);
+            let ink = seen[i];
+            let known = (0..self.layers.len()).map(|depth| differ(self.layers[depth][i], ink) + steady(depth));
+            let foreign = known.fold(differ(self.usual[i], ink) + unsteady[0] + USUAL, f32::min).min(1.0);
+
+            let rim = differ(touched[i], ink) * (unsteady[0] / OUTLINE).min(1.0);
+            FOREIGN * foreign + RIM * rim + CHANGED * differ(self.seen[i], ink)
+        };
+        let edge: Vec<f32> = self.own.par_iter().map(at).collect();
+        way.cost + STREAK * self.edge.streaks(artwork, &seen) + edge.iter().sum::<f32>() + even.map_or(0.0, |amount| 0.02 * (1.0 + amount))
+    }
 }
 
 /// The best settings for a logo with this much bleed, in pixels. None if it has no
@@ -102,76 +239,46 @@ pub fn auto_fix(sheet: &Sheet, corner: [usize; 2], bleed: f32, logos: &Logos, lo
     let edge = Edge { corner: [left, top], shape, ring, own, places, outline };
 
     let before = edge_colours(&original, &edge.shape, &edge.ring);
-    let streaks = edge.streaks(&original, &before);
-    if streaks == 0.0 {
+    let seen = original.all_seen(&before);
+    if edge.streaks(&Artwork::new(&original, &edge.shape), &seen) == 0.0 {
         return None;
     }
-    let own: Vec<(u32, u32)> = edge.own().map(|i| edge.places[i]).collect();
-    // What each of these costs, with the edge like this.
-    let costs = |cleaned: &Sheet, inks: &[Ink], amounts: &[Option<f32>]| -> Vec<(f32, Option<f32>)> {
-        let cost = |&even: &Option<f32>| {
-            let smooth = even.map(|amount| edge.smooth(inks, bleed, amount));
-            let inks = smooth.as_deref().unwrap_or(inks);
-            let changed: f32 = edge.own().map(|i| change(cleaned, before[i], inks[i])).sum();
-            let cost = edge.streaks(cleaned, inks)
-                + BLEED * (changed - streaks).max(0.0)
-                + ANY * changed
-                // The least of what makes no difference.
-                + even.map_or(0.0, |amount| 0.02 * (1.0 + amount));
-            (cost, even)
-        };
-        amounts.par_iter().map(cost).collect()
-    };
-    let least = |costs: Vec<(f32, Option<f32>)>| costs.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).expect("some");
+    let layers = ring_layers(&original, &edge.shape, &edge.ring);
+    let lines = follow::outlines(&edge.shape, original.width, original.height, &edge.ring);
+    let stretches = follow::stretches(&original, &lines, &layers);
+    let layers = layers.map(|inks| original.all_seen(&inks));
+    let usual: Vec<Ink> = stretches.iter().map(|stretch| stretch.usual).collect();
+    let usual = original.all_seen(&usual);
+    let mut search = Search { own: edge.own().collect(), sheet: original, edge, before, seen, layers, stretches, usual, logos, logo };
 
-    let mut usual = 0.0;
-    let mut best: Option<(f32, usize, (f32, Option<f32>), Sheet, Vec<Ink>)> = None;
-    for depth in DEPTHS {
-        let mut cleaned = original.clone();
-        let mut painted = 0.0;
-        if depth > 0 {
-            clean(&mut cleaned, &edge.shape, &own, edge.corner, depth);
-            let pixels = cleaned.pixels.par_iter().zip(&original.pixels);
-            painted = pixels
-                .filter(|(new, old)| new != old && old[4] > 127)
-                .map(|(&[c, m, y, k, _], old)| change(&original, [old[0], old[1], old[2], old[3]], [c, m, y, k]))
-                .sum();
-        }
-        if depth == USUAL {
-            usual = painted;
-        }
-        let artwork = LEFT * (usual - painted).max(0.0)
-            + DEEPER * (painted - usual).max(0.0)
-            + (0.002 * usual + 0.01) * depth as f32;
-        // Whatever the bleed looks like, this can't be the best.
-        if best.as_ref().is_some_and(|best| artwork >= best.0) {
+    let ways = [(0, 0), (CLEAN, 0)].into_iter().chain((1..=search.furthest()).map(|skip| (0, skip)));
+    let mut found: Vec<(f32, Option<f32>, Way)> = Vec::new();
+    let mut worse = 0;
+    for (clean, skip) in ways {
+        let mut way = search.way(clean, skip);
+        // Whatever the bleed looks like, this can't be one of the best.
+        if found.len() == BEST && way.cost >= found[BEST - 1].0 {
             continue;
         }
-        let inks = if depth > 0 { edge_colours(&cleaned, &edge.shape, &edge.ring) } else { before.clone() };
-        let uneven = EDGE * edge.streaks(&cleaned, &inks);
-        let found = least(costs(&cleaned, &inks, &FIRST));
-        let cost = artwork + uneven + found.0;
-        if best.as_ref().is_none_or(|best| cost < best.0) {
-            best = Some((cost, depth, found, cleaned, inks));
+        let (cost, even) = search.least(&mut way, &FIRST, bleed);
+        found.push((cost, even, way));
+        // The others need not stay in memory.
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found.truncate(BEST);
+        // Still further in rarely gets better than twice worse.
+        worse = if skip > 0 && found[0].2.skip != skip { worse + 1 } else { 0 };
+        if worse == 2 {
+            break;
         }
     }
-    let (_, clean, found, cleaned, inks) = best?;
-    let mut best = found;
-    let next = costs(&cleaned, &inks, &[Some(LESS[0]), Some(MORE[0])]);
-    for (next, further) in next.into_iter().zip([&LESS[1..], &MORE[1..]]) {
-        if next.0 >= best.0 {
-            continue;
-        }
-        best = next;
-        for &amount in further {
-            let next = least(costs(&cleaned, &inks, &[Some(amount)]));
-            if next.0 >= best.0 {
-                break;
-            }
-            best = next;
+    for (cost, even, way) in &mut found {
+        let better = search.least(way, &THEN, bleed);
+        if better.0 < *cost {
+            (*cost, *even) = better;
         }
     }
-    Some(Fix { clean, even: best.1, ..Fix::nothing(logo) })
+    let (_, even, way) = found.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
+    Some(Fix { clean: way.clean, skip: way.skip, even, ..Fix::nothing(logo) })
 }
 
 #[cfg(test)]

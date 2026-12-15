@@ -1,0 +1,1335 @@
+//! The part of the window that sends pictures to Google's image model, Nano Banana 3: to
+//! remove a background, upscale, clean up a bad logo or make it ready for vector. Every result
+//! is a new file in the list; the original is never changed. Nothing is sent without a key,
+//! and costs are shown in kroner before and after.
+
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender},
+    },
+    time::{Duration, Instant},
+};
+
+use eframe::egui::{
+    self, Align, Button, CursorIcon, DragValue, Frame, Label, Layout, Margin, Modal, Pos2, Rect, RichText, ScrollArea,
+    Sense, Stroke, TextEdit, Ui, UiBuilder, vec2,
+};
+
+use crate::{
+    Mode,
+    ai_http::Stop,
+    ai_key,
+    ai_worker::{self, CHANGED_A_LOT, Command, Event, Setup},
+    gemini::{self, Ask, Size, Task},
+    image_file::{is_image, is_pdf},
+    look::{self, bold, choices as choose_one, look, number, tick},
+    parts::{
+        Canvas, Checkers, PASTE_HINT, View, WHOLE_SHEET, Wishes, add_buttons, file_name, good_colour, primary,
+        scroll_controls, show_in_folder, status_line, view_buttons, warning_colour,
+    },
+    picture::Picture,
+    preview::Photo,
+    settings::{Backdrop, Settings},
+    thumb::Thumb,
+};
+
+/// Where Google gives out API keys.
+const KEY_PAGE: &str = "https://aistudio.google.com/apikey";
+/// Kroner for a dollar until Norges Bank has been asked.
+const RATE: f64 = 10.0;
+/// How many pictures are kept open at once. The work PC has little memory to spare.
+const ROOM: usize = 8;
+
+#[derive(Clone, Debug, PartialEq)]
+enum State {
+    Opening,
+    Ready,
+    Unreadable(String),
+    Queued,
+    Sending(Instant),
+    /// Why, and when it is tried again.
+    Waiting(String, Instant),
+    Done,
+    Failed(String),
+    Stopped,
+}
+
+struct Item {
+    path: PathBuf,
+    /// The original, for a file that was made here.
+    of: Option<PathBuf>,
+    state: State,
+    picture: Option<Picture<Photo>>,
+    thumb: Option<Thumb>,
+    size: Option<(u32, u32)>,
+    /// The newest file made of this one.
+    made: Option<PathBuf>,
+    /// For a file that was made here: what was done, what it cost in kroner, and how much
+    /// changed, in percent.
+    task: Option<Task>,
+    cost: Option<f64>,
+    changed: Option<f32>,
+    opening: bool,
+    used: u64,
+}
+
+impl Item {
+    fn new(path: PathBuf) -> Self {
+        let state = match is_image(&path) || is_pdf(&path) {
+            true => State::Opening,
+            false => State::Unreadable("This kind of file can't be used".into()),
+        };
+        Self {
+            path,
+            of: None,
+            state,
+            picture: None,
+            thumb: None,
+            size: None,
+            made: None,
+            task: None,
+            cost: None,
+            changed: None,
+            opening: false,
+            used: 0,
+        }
+    }
+
+    fn busy(&self) -> bool {
+        matches!(self.state, State::Queued | State::Sending(_) | State::Waiting(..))
+    }
+
+    /// Can be sent now.
+    fn to_send(&self) -> bool {
+        self.of.is_none() && matches!(self.state, State::Ready | State::Failed(_) | State::Stopped)
+    }
+}
+
+/// What is shown: the original, the new file, or both with a line between them.
+#[derive(Clone, Copy, PartialEq)]
+enum Shown {
+    Before,
+    Both,
+    After,
+}
+
+/// What is chosen here, kept in its own file next to the other settings. Never the key.
+#[derive(Clone, Debug, PartialEq)]
+struct Prefs {
+    task: Task,
+    size: Size,
+    ask_each: bool,
+    /// Most kroner to spend in a day.
+    limit: f64,
+    /// Spent on this day, in kroner.
+    day: String,
+    spent: f64,
+    /// Kroner for a dollar, and the day that was found out.
+    rate: f64,
+    rate_day: String,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Self {
+            task: Task::Background,
+            size: Size::Two,
+            ask_each: true,
+            limit: 20.0,
+            day: String::new(),
+            spent: 0.0,
+            rate: RATE,
+            rate_day: String::new(),
+        }
+    }
+}
+
+/// Next to the other settings.
+fn prefs_file() -> PathBuf {
+    let folder = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default());
+    folder.join("Bleed Maker").join("ai.txt")
+}
+
+impl Prefs {
+    fn parse(text: &str) -> Self {
+        let mut me = Self::default();
+        for (key, value) in text.lines().filter_map(|line| line.split_once('=')) {
+            let number = || value.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
+            match key {
+                "task" => me.task = Task::from_key(value).unwrap_or(me.task),
+                "size" => me.size = Size::from_name(value).unwrap_or(me.size),
+                "ask each" => me.ask_each = value != "no",
+                "daily limit" => me.limit = number().unwrap_or(me.limit),
+                "day" => me.day = value.into(),
+                "spent" => me.spent = number().unwrap_or(0.0),
+                "rate" => me.rate = number().filter(|v| (2.0..50.0).contains(v)).unwrap_or(me.rate),
+                "rate day" => me.rate_day = value.into(),
+                _ => {}
+            }
+        }
+        me
+    }
+
+    fn to_text(&self) -> String {
+        let mut text = String::new();
+        let yes_no = if self.ask_each { "yes" } else { "no" };
+        let lines = [
+            ("task", self.task.key().to_string()),
+            ("size", self.size.name().into()),
+            ("ask each", yes_no.into()),
+            ("daily limit", self.limit.to_string()),
+            ("day", self.day.clone()),
+            ("spent", self.spent.to_string()),
+            ("rate", self.rate.to_string()),
+            ("rate day", self.rate_day.clone()),
+        ];
+        for (key, value) in lines {
+            let _ = writeln!(text, "{key}={value}");
+        }
+        text
+    }
+
+    fn load(file: &Path) -> Self {
+        Self::parse(&std::fs::read_to_string(file).unwrap_or_default())
+    }
+
+    fn save_to(&self, file: &Path) {
+        if let Some(folder) = file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        let _ = std::fs::write(file, self.to_text());
+    }
+
+    /// Spent today, in kroner.
+    fn today(&self) -> f64 {
+        if self.day == today() { self.spent } else { 0.0 }
+    }
+
+    fn pay(&mut self, dollars: f64) {
+        if self.day != today() {
+            (self.day, self.spent) = (today(), 0.0);
+        }
+        self.spent += dollars * self.rate;
+    }
+
+    fn estimate(&self) -> f64 {
+        gemini::estimate(self.task, self.size) * self.rate
+    }
+}
+
+/// Today's date here, as 2026-12-15.
+fn today() -> String {
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    // SAFETY: Windows fills in the whole struct.
+    let time = unsafe {
+        let mut time = std::mem::zeroed();
+        GetLocalTime(&mut time);
+        time
+    };
+    format!("{:04}-{:02}-{:02}", time.wYear, time.wMonth, time.wDay)
+}
+
+fn open_web_page(url: &str) {
+    use windows_sys::Win32::{UI::Shell::ShellExecuteW, UI::WindowsAndMessaging::SW_SHOWNORMAL};
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (open, url) = (wide("open"), wide(url));
+    // SAFETY: the strings end with a zero and live until after the call.
+    unsafe { ShellExecuteW(std::ptr::null_mut(), open.as_ptr(), url.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+}
+
+/// The screen where the key is added.
+#[derive(Default)]
+struct Guide {
+    /// What was typed or pasted. Cleared once it is saved.
+    key: String,
+    testing: bool,
+    tested: Option<Result<(), String>>,
+    problem: Option<String>,
+}
+
+pub struct AiMode {
+    /// One worker sends, the other opens pictures, so that those don't wait for Google.
+    commands: Sender<Command>,
+    events: Receiver<Event>,
+    opener: Sender<Command>,
+    opened: Receiver<Event>,
+    stop: Arc<Stop>,
+    items: Vec<Item>,
+    selected: Option<PathBuf>,
+    prefs: Prefs,
+    /// Where those are kept.
+    prefs_at: PathBuf,
+    /// The words the logo should have, if they were typed.
+    text: String,
+    /// Something to say for a moment.
+    pub message: Option<String>,
+    has_key: bool,
+    photocraft: bool,
+    guide: Guide,
+    /// The key screen, also once there is a key.
+    guide_open: bool,
+    /// Files waiting for a yes before they are sent.
+    asking: Vec<PathBuf>,
+    shown: Shown,
+    /// Where the line between before and after is, across the picture.
+    split: f32,
+    view: View,
+    clearing: bool,
+    rate_asked: bool,
+    clock: u64,
+}
+
+impl AiMode {
+    pub fn new(ctx: &egui::Context) -> Self {
+        Self::with(ctx, Setup::default(), ai_key::saved().is_some(), prefs_file())
+    }
+
+    fn with(ctx: &egui::Context, setup: Setup, has_key: bool, prefs_at: PathBuf) -> Self {
+        let stop = Arc::new(Stop::default());
+        let wake = ctx.clone();
+        let (commands, events) = ai_worker::start(setup.clone(), stop.clone(), move || wake.request_repaint());
+        let wake = ctx.clone();
+        let (opener, opened) = ai_worker::start(setup, Arc::new(Stop::default()), move || wake.request_repaint());
+        Self {
+            commands,
+            events,
+            opener,
+            opened,
+            stop,
+            items: Vec::new(),
+            selected: None,
+            prefs: Prefs::load(&prefs_at),
+            prefs_at,
+            text: String::new(),
+            message: None,
+            has_key,
+            photocraft: ai_key::photocraft_has_one(),
+            guide: Guide::default(),
+            guide_open: false,
+            asking: Vec::new(),
+            shown: Shown::Both,
+            split: 0.5,
+            view: WHOLE_SHEET,
+            clearing: false,
+            rate_asked: false,
+            clock: 0,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn selected(&self) -> Option<&Path> {
+        self.selected.as_deref()
+    }
+
+    pub fn usable(&self) -> Option<&Path> {
+        let item = self.items.iter().find(|item| Some(&item.path) == self.selected.as_ref())?;
+        (!matches!(item.state, State::Unreadable(_))).then_some(&*item.path)
+    }
+
+    pub fn add(&mut self, files: Vec<PathBuf>) {
+        self.clearing = false;
+        let mut first = None;
+        for path in files {
+            if !self.items.iter().any(|item| item.path == path) {
+                self.items.push(Item::new(path.clone()));
+            }
+            first = first.or(Some(path));
+        }
+        if let Some(path) = first {
+            self.select(path);
+        }
+    }
+
+    pub fn select(&mut self, path: PathBuf) {
+        if self.selected.as_ref() == Some(&path) {
+            return;
+        }
+        self.clock += 1;
+        let clock = self.clock;
+        let pair = self.pair_of(&path);
+        for item in &mut self.items {
+            if item.path == path || pair.as_ref() == Some(&item.path) {
+                item.used = clock;
+            } else {
+                // Only what is on screen needs the graphics card.
+                item.picture.iter_mut().for_each(Picture::leave_screen);
+            }
+        }
+        self.selected = Some(path);
+        self.view = WHOLE_SHEET;
+    }
+
+    /// Opens a file again after something was changed in it.
+    pub fn reopen(&mut self, file: &Path) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.path == file) {
+            (item.picture, item.thumb, item.opening) = (None, None, false);
+            if item.state == State::Done || matches!(item.state, State::Unreadable(_)) {
+                item.state = State::Opening;
+            }
+        }
+    }
+
+    /// The other half of what is compared: the original of a new file, or the newest file
+    /// made of an original.
+    fn pair_of(&self, path: &Path) -> Option<PathBuf> {
+        let item = self.items.iter().find(|item| item.path == path)?;
+        let other = item.of.clone().or_else(|| item.made.clone())?;
+        self.items.iter().any(|item| item.path == other).then_some(other)
+    }
+
+    fn find(&mut self, path: &Path) -> Option<&mut Item> {
+        self.items.iter_mut().find(|item| item.path == path)
+    }
+
+    fn busy(&self) -> bool {
+        self.items.iter().any(Item::busy) || !self.asking.is_empty()
+    }
+
+    fn ask(&self) -> Ask {
+        let text = if self.prefs.task == Task::Upscale { String::new() } else { self.text.trim().to_string() };
+        Ask { task: self.prefs.task, size: self.prefs.size, text, see_through: false }
+    }
+
+    // ---------------------------------------------------------------- work
+
+    /// Takes what is finished, and opens what is needed.
+    pub fn work(&mut self) {
+        while let Ok(event) = self.opened.try_recv() {
+            self.take(event);
+        }
+        while let Ok(event) = self.events.try_recv() {
+            self.take(event);
+        }
+        if self.has_key && !self.rate_asked && self.prefs.rate_day != today() {
+            self.rate_asked = true;
+            let _ = self.opener.send(Command::Rate);
+        }
+        // What is on screen first, then the rest of the list for its pictures, while there is room.
+        let wanted = self.selected.clone().into_iter().chain(self.selected.as_ref().and_then(|s| self.pair_of(s)));
+        let wanted: Vec<PathBuf> = wanted.collect();
+        let open = self.items.iter().filter(|item| item.picture.is_some() || item.opening).count();
+        let next = self.items.iter().position(|item| {
+            let needed = wanted.contains(&item.path) || item.thumb.is_none();
+            needed && item.picture.is_none() && !item.opening && !matches!(item.state, State::Unreadable(_))
+        });
+        let Some(next) = next else { return };
+        if open >= ROOM {
+            let oldest = self.items.iter_mut().filter(|item| item.picture.is_some() && !wanted.contains(&item.path));
+            if let Some(item) = oldest.min_by_key(|item| item.used) {
+                item.picture = None;
+            }
+        }
+        let item = &mut self.items[next];
+        item.opening = true;
+        let _ = self.opener.send(Command::Open(item.path.clone()));
+    }
+
+    fn take(&mut self, event: Event) {
+        match event {
+            Event::Opened(path, opened) => {
+                let Some(item) = self.find(&path) else { return };
+                item.thumb.get_or_insert_with(|| Thumb::new(&*opened.photo));
+                (item.picture, item.size, item.opening) = (Some(Picture::new(opened.photo)), Some(opened.size), false);
+                if item.state == State::Opening {
+                    item.state = State::Ready;
+                }
+            }
+            Event::Unreadable(path, why) => {
+                if let Some(item) = self.find(&path) {
+                    (item.state, item.opening) = (State::Unreadable(why), false);
+                }
+            }
+            Event::Sending(path) => {
+                if let Some(item) = self.find(&path) {
+                    item.state = State::Sending(Instant::now());
+                }
+            }
+            Event::Waiting(path, why, seconds) => {
+                if let Some(item) = self.find(&path) {
+                    item.state = State::Waiting(why, Instant::now() + Duration::from_secs(seconds));
+                }
+            }
+            Event::Done(path, made) => {
+                self.prefs.pay(made.cost);
+                self.prefs.save_to(&self.prefs_at);
+                let kr = made.cost * self.prefs.rate;
+                let task = self.prefs.task;
+                self.items.retain(|item| item.path != made.file);
+                let Some(at) = self.items.iter().position(|item| item.path == path) else { return };
+                let original = &mut self.items[at];
+                (original.state, original.made) = (State::Done, Some(made.file.clone()));
+                let mut new = Item::new(made.file.clone());
+                new.of = Some(path);
+                new.state = State::Ready;
+                new.thumb = Some(Thumb::new(&*made.opened.photo));
+                new.picture = Some(Picture::new(made.opened.photo));
+                new.size = Some(made.opened.size);
+                (new.task, new.cost, new.changed) = (Some(task), Some(kr), Some(made.changed));
+                // Below its original, after those made of it before.
+                let after = self.items.iter().rposition(|item| item.of.as_ref() == new.of.as_ref()).unwrap_or(at);
+                self.items.insert((after + 1).min(self.items.len()), new);
+                if made.changed > CHANGED_A_LOT {
+                    self.message = Some("The AI changed this one a lot. Check the shapes and letters".into());
+                }
+                // Shown at once, if nothing else was looked at meanwhile.
+                if self.selected.as_ref() == self.items.get(at).map(|item| &item.path) {
+                    self.select(made.file);
+                    self.shown = Shown::Both;
+                }
+            }
+            Event::Failed(path, why, cost) => {
+                if cost > 0.0 {
+                    self.prefs.pay(cost);
+                    self.prefs.save_to(&self.prefs_at);
+                }
+                if let Some(item) = self.find(&path) {
+                    item.state = State::Failed(why);
+                }
+            }
+            Event::Stopped(path) => {
+                if let Some(item) = self.find(&path) {
+                    item.state = State::Stopped;
+                }
+            }
+            Event::Rate(rate) => {
+                (self.prefs.rate, self.prefs.rate_day) = (rate, today());
+                self.prefs.save_to(&self.prefs_at);
+            }
+            Event::KeyTested(result) => (self.guide.testing, self.guide.tested) = (false, Some(result)),
+        }
+    }
+
+    /// Sends these, after asking if that was chosen.
+    fn send(&mut self, paths: Vec<PathBuf>) {
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|path| self.items.iter().any(|i| i.path == *path && i.to_send())).collect();
+        if self.prefs.ask_each {
+            self.asking.extend(paths);
+        } else {
+            paths.into_iter().for_each(|path| self.queue(path));
+        }
+    }
+
+    fn queue(&mut self, path: PathBuf) {
+        let waiting = self.items.iter().filter(|item| item.busy()).count() as f64;
+        let estimate = self.prefs.estimate();
+        if self.prefs.today() + (waiting + 1.0) * estimate > self.prefs.limit + 0.001 {
+            let limit = gemini::kroner(self.prefs.limit);
+            self.message = Some(format!("Today's limit of {limit} is reached. Change it on the right to send more"));
+            self.asking.clear();
+            return;
+        }
+        let ask = self.ask();
+        let round = self.stop.round();
+        if let Some(item) = self.find(&path) {
+            item.state = State::Queued;
+            let _ = self.commands.send(Command::Run { file: path, ask, round });
+        }
+    }
+
+    /// Stops what is being sent, and what waits to be.
+    fn stop_all(&mut self) {
+        self.stop.stop();
+        self.asking.clear();
+        for item in self.items.iter_mut().filter(|item| item.busy()) {
+            item.state = State::Stopped;
+        }
+        self.message = Some("Stopped. If Google had already finished, it may still be charged".into());
+    }
+
+    // ---------------------------------------------------------------- screens
+
+    /// Everything below the header. Gives what the rest of the program should do.
+    pub fn show(&mut self, ui: &mut Ui, settings: &Settings, checkers: &mut Checkers, side: f32) -> Wishes {
+        let look = look(ui);
+        let board = Frame::new().fill(look.board);
+        let mut wishes = Wishes::default();
+        if !self.has_key || self.guide_open {
+            egui::CentralPanel::default().frame(board).show(ui, |ui| self.guide(ui));
+            return wishes;
+        }
+        if self.items.is_empty() {
+            egui::CentralPanel::default().frame(board).show(ui, |ui| self.welcome(ui, &mut wishes));
+            return wishes;
+        }
+        let panel = Frame::new().fill(look.panel).inner_margin(Margin::symmetric(16, 14));
+        egui::Panel::left("ai files").resizable(false).exact_size(side).frame(panel).show(ui, |ui| {
+            wishes = self.side(ui, settings.backdrop);
+        });
+        egui::Panel::right("ai controls").resizable(false).exact_size(290.0).frame(panel).show(ui, |ui| self.controls(ui));
+        egui::CentralPanel::default().frame(board).show(ui, |ui| self.preview(ui, settings, checkers));
+        self.ask_to_send(ui);
+        wishes
+    }
+
+    /// For the right of the header, from right to left, and its middle.
+    pub fn header(&mut self, right: &mut Ui, whole: &mut Ui, backdrop: &mut Backdrop) {
+        if !self.has_key || self.guide_open {
+            return;
+        }
+        let size = self.sheet_size();
+        view_buttons(right, &mut self.view, size);
+        look::backdrop_controls(right, backdrop);
+        if right.button("API key").on_hover_text("Change or forget the Google API key").clicked() {
+            (self.guide_open, self.guide) = (true, Guide::default());
+        }
+        let both = self.selected.as_ref().and_then(|s| self.pair_of(s)).is_some();
+        if both {
+            let all = [
+                (Shown::Before, "Before", "The original. Or hold B".to_string()),
+                (Shown::Both, "Side by side", "Drag the line to compare".to_string()),
+                (Shown::After, "After", "What the AI made".to_string()),
+            ];
+            choose_one(whole, &mut self.shown, &all);
+        }
+    }
+
+    fn welcome(&mut self, ui: &mut Ui, wishes: &mut Wishes) {
+        let look = look(ui);
+        let space = ui.max_rect();
+        let sheet = Rect::from_center_size(space.center(), vec2(560.0, 400.0).min(space.size() - vec2(100.0, 100.0)));
+        let sheet = Rect::from_min_max(sheet.min.round(), sheet.max.round());
+        ui.painter().rect_filled(sheet, 0.0, look.panel);
+        look::crop_marks(ui.painter(), sheet, look.marks);
+        ui.scope_builder(UiBuilder::new().max_rect(sheet.shrink(30.0)).layout(Layout::top_down(Align::Center)), |ui| {
+            ui.add_space((sheet.height() - 300.0).max(0.0) / 2.0);
+            ui.label(bold("Drop your images here", 22.0));
+            ui.add_space(2.0);
+            let about = "Logos to remove the background of, upscale, clean up or make ready for vector, with Google's image AI.";
+            ui.add(Label::new(RichText::new(about).weak()).wrap());
+            ui.add_space(18.0);
+            wishes.choose = ui.add(primary(ui, "Choose files").min_size(vec2(180.0, 42.0))).clicked();
+            ui.add_space(2.0);
+            wishes.paste = ui.add(Button::new("Paste").min_size(vec2(180.0, 34.0))).on_hover_text(PASTE_HINT).clicked();
+            ui.add_space(14.0);
+            let spent = gemini::kroner(self.prefs.today());
+            ui.label(RichText::new(format!("Spent today: {spent} of {}", gemini::kroner(self.prefs.limit))).weak());
+            if ui.add(Button::new("API key").frame(false)).clicked() {
+                (self.guide_open, self.guide) = (true, Guide::default());
+            }
+        });
+    }
+
+    /// How to get a key, what is sent, and where the key is kept.
+    fn guide(&mut self, ui: &mut Ui) {
+        let look = look(ui);
+        let space = ui.max_rect();
+        let wide = 620.0f32.min(space.width() - 60.0);
+        ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(30.0);
+            let left = ((space.width() - wide) / 2.0).max(10.0);
+            ui.horizontal(|ui| {
+                ui.add_space(left);
+                let frame = Frame::new().fill(look.panel).stroke(Stroke::new(1.0, look.line)).inner_margin(Margin::same(28));
+                let card = frame.show(ui, |ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(wide - 56.0);
+                        self.guide_inside(ui);
+                    });
+                });
+                look::crop_marks(ui.painter(), card.response.rect, look.marks);
+            });
+            ui.add_space(40.0);
+        });
+    }
+
+    fn guide_inside(&mut self, ui: &mut Ui) {
+        let before = self.prefs.clone();
+        let look = look(ui);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        let title = if self.has_key { "Your Google API key" } else { "Connect to Google's image AI" };
+        ui.label(bold(title, 22.0));
+        let about = "AI clean-up uses Nano Banana 3, Google's image model. You need your own API key from Google. \
+                     Getting one takes about five minutes, once.";
+        ui.add(Label::new(RichText::new(about).weak()).wrap());
+        ui.add_space(4.0);
+
+        // What is sent, said plainly.
+        let notice = Frame::new().fill(look.chosen).inner_margin(Margin { left: 14, right: 12, top: 10, bottom: 10 });
+        let shown = notice.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(bold("What is sent to Google", 13.5));
+            let text = "Each image you choose to send goes to Google's servers in the USA, and nothing else does. \
+                        Bleed Maker asks Google not to keep it. On a paid key, Google says it doesn't use your \
+                        images to improve its products. Only send artwork the customer is happy for you to send. \
+                        What comes back has Google's invisible SynthID watermark.";
+            ui.add(Label::new(text).wrap());
+        });
+        let edge = Rect::from_min_size(shown.response.rect.min, vec2(3.0, shown.response.rect.height()));
+        ui.painter().rect_filled(edge, 0.0, look.accent);
+        ui.add_space(6.0);
+
+        if !self.has_key {
+            let step = |ui: &mut Ui, number: &str, text: &str| {
+                ui.horizontal_top(|ui| {
+                    let (place, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                    ui.painter().circle_filled(place.center(), 11.0, look.accent);
+                    let font = egui::FontId::proportional(13.0);
+                    ui.painter().text(place.center(), egui::Align2::CENTER_CENTER, number, font, look.on_accent);
+                    ui.add(Label::new(text).wrap());
+                });
+            };
+            step(ui, "1", "Open Google AI Studio and sign in with a Google account.");
+            ui.horizontal(|ui| {
+                ui.add_space(32.0);
+                if ui.button("Open Google AI Studio").on_hover_text(KEY_PAGE).clicked() {
+                    open_web_page(KEY_PAGE);
+                }
+            });
+            step(ui, "2", "Press Create API key. Choose a project, or let it make a new one.");
+            step(
+                ui,
+                "3",
+                "Set up billing for that project. Nano Banana 3 has no free use, and Google asks you to pay at least \
+                 $5 (about 50 kr) in advance. Removing a background at 2K costs about 0,61 kr.",
+            );
+            step(ui, "4", "Copy the key, and paste it here.");
+        } else {
+            ui.label("A key is saved. To use another one, paste it here.");
+        }
+
+        ui.horizontal(|ui| {
+            ui.add_space(if self.has_key { 0.0 } else { 32.0 });
+            let field = TextEdit::singleline(&mut self.guide.key).password(true).hint_text("Paste your API key").desired_width(300.0);
+            let field = ui.add(field);
+            field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, "API key"));
+            if field.changed() {
+                (self.guide.tested, self.guide.problem) = (None, None);
+            }
+            if ui.button("Paste").clicked()
+                && let Ok(text) = arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text())
+            {
+                self.guide.key = text.trim().to_string();
+                (self.guide.tested, self.guide.problem) = (None, None);
+            }
+        });
+        if self.photocraft && !self.has_key {
+            ui.horizontal(|ui| {
+                ui.add_space(32.0);
+                let button = ui.button("Use the key PhotoCraft has").on_hover_text("PhotoCraft already has a key on this PC. Bleed Maker keeps its own copy");
+                if button.clicked() {
+                    match ai_key::copy_from_photocraft() {
+                        Ok(()) => (self.has_key, self.guide_open, self.guide) = (true, false, Guide::default()),
+                        Err(why) => self.guide.problem = Some(why),
+                    }
+                }
+            });
+        }
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            tick(ui, &mut self.prefs.ask_each, "Ask before each file is sent");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Stop at");
+            let field = ui.add(DragValue::new(&mut self.prefs.limit).range(0.0..=1000.0).speed(1.0).max_decimals(0).suffix(" kr"));
+            field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, "Daily limit in kroner"));
+            ui.label("a day");
+        });
+
+        let typed = self.guide.key.trim().to_string();
+        let key = if typed.is_empty() { ai_key::saved().unwrap_or_default() } else { typed.clone() };
+        match (&self.guide.tested, &self.guide.problem) {
+            (_, Some(why)) | (Some(Err(why)), _) => {
+                ui.colored_label(warning_colour(ui), why);
+            }
+            (Some(Ok(())), _) => {
+                ui.colored_label(good_colour(ui), "The key works");
+            }
+            _ => {}
+        }
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let can_test = ai_key::is_valid(&key) && !self.guide.testing;
+            let test = ui.add_enabled(can_test, Button::new(if self.guide.testing { "Testing…" } else { "Test key" }));
+            if test.on_hover_text("Asks Google whether the key works. This costs nothing").clicked() {
+                (self.guide.testing, self.guide.tested) = (true, None);
+                let _ = self.opener.send(Command::TestKey(key.clone()));
+            }
+            if self.has_key {
+                if ui.button("Forget key").on_hover_text("Deletes Bleed Maker's copy from Windows Credential Manager").clicked() {
+                    ai_key::forget();
+                    (self.has_key, self.guide) = (false, Guide::default());
+                }
+                if ui.button("Close").clicked() {
+                    (self.guide_open, self.guide) = (false, Guide::default());
+                }
+            }
+            let save = ui.add_enabled(!typed.is_empty(), primary(ui, "Save key").min_size(vec2(110.0, 0.0)));
+            if save.clicked() {
+                match ai_key::save(&typed) {
+                    Ok(()) => (self.has_key, self.guide_open, self.guide) = (true, false, Guide::default()),
+                    Err(why) => self.guide.problem = Some(why),
+                }
+            }
+        });
+        ui.add_space(2.0);
+        let kept = "The key is kept in Windows Credential Manager, on this PC only. It is never put in the settings file.";
+        ui.add(Label::new(RichText::new(kept).small().weak()).wrap());
+        if self.guide.testing {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        if self.prefs != before {
+            self.prefs.save_to(&self.prefs_at);
+        }
+    }
+
+    /// The files, with what is happening to each.
+    fn side(&mut self, ui: &mut Ui, backdrop: Backdrop) -> Wishes {
+        let [choose, paste] = add_buttons(ui);
+        let mut wishes = Wishes { choose, paste, ..Wishes::default() };
+        let done = self.items.iter().filter(|item| item.of.is_some()).count();
+        let originals = self.items.len() - done;
+        ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), Layout::left_to_right(Align::Center), |ui| {
+            let count = match (originals, done) {
+                (1, 0) => "1 image".to_string(),
+                (n, 0) => format!("{n} images"),
+                (n, d) => format!("{n} {} · {d} new", if n == 1 { "image" } else { "images" }),
+            };
+            ui.label(RichText::new(if self.clearing { format!("Clear {count}?") } else { count }).weak());
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.clearing {
+                    if ui.button("Cancel").clicked() {
+                        self.clearing = false;
+                    }
+                    if ui.add(primary(ui, "Yes, clear")).clicked() {
+                        (self.items, self.selected, self.clearing) = (Vec::new(), None, false);
+                    }
+                } else {
+                    ui.visuals_mut().widgets.inactive.fg_stroke.color = look(ui).soft;
+                    let button = ui.add_enabled(!self.busy(), Button::new("Clear files").frame(false));
+                    let about = "Empties this list. Nothing is deleted from your computer";
+                    self.clearing = button.on_hover_text(about).clicked();
+                }
+            });
+        });
+
+        let room = (ui.available_height() - 44.0).max(60.0);
+        let (mut picked, mut menu) = (None, None);
+        ScrollArea::vertical().max_height(room).auto_shrink([false, false]).show(ui, |ui| {
+            for item in &self.items {
+                let chosen = self.selected.as_ref() == Some(&item.path);
+                let row = row(ui, item, chosen, backdrop);
+                if row.clicked() {
+                    picked = Some(item.path.clone());
+                }
+                row.context_menu(|ui| menu = file_menu(ui, item, self.busy()).or(menu.take()));
+            }
+        });
+        if let Some(path) = picked {
+            self.select(path);
+        }
+        match menu {
+            Some(Menu::Send(path)) => self.send(vec![path]),
+            Some(Menu::Remove(path)) => {
+                self.items.retain(|item| item.path != path);
+                if self.selected.as_ref() == Some(&path) {
+                    self.selected = self.items.first().map(|item| item.path.clone());
+                }
+            }
+            Some(Menu::Move(path, mode)) => wishes.moved = Some((vec![path], mode)),
+            Some(Menu::Show(path)) => show_in_folder(&path),
+            None => {}
+        }
+        ui.add_space(6.0);
+        let hint = "Right-click a new file to use it in Add bleed or Image to vector.";
+        ui.add(Label::new(RichText::new(hint).small().weak()).wrap());
+        wishes
+    }
+
+    /// What to do, how large, and what it costs.
+    fn controls(&mut self, ui: &mut Ui) {
+        let busy = self.busy();
+        let before = self.prefs.clone();
+        let rate = self.prefs.rate;
+        let bottom = 176.0;
+        let top = ui.available_rect_before_wrap();
+        let upper = Rect::from_min_max(top.min, egui::pos2(top.max.x, (top.max.y - bottom).max(top.min.y + 60.0)));
+        ui.scope_builder(UiBuilder::new().max_rect(upper), |ui| {
+            scroll_controls(ui, |ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    ui.label(RichText::new("What to do").small().weak());
+                    for task in Task::ALL {
+                        if task_button(ui, task, self.prefs.task == task).clicked() {
+                            self.prefs.task = task;
+                        }
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("Size of the result").small().weak());
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for size in Size::ALL {
+                            let cost = gemini::kroner(gemini::estimate(self.prefs.task, size) * rate);
+                            let cm = f64::from(size.pixels()) / 300.0 * 2.54;
+                            let about = format!("About {cost} each. {} px on the long side, {cm:.0} cm at 300 dpi", size.pixels());
+                            if look::choice(ui, size.name(), self.prefs.size == size).on_hover_text(about).clicked() {
+                                self.prefs.size = size;
+                            }
+                        }
+                    });
+                    if self.prefs.task != Task::Upscale {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("The text should read (optional)").small().weak());
+                        let field = TextEdit::singleline(&mut self.text).hint_text("Leave empty if there is no text").desired_width(f32::INFINITY);
+                        ui.add(field).on_hover_text("Helps the AI spell blurry letters right");
+                    }
+                    ui.add_space(8.0);
+                    tick(ui, &mut self.prefs.ask_each, "Ask before each file is sent");
+                    ui.horizontal(|ui| {
+                        ui.label("Stop at");
+                        ui.add(DragValue::new(&mut self.prefs.limit).range(0.0..=1000.0).speed(1.0).max_decimals(0).suffix(" kr"));
+                        ui.label("a day");
+                    });
+                    if self.prefs.task == Task::Flat {
+                        ui.add_space(4.0);
+                        let text = "Best for simple, flat logos. Painted artwork with glows gets restyled";
+                        ui.add(Label::new(RichText::new(text).small().color(warning_colour(ui))).wrap());
+                    }
+                });
+            });
+        });
+
+        // At the bottom: what it costs, and the button.
+        let lower = Rect::from_min_max(egui::pos2(top.min.x, top.max.y - bottom + 8.0), top.max);
+        ui.scope_builder(UiBuilder::new().max_rect(lower), |ui| {
+            look::divider(ui);
+            ui.add_space(6.0);
+            let count = self.items.iter().filter(|item| item.to_send()).count();
+            let each = self.prefs.estimate();
+            let line = |ui: &mut Ui, name: &str, value: String, strong: bool| {
+                ui.horizontal(|ui| {
+                    ui.label(if strong { RichText::new(name) } else { RichText::new(name).weak() });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.label(number(value)));
+                });
+            };
+            line(ui, "Per image", format!("about {}", gemini::kroner(each)), false);
+            line(ui, "Today", format!("{} of {}", gemini::kroner(self.prefs.today()), gemini::kroner(self.prefs.limit)), false);
+            let images = if count == 1 { "1 image".to_string() } else { format!("{count} images") };
+            line(ui, &images, format!("about {}", gemini::kroner(each * count as f64)), true);
+            ui.add_space(4.0);
+            let size = vec2(ui.available_width(), 34.0);
+            if busy {
+                let sending = self.items.iter().filter(|item| item.busy()).count();
+                let text = format!("Stop ({sending} left)");
+                if ui.add(Button::new(text).min_size(size)).on_hover_text("Stops what is being sent").clicked() {
+                    self.stop_all();
+                }
+            } else {
+                let text = match count {
+                    0 => "Nothing to send".to_string(),
+                    1 => "Send 1 to Google".to_string(),
+                    n => format!("Send {n} to Google"),
+                };
+                let button = ui.add_enabled(count > 0, primary(ui, &text).min_size(size));
+                let button = button.on_disabled_hover_text("Every image has been sent. Right-click one to send it again");
+                if button.clicked() {
+                    let paths = self.items.iter().filter(|item| item.to_send()).map(|item| item.path.clone()).collect();
+                    self.send(paths);
+                }
+            }
+            ui.add(Label::new(RichText::new("Hold B to see the original. The original is never changed.").small().weak()).wrap());
+        });
+        if self.prefs != before {
+            self.prefs.save_to(&self.prefs_at);
+        }
+    }
+
+    /// The size of what is shown: the new file if there is one, else the original.
+    fn sheet_size(&self) -> Option<egui::Vec2> {
+        let selected = self.selected.as_ref()?;
+        let item = self.items.iter().find(|item| &item.path == selected)?;
+        let after = if item.of.is_some() { Some(item) } else { item.made.as_ref().and_then(|m| self.items.iter().find(|i| &i.path == m)) };
+        let (w, h) = after.or(Some(item))?.size?;
+        Some(vec2(w as f32, h as f32))
+    }
+
+    fn preview(&mut self, ui: &mut Ui, settings: &Settings, checkers: &mut Checkers) {
+        let (canvas, below) = Canvas::board(ui);
+        let Some(selected) = self.selected.clone() else {
+            status_line(ui, below, |_| {});
+            return canvas.say(ui, "Choose a file on the left");
+        };
+        let pair = self.pair_of(&selected);
+        let at = |path: &Path| self.items.iter().position(|item| item.path == path);
+        let Some(me) = at(&selected) else { return };
+        let (before, after) = match (&self.items[me].of, pair.as_deref().and_then(at)) {
+            (Some(_), Some(original)) => (Some(original), Some(me)),
+            (None, Some(made)) => (Some(me), Some(made)),
+            _ => (Some(me), None),
+        };
+        let held = canvas.held(ui, settings.before);
+        let shown = match () {
+            () if after.is_none() || held => Shown::Before,
+            () => self.shown,
+        };
+        let say = self.status(ui, me, before, after, shown);
+        status_line(ui, below, |ui| {
+            for (text, colour) in say {
+                let text = RichText::new(text);
+                ui.add(Label::new(match colour {
+                    Some(colour) => text.color(colour),
+                    None => text.weak(),
+                }).truncate());
+            }
+        });
+
+        let shown_item = if shown == Shown::Before { before } else { after };
+        let sheet_item = after.or(before);
+        let Some(sheet) = sheet_item.and_then(|i| self.items[i].size).map(|(w, h)| vec2(w as f32, h as f32)) else {
+            return canvas.say(ui, if matches!(self.items[me].state, State::Unreadable(_)) { "This file can't be opened" } else { "Opening…" });
+        };
+        let spot = canvas.look(ui, &mut self.view, sheet, 64.0, true);
+        canvas.marks(ui, spot, Rect::from_min_size(Pos2::ZERO, sheet), "");
+        let painter = canvas.painter(ui, checkers, sheet, spot);
+        let scale = ui.ctx().pixels_per_point();
+        // Each picture fills the whole sheet, at its own scale.
+        let draw = |item: &mut Item, painter: &egui::Painter| {
+            let (Some(picture), Some((w, _))) = (&mut item.picture, item.size) else { return };
+            let times = sheet.x / w as f32;
+            picture.draw(painter, spot.centre, spot.middle / times, spot.zoom * times);
+        };
+        if shown == Shown::Both
+            && let (Some(b), Some(a)) = (before, after)
+        {
+            let line = spot.in_window(vec2(self.split * sheet.x, 0.0), scale).x;
+            let clip = painter.clip_rect();
+            let left = Rect::from_min_max(clip.min, egui::pos2(line.clamp(clip.min.x, clip.max.x), clip.max.y));
+            let right = Rect::from_min_max(egui::pos2(line.clamp(clip.min.x, clip.max.x), clip.min.y), clip.max);
+            draw(&mut self.items[b], &painter.with_clip_rect(left));
+            draw(&mut self.items[a], &painter.with_clip_rect(right));
+            // The line, with a handle to drag it by.
+            let look = look(ui);
+            let space = canvas.space;
+            let grip = Rect::from_center_size(egui::pos2(line, space.center().y), vec2(14.0, space.height()));
+            let handle = ui.interact(grip.intersect(space), ui.scope_id().with("ai split"), Sense::drag());
+            if handle.dragged()
+                && let Some(pointer) = handle.interact_pointer_pos()
+            {
+                self.split = (spot.on_sheet(pointer, scale).x / sheet.x).clamp(0.0, 1.0);
+            }
+            if line > space.left() && line < space.right() {
+                ui.painter().with_clip_rect(space).vline(line, space.y_range(), Stroke::new(2.0, look.accent));
+                let knob = Rect::from_center_size(egui::pos2(line, space.center().y), vec2(20.0, 26.0));
+                ui.painter().rect_filled(knob, 2.0, look.accent);
+                let ink = Stroke::new(1.6, look.on_accent);
+                let c = knob.center();
+                for side in [-1.0f32, 1.0] {
+                    let points = [c + vec2(side * 3.0, -5.0), c + vec2(side * 6.0, 0.0), c + vec2(side * 3.0, 5.0)];
+                    ui.painter().add(egui::Shape::line(points.to_vec(), ink));
+                }
+            }
+            handle.on_hover_cursor(CursorIcon::ResizeHorizontal);
+            canvas.show_cursor(CursorIcon::Grab);
+        } else if let Some(i) = shown_item {
+            draw(&mut self.items[i], &painter);
+            canvas.show_cursor(CursorIcon::Grab);
+        }
+        if self.items.iter().any(|item| matches!(item.state, State::Sending(_) | State::Waiting(..))) {
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// The line below the picture: what is shown, and what the AI did.
+    fn status(&self, ui: &Ui, me: usize, before: Option<usize>, after: Option<usize>, shown: Shown) -> Vec<(String, Option<egui::Color32>)> {
+        let size = |i: Option<usize>| i.and_then(|i| self.items[i].size).map(|(w, h)| format!("{w} × {h} px"));
+        let mut say = Vec::new();
+        let item = &self.items[me];
+        if let State::Failed(why) | State::Unreadable(why) = &item.state {
+            say.push((why.clone(), Some(warning_colour(ui))));
+            return say;
+        }
+        match (shown, after) {
+            (Shown::Before, _) | (_, None) => say.push((format!("Before · {}", size(before).unwrap_or_default()), None)),
+            (Shown::After, Some(a)) => say.push((format!("After · {}", size(Some(a)).unwrap_or_default()), None)),
+            (Shown::Both, Some(a)) => {
+                say.push((format!("Before {} · After {}", size(before).unwrap_or_default(), size(Some(a)).unwrap_or_default()), None));
+            }
+        }
+        if let Some(a) = after {
+            let made = &self.items[a];
+            if let (Some(task), Some(kr)) = (made.task, made.cost) {
+                say.push((format!("{} · {}", task.name(), gemini::kroner(kr)), None));
+            }
+            if let Some(changed) = made.changed {
+                let text = match changed > CHANGED_A_LOT {
+                    true => (format!("Changed a lot ({changed:.0} %): check the shapes and letters"), Some(warning_colour(ui))),
+                    false => (format!("Shape check: {:.0} % the same as the original", 100.0 - changed), Some(good_colour(ui))),
+                };
+                say.push(text);
+            }
+        }
+        say
+    }
+
+    /// Asks before a file is sent, if that was chosen.
+    fn ask_to_send(&mut self, ui: &Ui) {
+        let Some(first) = self.asking.first().cloned() else { return };
+        let look = look(ui);
+        let frame = Frame::new().fill(look.header).stroke(Stroke::new(1.0, look.edge)).inner_margin(Margin::same(20));
+        let count = self.asking.len();
+        let each = gemini::kroner(self.prefs.estimate());
+        let what = format!("{} · {} · about {each}", self.prefs.task.name(), self.prefs.size.name());
+        let thumb = self.items.iter().find(|item| item.path == first).and_then(|item| item.thumb.as_ref());
+        let mut answer = None;
+        let shown = Modal::new(egui::Id::unique("ai ask to send")).frame(frame).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.label(bold("Send this image to Google?", 16.0));
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let (place, _) = ui.allocate_exact_size(vec2(64.0, 48.0), Sense::hover());
+                if let Some(thumb) = thumb {
+                    let size = thumb.size() * (place.width() / thumb.size().x).min(place.height() / thumb.size().y);
+                    let place = Rect::from_center_size(place.center(), size);
+                    let whole = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+                    ui.painter().image(thumb.texture(ui.ctx()).id(), place, whole, egui::Color32::WHITE);
+                }
+                ui.vertical(|ui| {
+                    ui.add(Label::new(file_name(&first)).truncate());
+                    ui.label(RichText::new(what).small().weak());
+                });
+            });
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(primary(ui, "Send").min_size(vec2(80.0, 0.0))).clicked() {
+                    answer = Some(1);
+                }
+                if count > 1 && ui.button(format!("Send all {count}")).clicked() {
+                    answer = Some(count);
+                }
+                if ui.button("Don't send").clicked() {
+                    answer = Some(0);
+                }
+            });
+        });
+        if shown.should_close() && answer.is_none() {
+            // Escape or a click outside sends none of them.
+            self.asking.clear();
+            return;
+        }
+        match answer {
+            Some(0) => {
+                self.asking.remove(0);
+            }
+            Some(n) => {
+                let these: Vec<PathBuf> = self.asking.drain(..n.min(count)).collect();
+                these.into_iter().for_each(|path| self.queue(path));
+            }
+            None => {}
+        }
+    }
+}
+
+// ----------------------------------------------------------------- list parts
+
+enum Menu {
+    Send(PathBuf),
+    Remove(PathBuf),
+    Move(PathBuf, Mode),
+    Show(PathBuf),
+}
+
+fn file_menu(ui: &mut Ui, item: &Item, busy: bool) -> Option<Menu> {
+    ui.set_min_width(200.0);
+    let mut picked = None;
+    let usable = !matches!(item.state, State::Unreadable(_) | State::Opening);
+    if item.of.is_none() {
+        let text = if item.state == State::Done { "Send again to Google" } else { "Send only this to Google" };
+        if ui.add_enabled(usable && !item.busy(), Button::new(text)).clicked() {
+            picked = Some(Menu::Send(item.path.clone()));
+        }
+    }
+    if ui.button("Show in folder").clicked() {
+        picked = Some(Menu::Show(item.path.clone()));
+    }
+    ui.separator();
+    for (mode, name) in Mode::ALL.into_iter().filter(|(mode, _)| *mode != Mode::Ai) {
+        if ui.add_enabled(usable, Button::new(format!("Use in {name}"))).clicked() {
+            picked = Some(Menu::Move(item.path.clone(), mode));
+        }
+    }
+    ui.separator();
+    if ui.add_enabled(!item.busy() || !busy, Button::new("Remove from the list")).clicked() {
+        picked = Some(Menu::Remove(item.path.clone()));
+    }
+    if picked.is_some() {
+        ui.close();
+    }
+    picked
+}
+
+/// How long a request usually takes, in seconds.
+fn usual_time(size: Option<(u32, u32)>) -> f32 {
+    match size.map_or(0, |(w, h)| w.max(h)) {
+        0..=2400 => 25.0,
+        _ => 40.0,
+    }
+}
+
+fn minutes(seconds: u64) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+/// What is happening to a file, and in what colour.
+fn state_text(ui: &Ui, item: &Item) -> (String, Option<egui::Color32>) {
+    match &item.state {
+        State::Opening => ("Opening…".into(), None),
+        State::Ready if item.of.is_some() => {
+            let size = item.size.map(|(w, h)| format!(" · {w} × {h}")).unwrap_or_default();
+            let cost = item.cost.map(|kr| format!(" · {}", gemini::kroner(kr))).unwrap_or_default();
+            (format!("New file{size}{cost}"), None)
+        }
+        State::Ready => ("Ready to send".into(), None),
+        State::Unreadable(why) | State::Failed(why) => (why.clone(), Some(warning_colour(ui))),
+        State::Queued => ("Waiting to be sent".into(), None),
+        State::Sending(since) => (format!("Sending to Google… {}", minutes(since.elapsed().as_secs())), None),
+        State::Waiting(why, until) => {
+            let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
+            (format!("{} in {left} s", why.trim_end_matches('.')), None)
+        }
+        State::Done => ("Done. The new file is below".into(), Some(good_colour(ui))),
+        State::Stopped => ("Stopped, not sent".into(), None),
+    }
+}
+
+/// Room for the picture of a file, and where the text beside it starts.
+const THUMB: egui::Vec2 = vec2(48.0, 40.0);
+const TEXT: f32 = 62.0;
+/// How far a new file is indented under its original.
+const INDENT: f32 = 14.0;
+
+fn row(ui: &mut Ui, item: &Item, chosen: bool, backdrop: Backdrop) -> egui::Response {
+    let look = look(ui);
+    let fill = if chosen { ui.visuals().faint_bg_color } else { egui::Color32::TRANSPARENT };
+    let indent = if item.of.is_some() { INDENT } else { 0.0 };
+    let margin = Margin { left: (TEXT + indent) as i8, right: 8, top: 8, bottom: 9 };
+    let frame = Frame::new().fill(fill).corner_radius(2).inner_margin(margin);
+    let (text, colour) = state_text(ui, item);
+    let shown = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.horizontal(|ui| {
+            if item.of.is_some() {
+                let tag = RichText::new(" NEW ").small().color(look.on_accent).background_color(look.accent);
+                ui.add(Label::new(tag).selectable(false));
+            }
+            ui.add(Label::new(file_name(&item.path)).truncate().selectable(false));
+        });
+        let text = RichText::new(text).small();
+        let text = match colour {
+            Some(colour) => text.color(colour),
+            None => text.weak(),
+        };
+        ui.add(Label::new(text).wrap().selectable(false));
+    });
+    let place = shown.response.rect;
+    // The picture on the left.
+    let room = Rect::from_center_size(place.left_top() + vec2(6.0 + indent + THUMB.x / 2.0, 26.0), THUMB);
+    let size = match &item.thumb {
+        Some(thumb) => thumb.size() * (room.width() / thumb.size().x).min(room.height() / thumb.size().y),
+        None => vec2(40.0, 28.0),
+    };
+    let picture = Rect::from_center_size(room.center(), size);
+    if let Some(thumb) = &item.thumb {
+        ui.painter().rect_filled(picture, 0.0, look::flat_backdrop(backdrop));
+        let whole = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+        ui.painter().image(thumb.texture(ui.ctx()).id(), picture, whole, egui::Color32::WHITE);
+    }
+    let line = Stroke::new(1.0, if chosen { look.accent } else { look.edge });
+    ui.painter().rect_stroke(picture, 0.0, line, egui::StrokeKind::Outside);
+    // A bar along the bottom while it is on its way.
+    if let State::Sending(since) = item.state {
+        let part = 1.0 - (-1.8 * since.elapsed().as_secs_f32() / usual_time(item.size)).exp();
+        let bar = Rect::from_min_max(egui::pos2(place.left() + TEXT, place.bottom() - 5.0), egui::pos2(place.right() - 8.0, place.bottom() - 3.0));
+        let mut done = bar;
+        done.set_width(bar.width() * part.min(0.95));
+        ui.painter().rect_filled(bar, 0.0, look.edge);
+        ui.painter().rect_filled(done, 0.0, look.accent);
+        ui.ctx().request_repaint_after(Duration::from_millis(100));
+    }
+    if matches!(item.state, State::Waiting(..)) {
+        ui.ctx().request_repaint_after(Duration::from_millis(250));
+    }
+    let row = shown.response.interact(Sense::click()).on_hover_text(item.path.display().to_string());
+    row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, chosen, file_name(&item.path)));
+    row
+}
+
+/// One of the things to do: its name, and below it what it gives.
+fn task_button(ui: &mut Ui, task: Task, chosen: bool) -> egui::Response {
+    let look = look(ui);
+    let mut job = egui::text::LayoutJob::default();
+    let ink = ui.visuals().text_color();
+    job.append(task.name(), 0.0, egui::TextFormat::simple(egui::FontId::proportional(13.5), ink));
+    let soft = if chosen { ink.gamma_multiply(0.8) } else { look.soft };
+    job.append(&format!("\n{}", task.about()), 0.0, egui::TextFormat::simple(egui::FontId::proportional(11.5), soft));
+    ui.scope(|ui| {
+        if chosen {
+            let accent = Stroke::new(1.0, look.accent);
+            let widgets = &mut ui.visuals_mut().widgets;
+            (widgets.inactive.bg_stroke, widgets.hovered.bg_stroke) = (accent, accent);
+        }
+        let button = Button::selectable(chosen, job).frame_when_inactive(true).min_size(vec2(ui.available_width(), 0.0));
+        ui.add(button.wrap_mode(egui::TextWrapMode::Wrap))
+    })
+    .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai_worker::tests::{answer_with, made_up_logo, pretend};
+
+    #[test]
+    fn prefs_survive_a_round_trip() {
+        let prefs = Prefs { task: Task::Upscale, size: Size::Four, ask_each: false, limit: 35.0, spent: 1.23, ..Prefs::default() };
+        assert_eq!(Prefs::parse(&prefs.to_text()), prefs);
+        assert!(!prefs.to_text().to_lowercase().contains("key="));
+        assert_eq!(Prefs::parse("rate=nonsense\nlimit=-3"), Prefs::default());
+    }
+
+    #[test]
+    fn a_sent_image_comes_back_as_a_new_file_under_it() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-ai-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("badge.png");
+        made_up_logo(&file, (240, 160));
+        let back = image::RgbaImage::from_pixel(480, 320, image::Rgba([210, 30, 40, 255]));
+        let google = pretend(vec![(200, answer_with(&back))], Duration::from_millis(50));
+        let ctx = egui::Context::default();
+        let setup = Setup { server: google.server.clone(), key: Some("made-up-key-for-tests-0000000000".into()) };
+        let mut mode = AiMode::with(&ctx, setup, true, folder.join("ai.txt"));
+        mode.prefs = Prefs { ask_each: false, rate: 10.0, rate_day: today(), ..Prefs::default() };
+        mode.add(vec![file.clone()]);
+        let until = |mode: &mut AiMode, done: &dyn Fn(&AiMode) -> bool| {
+            for _ in 0..1000 {
+                mode.work();
+                if done(mode) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("it never finished");
+        };
+        until(&mut mode, &|mode| mode.items[0].state == State::Ready);
+        mode.send(vec![file.clone()]);
+        assert_eq!(mode.items[0].state, State::Queued);
+        until(&mut mode, &|mode| mode.items.len() == 2);
+        let new = &mode.items[1];
+        assert_eq!(new.of.as_ref(), Some(&file));
+        assert_eq!(new.path, folder.join("badge (AI no background).png"));
+        assert!((new.cost.unwrap() - 0.613).abs() < 0.01);
+        assert_eq!(mode.items[0].state, State::Done);
+        // The new one is shown, next to its original.
+        assert_eq!(mode.selected.as_ref(), Some(&new.path));
+        assert_eq!(mode.pair_of(&new.path).as_ref(), Some(&file));
+        // Nothing is left to send.
+        assert!(!mode.items.iter().any(Item::to_send));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}

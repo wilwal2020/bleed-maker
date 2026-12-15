@@ -1,0 +1,520 @@
+//! Sends pictures to Google away from the window, one at a time, and makes new files of what
+//! comes back. The original is never changed.
+
+use std::{
+    io::Cursor,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{Receiver, Sender, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use image::{DynamicImage, ImageFormat, RgbaImage, imageops::FilterType};
+use serde_json::Value;
+
+use crate::{
+    ai_http::{self, Failure, Stop},
+    ai_key,
+    gemini::{self, Ask, Task},
+    image_file,
+    preview::Photo,
+    worker::{load, unless_it_breaks},
+};
+
+/// The longest side that is sent to be changed. Larger pictures are made smaller first.
+const LONGEST_SENT: u32 = 3072;
+/// Upscaling a picture that is larger than this gains nothing.
+const LARGEST_TO_UPSCALE: u32 = 4096;
+/// How long to wait before trying again, and how often.
+const WAITS: [u64; 2] = [2, 8];
+/// Changed this much, the result is shown with a warning.
+pub const CHANGED_A_LOT: f32 = 4.0;
+
+pub enum Command {
+    Open(PathBuf),
+    Run { file: PathBuf, ask: Ask, round: u64 },
+    /// Finds out what a dollar is in kroner.
+    Rate,
+    /// Asks Google whether this key works. Costs nothing.
+    TestKey(String),
+}
+
+/// A picture as it is on screen, and its size.
+pub struct Opened {
+    pub photo: Arc<Photo>,
+    pub size: (u32, u32),
+}
+
+pub enum Event {
+    Opened(PathBuf, Opened),
+    Unreadable(PathBuf, String),
+    Sending(PathBuf),
+    /// Why, and how many seconds until the next try.
+    Waiting(PathBuf, String, u64),
+    Done(PathBuf, Made),
+    /// Why, and what it cost anyway, in dollars.
+    Failed(PathBuf, String, f64),
+    Stopped(PathBuf),
+    /// Kroner for a dollar.
+    Rate(f64),
+    KeyTested(Result<(), String>),
+}
+
+/// A new file.
+pub struct Made {
+    pub file: PathBuf,
+    pub opened: Opened,
+    /// US dollars.
+    pub cost: f64,
+    /// How much of the picture changed a lot, in percent.
+    pub changed: f32,
+}
+
+/// Where requests go, and the key to send, if it isn't the one in Credential Manager.
+#[derive(Clone)]
+pub struct Setup {
+    pub server: String,
+    pub key: Option<String>,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Self { server: gemini::GOOGLE.into(), key: None }
+    }
+}
+
+pub fn start(setup: Setup, stop: Arc<Stop>, wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Event>) {
+    let (commands, todo) = channel();
+    let (news, events) = channel();
+    thread::spawn(move || {
+        let tell = |event| {
+            let _ = news.send(event);
+            wake();
+        };
+        for command in todo {
+            match command {
+                Command::Open(file) => match unless_it_breaks(|| open(&file)) {
+                    Ok(opened) => tell(Event::Opened(file, opened)),
+                    Err(why) => tell(Event::Unreadable(file, why)),
+                },
+                Command::Run { file, ask, round } => {
+                    if stop.round() != round {
+                        tell(Event::Stopped(file));
+                        continue;
+                    }
+                    tell(Event::Sending(file.clone()));
+                    let said = |why, wait| tell(Event::Waiting(file.clone(), why, wait));
+                    match run(&setup, &stop, round, &file, &ask, said) {
+                        Ok(made) => tell(Event::Done(file, made)),
+                        Err(Ended::Stopped) => tell(Event::Stopped(file)),
+                        Err(Ended::Failed(why, cost)) => tell(Event::Failed(file, why, cost)),
+                    }
+                }
+                Command::Rate => {
+                    let asked = ai_http::request("GET", gemini::NORGES_BANK, "", &[], 30, &stop, stop.round());
+                    if let Ok((200, text)) = asked
+                        && let Some((rate, _)) = gemini::rate(&String::from_utf8_lossy(&text))
+                    {
+                        tell(Event::Rate(rate));
+                    }
+                }
+                Command::TestKey(key) => tell(Event::KeyTested(test_key(&setup, &key, &stop))),
+            }
+        }
+    });
+    (commands, events)
+}
+
+/// The picture as it looks, with the background taken away if that was done here.
+fn pixels(file: &Path) -> Result<RgbaImage, String> {
+    if image_file::is_pdf(file) {
+        let sheet = load(file, false)?;
+        let pixels = (0..sheet.width * sheet.height).flat_map(|at| sheet.visible(at)).collect();
+        RgbaImage::from_raw(sheet.width as u32, sheet.height as u32, pixels).ok_or_else(|| "Can't open this PDF".into())
+    } else {
+        Ok(image_file::open(file)?.to_screen())
+    }
+}
+
+fn opened(picture: &RgbaImage) -> Opened {
+    let pixels = picture.as_raw().as_chunks::<4>().0;
+    Opened { photo: Arc::new(Photo::new(picture.width() as usize, pixels)), size: picture.dimensions() }
+}
+
+fn open(file: &Path) -> Result<Opened, String> {
+    Ok(opened(&pixels(file)?))
+}
+
+enum Ended {
+    Stopped,
+    Failed(String, f64),
+}
+
+fn test_key(setup: &Setup, key: &str, stop: &Stop) -> Result<(), String> {
+    let url = format!("{}/v1beta/models/{}", setup.server, gemini::MODEL);
+    let headers = format!("x-goog-api-key: {key}\r\n");
+    match ai_http::request("GET", &url, &headers, &[], 30, stop, stop.round()) {
+        Ok((200, _)) => Ok(()),
+        Ok((status, body)) => Err(gemini::problem(status, &body).0),
+        Err(Failure::Stopped) => Err("Stopped".into()),
+        Err(Failure::NoAnswer(why)) => Err(format!("Couldn't reach Google: {why}")),
+    }
+}
+
+/// The colour most of the edge of a picture has, to pad it out with and to see it on.
+fn edge_colour(picture: &RgbaImage) -> [u8; 4] {
+    let (w, h) = picture.dimensions();
+    let edge = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]));
+    // Colours that are close count as one.
+    let mut groups: std::collections::HashMap<[u8; 4], ([u64; 4], u64)> = std::collections::HashMap::new();
+    for (x, y) in edge {
+        let pixel = picture.get_pixel(x, y).0;
+        let group = groups.entry(pixel.map(|v| v >> 4)).or_default();
+        (0..4).for_each(|i| group.0[i] += u64::from(pixel[i]));
+        group.1 += 1;
+    }
+    let most = groups.into_values().max_by_key(|(_, count)| *count);
+    most.map_or([255; 4], |(sum, count)| sum.map(|v| (v / count.max(1)) as u8))
+}
+
+fn png(picture: &RgbaImage) -> Result<Vec<u8>, String> {
+    let mut bytes = Cursor::new(Vec::new());
+    DynamicImage::ImageRgba8(picture.clone()).write_to(&mut bytes, ImageFormat::Png).map_err(|e| e.to_string())?;
+    Ok(bytes.into_inner())
+}
+
+fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: impl Fn(String, u64)) -> Result<Made, Ended> {
+    let failed = |why: String| Ended::Failed(why, 0.0);
+    let key = match &setup.key {
+        Some(key) => key.clone(),
+        None => ai_key::saved().ok_or_else(|| failed("Add your API key first".into()))?,
+    };
+    let original = unless_it_breaks(|| pixels(file)).map_err(failed)?;
+    let (w, h) = original.dimensions();
+    let longest = w.max(h);
+    if ask.task == Task::Upscale && longest > LARGEST_TO_UPSCALE {
+        return Err(failed(format!("This image is already large ({w} × {h}). Upscaling it gains nothing")));
+    }
+    let ask = Ask { see_through: original.pixels().any(|pixel| pixel.0[3] < 250), ..ask.clone() };
+    // Made smaller if it is very large, then padded out to a shape the model can make.
+    let limit = if ask.task == Task::Upscale { LARGEST_TO_UPSCALE } else { LONGEST_SENT };
+    let sent = if longest > limit {
+        let scale = f64::from(limit) / f64::from(longest);
+        let size = [w, h].map(|v| ((f64::from(v) * scale).round() as u32).max(1));
+        image::imageops::resize(&original, size[0], size[1], FilterType::Lanczos3)
+    } else {
+        original.clone()
+    };
+    let (sw, sh) = sent.dimensions();
+    let shape = gemini::ratio(sw, sh);
+    let (pw, ph, left, top) = if ask.task == Task::Upscale { (sw, sh, 0, 0) } else { gemini::padded(sw, sh, shape) };
+    let mut canvas = RgbaImage::from_pixel(pw, ph, image::Rgba(if ask.see_through { [0; 4] } else { edge_colour(&sent) }));
+    image::imageops::overlay(&mut canvas, &sent, i64::from(left), i64::from(top));
+    let body = gemini::body(&ask, &png(&canvas).map_err(failed)?, shape);
+    drop(canvas);
+
+    let url = format!("{}/v1beta/interactions", setup.server);
+    let headers = format!("x-goog-api-key: {key}\r\ncontent-type: application/json\r\n");
+    // Larger pictures take longer.
+    let wait = if ask.size.pixels() >= 4096 { 600 } else { 360 };
+    let mut tries = 0;
+    let answer = loop {
+        let why = match ai_http::request("POST", &url, &headers, body.as_bytes(), wait, stop, round) {
+            Ok((200, text)) => break text,
+            Ok((status, text)) => {
+                let (why, again) = gemini::problem(status, &text);
+                if !again {
+                    return Err(failed(why));
+                }
+                why
+            }
+            Err(Failure::Stopped) => return Err(Ended::Stopped),
+            Err(Failure::NoAnswer(why)) => format!("No answer from Google ({why}). Trying again"),
+        };
+        let Some(&seconds) = WAITS.get(tries) else {
+            return Err(failed(why.replace(". Trying again", "")));
+        };
+        tries += 1;
+        said(why, seconds);
+        // Waits in small steps, so that it can be stopped.
+        let until = Instant::now() + Duration::from_secs(seconds);
+        while Instant::now() < until {
+            if stop.round() != round {
+                return Err(Ended::Stopped);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    };
+    drop(body);
+    let answer: Value = serde_json::from_slice(&answer).map_err(|e| failed(format!("Google's answer can't be read ({e})")))?;
+    let cost = gemini::cost(&answer, ask.size);
+    let paid = |why: String| Ended::Failed(why, cost);
+    let picture = gemini::picture(&answer).map_err(paid)?;
+    drop(answer);
+    let got = image::load_from_memory(&picture).map_err(|e| paid(format!("Google's picture can't be opened ({e})")))?.into_rgba8();
+    drop(picture);
+    // The padding is cut off again.
+    let (x, y, width, height) = gemini::unpadded(got.dimensions(), (pw, ph), (sw, sh), (left, top));
+    let result = image::imageops::crop_imm(&got, x, y, width, height).to_image();
+    drop(got);
+    let changed = changed(&original, &result);
+    let target = new_name(file, ask.task);
+    let bytes = png(&result).map_err(paid)?;
+    let target = write(&target, &bytes).map_err(paid)?;
+    Ok(Made { file: target, opened: opened(&result), cost, changed })
+}
+
+/// How much of the result is very different from the original, in percent, both seen on the
+/// colour of the original's edge. Worked out on small copies, so it is quick.
+pub fn changed(original: &RgbaImage, result: &RgbaImage) -> f32 {
+    let (w, h) = original.dimensions();
+    let scale = (400.0 / f64::from(w.max(h))).min(1.0);
+    let size = [w, h].map(|v| ((f64::from(v) * scale).round() as u32).max(1));
+    let small = |picture: &RgbaImage| image::imageops::resize(picture, size[0], size[1], FilterType::Triangle);
+    let (a, b) = (small(original), small(result));
+    let behind = edge_colour(original).map(f32::from);
+    let seen = |pixel: [u8; 4]| {
+        let part = f32::from(pixel[3]) / 255.0;
+        [0, 1, 2].map(|i| f32::from(pixel[i]) * part + behind[i] * (1.0 - part))
+    };
+    let far = a.pixels().zip(b.pixels()).filter(|(a, b)| {
+        let (a, b) = (seen(a.0), seen(b.0));
+        (0..3).any(|i| (a[i] - b[i]).abs() > 48.0)
+    });
+    far.count() as f32 / (size[0] * size[1]) as f32 * 100.0
+}
+
+/// Beside the original, with what was done in its name, and a number if that is taken.
+pub fn new_name(file: &Path, task: Task) -> PathBuf {
+    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+    let folder = file.parent().map(Path::to_owned).unwrap_or_default();
+    let named = |n: u32| match n {
+        1 => folder.join(format!("{stem} ({}).png", task.ending())),
+        n => folder.join(format!("{stem} ({} {n}).png", task.ending())),
+    };
+    (1..1000).map(named).find(|path| !path.exists()).unwrap_or_else(|| named(1000))
+}
+
+/// Writes the file, or where files can always be written if its folder can't be.
+fn write(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    if std::fs::write(target, bytes).is_ok() {
+        return Ok(target.to_owned());
+    }
+    let folder = std::env::temp_dir().join("Bleed Maker AI");
+    std::fs::create_dir_all(&folder).map_err(|e| format!("Can't save the new file ({e})"))?;
+    let elsewhere = folder.join(target.file_name().unwrap_or_default());
+    std::fs::write(&elsewhere, bytes).map_err(|e| format!("Can't save the new file ({e})"))?;
+    Ok(elsewhere)
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::Mutex,
+    };
+
+    /// What the pretend server answers, one after the other: status and body. The last one
+    /// is given again when they run out. It keeps what it was sent.
+    pub struct Pretend {
+        pub server: String,
+        pub asked: Arc<Mutex<Vec<(String, String)>>>,
+    }
+
+    /// A pretend Google on this PC, so that nothing is paid for. A delay holds each answer
+    /// back.
+    pub fn pretend(answers: Vec<(u16, String)>, delay: Duration) -> Pretend {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let kept = asked.clone();
+        thread::spawn(move || {
+            let mut answers = answers.into_iter().peekable();
+            let mut last = (500, String::new());
+            for stream in listener.incoming().flatten() {
+                let next = answers.next().unwrap_or_else(|| last.clone());
+                last = next.clone();
+                let kept = kept.clone();
+                thread::spawn(move || answer(stream, next, delay, &kept));
+            }
+        });
+        Pretend { server, asked }
+    }
+
+    fn answer(mut stream: TcpStream, (status, body): (u16, String), delay: Duration, asked: &Mutex<Vec<(String, String)>>) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let (mut first, mut length, mut headers) = (String::new(), 0, String::new());
+        reader.read_line(&mut first).unwrap();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap_or(0);
+            }
+            headers.push_str(&line);
+        }
+        let mut sent = vec![0; length];
+        reader.read_exact(&mut sent).unwrap();
+        asked.lock().unwrap().push((format!("{first}{headers}"), String::from_utf8_lossy(&sent).into_owned()));
+        thread::sleep(delay);
+        let reply = format!("HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+        let _ = stream.write_all(reply.as_bytes());
+    }
+
+    /// An answer with this picture in it, as Google gives it.
+    pub fn answer_with(picture: &RgbaImage) -> String {
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.encode(png(picture).unwrap());
+        serde_json::json!({
+            "status": "completed",
+            "usage": {"total_input_tokens": 1185, "total_output_tokens": 1680, "total_thought_tokens": 1215,
+                "output_tokens_by_modality": [{"modality": "image", "tokens": 1680}]},
+            "steps": [{"type": "model_output", "content": [{"type": "image", "data": data}]}]
+        })
+        .to_string()
+    }
+
+    /// A made-up logo: a red disc on white.
+    pub fn made_up_logo(file: &Path, size: (u32, u32)) {
+        let (w, h) = size;
+        let picture = RgbaImage::from_fn(w, h, |x, y| {
+            let far = (x as f32 - w as f32 / 2.0).hypot(y as f32 - h as f32 / 2.0);
+            image::Rgba(if far < h as f32 / 3.0 { [210, 30, 40, 255] } else { [255; 4] })
+        });
+        picture.save(file).unwrap();
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-ai-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn until_done(events: &Receiver<Event>) -> Vec<Event> {
+        let mut seen = Vec::new();
+        loop {
+            let event = events.recv_timeout(Duration::from_secs(30)).expect("an answer in time");
+            let last = matches!(event, Event::Done(..) | Event::Failed(..) | Event::Stopped(_));
+            seen.push(event);
+            if last {
+                return seen;
+            }
+        }
+    }
+
+    const KEY: &str = "made-up-key-for-tests-0000000000";
+
+    #[test]
+    fn a_result_becomes_a_new_file_and_the_original_stays() {
+        let folder = folder("new-file");
+        let file = folder.join("logo.png");
+        made_up_logo(&file, (300, 200));
+        let before = std::fs::read(&file).unwrap();
+        // Google sends a picture of the padded shape back, twice as large.
+        let back = RgbaImage::from_fn(600, 400, |x, _| image::Rgba(if x < 300 { [200, 30, 40, 255] } else { [250; 4] }));
+        // Busy at first: it tries again.
+        let google = pretend(vec![(503, "{}".into()), (200, answer_with(&back))], Duration::ZERO);
+        let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
+        let stop = Arc::new(Stop::default());
+        let (commands, events) = start(setup, stop.clone(), || {});
+        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::Two, text: String::new(), see_through: false };
+        commands.send(Command::Run { file: file.clone(), ask, round: stop.round() }).unwrap();
+        let seen = until_done(&events);
+        assert!(seen.iter().any(|e| matches!(e, Event::Waiting(_, why, 2) if why.contains("503"))));
+        let Some(Event::Done(_, made)) = seen.last() else { panic!("it failed") };
+        assert_eq!(made.file, folder.join("logo (AI clean-up).png"));
+        // 300 x 200 is padded to 3:2, which it already is.
+        assert_eq!(made.opened.size, (600, 400));
+        assert!((made.cost - 0.0613).abs() < 0.0001);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(made.file.exists());
+
+        // What was sent: the key only in its header, the picture, and store:false.
+        let asked = google.asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        let (head, body) = &asked[1];
+        assert!(head.starts_with("POST /v1beta/interactions"));
+        assert!(head.contains(&format!("x-goog-api-key: {KEY}")));
+        assert!(!body.contains(KEY));
+        let body: Value = serde_json::from_str(body).unwrap();
+        assert_eq!((body["store"].clone(), body["response_format"]["aspect_ratio"].clone()), (false.into(), "3:2".into()));
+        drop(asked);
+
+        // A second one gets a number.
+        assert_eq!(new_name(&file, gemini::Task::Clean), folder.join("logo (AI clean-up 2).png"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn refusals_and_bad_keys_are_not_tried_again() {
+        let folder = folder("refused");
+        let file = folder.join("logo.png");
+        made_up_logo(&file, (200, 200));
+        let bad_key = r#"{"error": {"code": 400, "message": "API key not valid. Please pass a valid API key."}}"#;
+        let refused = r#"{"steps": [{"type": "model_output", "content": [{"type": "text", "text": "I can't edit this image."}]}],
+                          "usage": {"total_input_tokens": 1185, "total_output_tokens": 0}}"#;
+        let google = pretend(vec![(400, bad_key.into()), (200, refused.into())], Duration::ZERO);
+        let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
+        let stop = Arc::new(Stop::default());
+        let (commands, events) = start(setup, stop.clone(), || {});
+        let ask = Ask { task: gemini::Task::Background, size: gemini::Size::One, text: String::new(), see_through: false };
+        for _ in 0..2 {
+            commands.send(Command::Run { file: file.clone(), ask: ask.clone(), round: stop.round() }).unwrap();
+        }
+        let Some(Event::Failed(_, why, 0.0)) = until_done(&events).pop() else { panic!("it didn't fail") };
+        assert_eq!(why, "Google didn't accept the API key");
+        let Some(Event::Failed(_, why, cost)) = until_done(&events).pop() else { panic!("it didn't fail") };
+        assert!(why.contains("I can't edit this image") && cost > 0.0);
+        assert_eq!(google.asked.lock().unwrap().len(), 2);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_request_on_its_way_can_be_stopped() {
+        let folder = folder("stopped");
+        let file = folder.join("logo.png");
+        made_up_logo(&file, (200, 200));
+        let back = RgbaImage::from_pixel(200, 200, image::Rgba([1, 2, 3, 255]));
+        let google = pretend(vec![(200, answer_with(&back))], Duration::from_secs(20));
+        let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
+        let stop = Arc::new(Stop::default());
+        let (commands, events) = start(setup, stop.clone(), || {});
+        let ask = Ask { task: gemini::Task::Upscale, size: gemini::Size::Two, text: String::new(), see_through: false };
+        let round = stop.round();
+        commands.send(Command::Run { file: file.clone(), ask: ask.clone(), round }).unwrap();
+        commands.send(Command::Run { file: file.clone(), ask, round }).unwrap();
+        assert!(matches!(events.recv_timeout(Duration::from_secs(10)).unwrap(), Event::Sending(_)));
+        thread::sleep(Duration::from_millis(300));
+        let asked = Instant::now();
+        stop.stop();
+        assert!(matches!(until_done(&events).pop(), Some(Event::Stopped(_))));
+        // The one in line is left out too, and nothing waited for the slow answer.
+        assert!(matches!(until_done(&events).pop(), Some(Event::Stopped(_))));
+        assert!(asked.elapsed() < Duration::from_secs(5));
+        assert!(!folder.join("logo (AI upscaled).png").exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_shape_check_sees_what_changed() {
+        let logo = RgbaImage::from_fn(200, 100, |x, _| image::Rgba(if x < 100 { [200, 0, 0, 255] } else { [255; 4] }));
+        assert!(changed(&logo, &logo) < 0.5);
+        // The same, larger: nothing changed.
+        let larger = image::imageops::resize(&logo, 800, 400, FilterType::Nearest);
+        assert!(changed(&logo, &larger) < 2.0);
+        // With the white made see-through, it looks the same on the white edge.
+        let clear = RgbaImage::from_fn(200, 100, |x, _| image::Rgba(if x < 100 { [200, 0, 0, 255] } else { [0; 4] }));
+        assert!(changed(&logo, &clear) < 2.0);
+        // Half of it drawn in another colour.
+        let other = RgbaImage::from_fn(200, 100, |x, _| image::Rgba(if x < 100 { [0, 0, 200, 255] } else { [255; 4] }));
+        assert!(changed(&logo, &other) > 40.0);
+    }
+}

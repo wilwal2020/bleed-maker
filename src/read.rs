@@ -4,15 +4,26 @@
 //! Anything this can't draw correctly is refused with a message instead of
 //! being left out of the print without anyone noticing.
 
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{
+    collections::{HashSet, VecDeque},
+    ops::Range,
+    path::Path,
+    sync::{
+        Arc,
+        mpsc::{Receiver, TryRecvError, channel},
+    },
+    time::Duration,
+};
 
-use lopdf::{Dictionary, Document, Object, ObjectId, content::Content};
-use rayon::prelude::*;
+use lopdf::{Dictionary, Document, Object, ObjectId, Stream, content::Content};
+use rayon::{Scope, Yield, prelude::*};
 use tiny_skia::{FillRule, Mask, PathBuilder, Stroke};
 
 use crate::{
+    edit::{self, Edits},
     font::Font,
     image::{Picture, grey_ink, load_picture},
+    pdf,
     sheet::{DPI, Pixel, Sheet, paint_over},
     vector::ink_from_rgb,
 };
@@ -38,22 +49,108 @@ pub struct Drawn {
     pub shapes: bool,
     /// Pixels per inch of the largest picture on it.
     pub picture_dpi: Option<f64>,
+    /// What it was made of. Where each one is only if that was asked for.
+    pub parts: Option<Parts>,
+}
+
+/// Everything that was painted on a page, the lowest first.
+#[derive(Default)]
+pub struct Parts {
+    pub list: Vec<Part>,
+    /// The topmost one at every pixel, or `NO_PART`.
+    pub at: Vec<u32>,
+}
+
+pub const NO_PART: u32 = u32::MAX;
+
+/// One shape, piece of text or picture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    pub number: usize,
+    pub is_picture: bool,
+    /// Left, top, right and bottom of what it covers, in pixels.
+    pub area: [usize; 4],
+    /// How many pixels it covers.
+    pub covers: usize,
+    /// The inks and opacity, for a shape that is only filled with one colour.
+    pub colour: Option<[u8; 5]>,
+}
+
+impl Parts {
+    /// The parts at the bottom that fill the whole page, or everything that is on it, as
+    /// long as there is something else on top of those. Then the shapes further up that
+    /// have exactly the same colour, as those are often put inside artwork to look like the
+    /// background shows there. Not when that is white, which is a colour of its own.
+    pub fn background(&self, size: [usize; 2]) -> (Vec<usize>, Vec<usize>) {
+        let all = self.list.iter().filter(|part| part.covers > 0);
+        let Some(around) = all.clone().map(|part| part.area).reduce(join) else { return (Vec::new(), Vec::new()) };
+        let fills = |part: &&Part| {
+            let [left, top, right, bottom] = part.area;
+            let room = [around, [0, 0, size[0], size[1]]].map(|[a, b, c, d]| ((c - a), (d - b)));
+            let fits = room.iter().any(|&(wide, high)| (right - left) * 100 >= wide * 95 && (bottom - top) * 100 >= high * 95);
+            fits && part.covers * 100 >= (right - left) * (bottom - top) * 90
+        };
+        let bottom: Vec<&Part> = all.clone().take_while(fills).collect();
+        if bottom.len() == all.clone().count() {
+            return (Vec::new(), Vec::new());
+        }
+        let is_ink = |colour: &[u8; 5]| colour[..4].iter().any(|&ink| ink > 0);
+        let colours: Vec<[u8; 5]> = bottom.iter().filter_map(|part| part.colour).filter(is_ink).collect();
+        let alike = all.skip(bottom.len()).filter(|part| part.colour.is_some_and(|colour| colours.contains(&colour)));
+        let alike = alike.map(|part| part.number).collect();
+        (bottom.into_iter().map(|part| part.number).collect(), alike)
+    }
+}
+
+fn join(a: [usize; 4], b: [usize; 4]) -> [usize; 4] {
+    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
 }
 
 /// The same with another number of pixels per inch. Marks in a flat picture are only
 /// set apart at the usual number.
 pub fn draw_sheet(file: &Path, keep_rgb: bool, dpi: f64) -> Result<Drawn> {
-    let doc = Document::load(file).map_err(|e| format!("Can't read this PDF ({e})"))?;
-    let pages = doc.get_pages();
-    if pages.len() != 1 {
-        return Err(format!("This PDF has {} pages, it should have one", pages.len()));
+    let edits = edit::of(file);
+    let mut drawn = draw_page(&pdf::open(file)?, None, keep_rgb, dpi, &edits, false)?;
+    if edits.hidden.is_empty()
+        && edits.holes.is_empty()
+        && let Some(parts) = &drawn.parts
+    {
+        edit::found_background(file, parts.background([drawn.sheet.width, drawn.sheet.height]));
     }
-    let page_id = *pages.values().next().ok_or("This PDF has no pages")?;
+    cut_sheet(&mut drawn.sheet, &edits, dpi / DPI);
+    Ok(drawn)
+}
+
+/// Makes the background of a sheet see-through, if it was clicked.
+pub fn cut_sheet(sheet: &mut Sheet, edits: &Edits, scale: f64) {
+    if let Some(gone) = edit::erased(sheet.width, sheet.height, &edits.erased) {
+        sheet.pixels.par_iter_mut().zip(gone).filter(|(_, gone)| *gone).for_each(|(pixel, _)| *pixel = [0; 5]);
+    }
+    if edits.cut.points.is_empty() {
+        return;
+    }
+    let mut colours: Vec<[u8; 4]> = sheet.pixels.par_iter().map(|&[c, m, y, k, _]| [c, m, y, k]).collect();
+    let mut opacity: Vec<u8> = sheet.pixels.par_iter().map(|pixel| pixel[4]).collect();
+    edit::cut(sheet.width, &mut colours, &mut opacity, |ink| sheet.seen(ink), &edits.cut, scale as f32);
+    let new = colours.into_par_iter().zip(opacity);
+    sheet.pixels.par_iter_mut().zip(new).for_each(|(pixel, ([c, m, y, k], opacity))| {
+        *pixel = if opacity > 0 { [c, m, y, k, opacity] } else { [0; 5] };
+    });
+}
+
+/// Draws a page, counted from 1, or the only one there is.
+pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: bool, dpi: f64, edits: &Edits, with_parts: bool) -> Result<Drawn> {
+    let pages = doc.get_pages();
+    let page_id = match number_of_page {
+        Some(number) => *pages.get(&number).ok_or("This PDF doesn't have that page")?,
+        None if pages.len() > 1 => return Err(format!("This PDF has {} pages, it should have one", pages.len())),
+        None => *pages.values().next().ok_or("This PDF has no pages")?,
+    };
     let page = doc.get_dictionary(page_id).map_err(bad)?;
-    if inherited(&doc, page, b"Rotate").and_then(number).is_some_and(|r| r % 360.0 != 0.0) {
+    if inherited(doc, page, b"Rotate").and_then(number).is_some_and(|r| r % 360.0 != 0.0) {
         return Err(unsupported("a rotated page"));
     }
-    let edges = inherited(&doc, page, b"MediaBox").map(|o| numbers(&doc, o)).unwrap_or_default();
+    let edges = inherited(doc, page, b"MediaBox").map(|o| numbers(doc, o)).unwrap_or_default();
     let [a, b, c, d] = edges[..] else { return Err("This PDF has no page size".into()) };
     let (left, top) = (a.min(c), b.max(d));
     let unit = page.get(b"UserUnit").ok().and_then(number).unwrap_or(1.0);
@@ -65,20 +162,42 @@ pub fn draw_sheet(file: &Path, keep_rgb: bool, dpi: f64) -> Result<Drawn> {
         return Err("The page size of this PDF is not usable".into());
     }
 
-    let resources = inherited(&doc, page, b"Resources").and_then(|r| r.as_dict().ok());
+    let resources = inherited(doc, page, b"Resources").and_then(|r| r.as_dict().ok());
     let bytes = doc.get_page_content(page_id);
     let matrix = Matrix([scale, 0.0, 0.0, -scale, -left * scale, top * scale]);
     // Also tells whether there was anything with red, green and blue.
-    let draw = |rgb: bool| -> Result<(Drawn, bool)> {
+    let draw_with = |rgb: bool, meanwhile: &Scope<'a>| -> Result<(Drawn, bool)> {
         let mut sheet = Sheet::new(width, height);
-        (sheet.rgb, sheet.profile) = (rgb, resources.and_then(|r| profile(&doc, r, rgb)));
-        let mut painter = Painter { doc: &doc, hidden: hidden_layers(&doc), sheet, depth: 0, was_rgb: false, dpi, shapes: false, largest: None };
+        (sheet.rgb, sheet.profile) = (rgb, resources.and_then(|r| profile(doc, r, rgb)));
+        // Without where each one is, unless that is asked for, as that takes a lot of memory.
+        let at = if with_parts { vec![NO_PART; width * height] } else { Vec::new() };
+        let parts = Some(Parts { list: Vec::new(), at });
+        let left_out = edits.hidden.iter().chain(&edits.holes).copied().collect();
+        let mut painter = Painter {
+            doc,
+            hidden: hidden_layers(doc),
+            sheet,
+            depth: 0,
+            was_rgb: false,
+            dpi,
+            shapes: false,
+            largest: None,
+            count: 0,
+            left_out,
+            holes: edits.holes.iter().copied().collect(),
+            is_hole: false,
+            parts,
+            coming: VecDeque::new(),
+            meanwhile,
+        };
+        painter.find_pictures(&bytes, resources, 0);
         let (fill, line) = (Paint::new(rgb), Paint::new(rgb));
         let state = State { matrix, clip: None, fill, line, line_width: 1.0, text: TextState::default() };
         painter.run(&bytes, resources, state)?;
         let picture_dpi = painter.largest.map(|(_, dpi)| dpi);
-        Ok((Drawn { sheet: painter.sheet, shapes: painter.shapes, picture_dpi }, painter.was_rgb))
+        Ok((Drawn { sheet: painter.sheet, shapes: painter.shapes, picture_dpi, parts: painter.parts }, painter.was_rgb))
     };
+    let draw = |rgb: bool| rayon::in_place_scope(|meanwhile| draw_with(rgb, meanwhile));
     if keep_rgb {
         match draw(true) {
             Ok((drawn, true)) => return Ok(drawn),
@@ -311,7 +430,7 @@ struct State {
     text: TextState,
 }
 
-struct Painter<'a> {
+struct Painter<'a, 's> {
     doc: &'a Document,
     hidden: HashSet<ObjectId>,
     sheet: Sheet,
@@ -323,9 +442,106 @@ struct Painter<'a> {
     shapes: bool,
     /// How much of the sheet the largest picture covers, and its pixels per inch.
     largest: Option<(f64, f64)>,
+    /// How many parts there were until now, and the numbers of those that are left out.
+    count: usize,
+    left_out: HashSet<usize>,
+    /// Those that take away what is under them, and whether the last part is one.
+    holes: HashSet<usize>,
+    is_hole: bool,
+    parts: Option<Parts>,
+    /// The pictures that are still to come, the next one first. The first few of them are
+    /// being unpacked already, and arrive here.
+    coming: VecDeque<(&'a Stream, Option<Receiver<Result<Picture>>>)>,
+    /// For work to do meanwhile.
+    meanwhile: &'s Scope<'a>,
 }
 
-impl<'a> Painter<'a> {
+/// How many pixels of pictures are unpacked ahead at most.
+const AHEAD: usize = 40_000_000;
+
+impl<'a> Painter<'a, '_> {
+    /// Finds all pictures in the order in which they are painted.
+    fn find_pictures(&mut self, bytes: &[u8], resources: Option<&'a Dictionary>, depth: usize) {
+        let Ok(content) = Content::decode(bytes) else { return };
+        let mut sections: Vec<bool> = Vec::new();
+        for op in &content.operations {
+            let name = |i: usize| op.operands.get(i).and_then(|o| o.as_name().ok()).unwrap_or_default();
+            match op.operator.as_str() {
+                "BDC" => {
+                    let layer = resource(self.doc, resources, b"Properties", name(1)).filter(|_| name(0) == b"OC");
+                    sections.push(layer.is_some_and(|layer| self.is_hidden(layer)));
+                }
+                "BMC" => sections.push(false),
+                "EMC" => drop(sections.pop()),
+                "Do" if !sections.contains(&true) => {
+                    let found = resource(self.doc, resources, b"XObject", name(0)).and_then(|o| resolve(self.doc, o).as_stream().ok());
+                    let Some(stream) = found.filter(|s| !s.dict.get(b"OC").is_ok_and(|layer| self.is_hidden(layer))) else { continue };
+                    match get(self.doc, &stream.dict, b"Subtype").and_then(|o| o.as_name().ok()) {
+                        Some(b"Image") => self.coming.push_back((stream, None)),
+                        Some(b"Form") if depth < 20 => {
+                            let own = get(self.doc, &stream.dict, b"Resources").and_then(|r| r.as_dict().ok());
+                            if let Ok(bytes) = stream.get_plain_content() {
+                                self.find_pictures(&bytes, own.or(resources), depth + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Unpacks a picture, and starts with the next ones, which then happens while this one is
+    /// being painted.
+    fn unpack(&mut self, stream: &'a Stream) -> Result<Picture> {
+        let (doc, rgb) = (self.doc, self.sheet.rgb);
+        let Some(at) = self.coming.iter().position(|(other, _)| std::ptr::eq(*other, stream)) else {
+            return load_picture(doc, stream, rgb);
+        };
+        self.coming.drain(..at);
+        let mut room = AHEAD;
+        for (i, (next, arrives)) in self.coming.iter_mut().enumerate() {
+            let size = [&b"Width"[..], b"Height"].map(|key| get(doc, &next.dict, key).and_then(number).unwrap_or(0.0) as usize);
+            let pixels = size[0].saturating_mul(size[1]);
+            if i > 0 && pixels > room {
+                break;
+            }
+            room = room.saturating_sub(pixels);
+            if arrives.is_none() {
+                let (send, receive) = channel();
+                let next: &'a Stream = next;
+                self.meanwhile.spawn(move |_| drop(send.send(load_picture(doc, next, rgb))));
+                *arrives = Some(receive);
+            }
+        }
+        let arrives = self.coming.pop_front().and_then(|(_, arrives)| arrives).ok_or("Can't read a picture in this PDF")?;
+        loop {
+            // This thread may be one of those that unpack.
+            match arrives.try_recv() {
+                Ok(picture) => return picture,
+                Err(TryRecvError::Empty) => match rayon::yield_now() {
+                    Some(Yield::Executed) => {}
+                    Some(Yield::Idle) => std::thread::sleep(Duration::from_micros(200)),
+                    None => return arrives.recv().map_err(|_| "Can't read a picture in this PDF")?,
+                },
+                Err(TryRecvError::Disconnected) => return Err("Can't read a picture in this PDF".into()),
+            }
+        }
+    }
+
+    /// Counts the next part. Tells whether to paint it.
+    fn next_part(&mut self, is_picture: bool) -> bool {
+        let number = self.count;
+        self.count += 1;
+        let on = !self.left_out.contains(&number);
+        self.is_hole = self.holes.contains(&number);
+        if let Some(parts) = self.parts.as_mut().filter(|_| on) {
+            parts.list.push(Part { number, is_picture, area: [usize::MAX, usize::MAX, 0, 0], covers: 0, colour: None });
+        }
+        on
+    }
+
     fn run(&mut self, bytes: &[u8], resources: Option<&'a Dictionary>, mut now: State) -> Result<()> {
         let content = Content::decode(bytes).map_err(bad)?;
         let mut saved: Vec<State> = Vec::new();
@@ -398,8 +614,20 @@ impl<'a> Painter<'a> {
                         continue;
                     };
                     let rule = if what.ends_with('*') { FillRule::EvenOdd } else { FillRule::Winding };
+                    let counted = visible && what != "n";
+                    let visible = counted && self.next_part(false);
+                    if counted && !visible && self.is_hole && matches!(what, "f" | "F" | "f*") {
+                        self.paint_shape(&shape, rule, now.fill, &now.clip, true)?;
+                    }
                     if visible && matches!(what, "f" | "F" | "f*" | "B" | "B*" | "b" | "b*") {
                         self.fill(&shape, rule, now.fill, &now.clip)?;
+                    }
+                    if visible
+                        && matches!(what, "f" | "F" | "f*")
+                        && let Some(part) = self.parts.as_mut().and_then(|parts| parts.list.last_mut())
+                    {
+                        let [c, m, y, k] = now.fill.ink.map(|ink| (ink + 0.5).clamp(0.0, 255.0) as u8);
+                        part.colour = Some([c, m, y, k, (now.fill.opacity * 255.0 + 0.5).clamp(0.0, 255.0) as u8]);
                     }
                     if visible && matches!(what, "B" | "B*" | "b" | "b*" | "S" | "s") {
                         self.stroke(&shape, &now)?;
@@ -451,6 +679,7 @@ impl<'a> Painter<'a> {
                     }
                     let last = args.last().map(std::slice::from_ref).unwrap_or_default();
                     let parts = last.first().and_then(|o| o.as_array().ok()).map_or(last, Vec::as_slice);
+                    let visible = visible && self.next_part(false);
                     self.text(parts, &mut now, visible)?;
                 }
 
@@ -471,7 +700,7 @@ impl<'a> Painter<'a> {
                         .ok_or("Can't read this PDF (missing picture)")?;
                     self.object(object, resources, &now)?;
                 }
-                "sh" if visible => return Err(unsupported("a gradient")),
+                "sh" if visible && self.next_part(false) => return Err(unsupported("a gradient")),
                 "BI" | "ID" | "EI" if visible => return Err(unsupported("an inline picture")),
                 _ => {}
             }
@@ -606,14 +835,20 @@ impl<'a> Painter<'a> {
         Ok(())
     }
 
-    fn fill(
+    fn fill(&mut self, shape: &tiny_skia::Path, rule: FillRule, paint: Paint, clip: &Option<Arc<Mask>>) -> Result<()> {
+        self.paint_shape(shape, rule, paint, clip, false)
+    }
+
+    /// Fills a shape, or takes away what is under it.
+    fn paint_shape(
         &mut self,
         shape: &tiny_skia::Path,
         rule: FillRule,
         paint: Paint,
         clip: &Option<Arc<Mask>>,
+        is_hole: bool,
     ) -> Result<()> {
-        self.was_rgb |= matches!(paint.space, Space::Rgb);
+        self.was_rgb |= matches!(paint.space, Space::Rgb) && !is_hole;
         let b = shape.bounds();
         let (w, h) = (self.sheet.width as f32, self.sheet.height as f32);
         let (left, top) = (b.left().floor().clamp(0.0, w), b.top().floor().clamp(0.0, h));
@@ -629,7 +864,7 @@ impl<'a> Painter<'a> {
         let max = MARK_MAX_POINTS * (self.dpi / 72.0) as f32;
         let [c, m, y, k] = paint.ink;
         let is_mark = b.width() <= max && b.height() <= max && k > 250.0 && c.min(m).min(y) > 100.0;
-        self.shapes |= !is_mark;
+        self.shapes |= !is_mark && !is_hole;
 
         for row in 0..high {
             let at = (top as usize + row) * self.sheet.width + left as usize;
@@ -641,12 +876,34 @@ impl<'a> Painter<'a> {
                 if opacity <= 0.0 {
                     continue;
                 }
+                if is_hole {
+                    let pixel = &mut self.sheet.pixels[at + x];
+                    pixel[4] = ((1.0 - opacity) * f32::from(pixel[4]) + 0.5) as u8;
+                    if pixel[4] == 0 {
+                        *pixel = [0; 5];
+                        if let Some(owner) = self.parts.as_mut().and_then(|parts| parts.at.get_mut(at + x)) {
+                            *owner = NO_PART;
+                        }
+                    }
+                    continue;
+                }
                 if is_mark {
                     let [c, m, y, k] = paint.ink.map(|v| (v + 0.5) as u8);
                     let mark: Pixel = [c, m, y, k, (opacity * 255.0 + 0.5) as u8];
                     self.sheet.marks.push((at + x, mark));
                 } else {
                     paint_over(&mut self.sheet.pixels[at + x], paint.ink, opacity);
+                }
+                if opacity > 0.5
+                    && let Some(Parts { list, at: owners }) = &mut self.parts
+                    && let Some(part) = list.last_mut()
+                {
+                    if let Some(owner) = owners.get_mut(at + x) {
+                        *owner = part.number as u32;
+                    }
+                    let (x, y) = (left as usize + x, top as usize + row);
+                    part.area = join(part.area, [x, y, x + 1, y + 1]);
+                    part.covers += 1;
                 }
             }
         }
@@ -702,7 +959,10 @@ impl<'a> Painter<'a> {
         }
         match get(self.doc, &stream.dict, b"Subtype").and_then(|o| o.as_name().ok()) {
             Some(b"Image") => {
-                let mut picture = load_picture(self.doc, stream, self.sheet.rgb)?;
+                if !self.next_part(true) {
+                    return Ok(());
+                }
+                let mut picture = self.unpack(stream)?;
                 self.was_rgb |= picture.was_rgb;
                 if self.sheet.rgb && self.sheet.profile.is_none() {
                     self.sheet.profile = picture.profile.take();
@@ -765,23 +1025,114 @@ impl<'a> Painter<'a> {
         let (spread_x, spread_y) = ((a.abs() + c.abs()).max(1.0), (b.abs() + d.abs()).max(1.0));
 
         let width = self.sheet.width;
+        let number = self.parts.as_ref().and_then(|parts| parts.list.last()).map_or(NO_PART, |part| part.number as u32);
+        let counting = self.parts.is_some();
+        let mut owners: Vec<Option<&mut [u32]>> = match &mut self.parts {
+            Some(parts) if !parts.at.is_empty() => parts.at[top * width..bottom * width].chunks_mut(width).map(Some).collect(),
+            _ => (top..bottom).map(|_| None).collect(),
+        };
         let rows = &mut self.sheet.pixels[top * width..bottom * width];
-        rows.par_chunks_mut(width).enumerate().for_each(|(row, pixels)| {
-            let y = top + row;
-            let (mut across, mut down) = (Weights::default(), Weights::default());
-            for x in left..right {
-                let clip = now.clip.as_ref().map_or(255, |m| m.data()[y * width + x]);
-                if clip == 0 {
-                    continue;
-                }
-                let (u, v) = back.apply(x as f64 + 0.5, y as f64 + 0.5);
-                across.place(u, spread_x, picture.width);
-                down.place(v, spread_y, picture.height);
-                let Some((ink, opacity)) = picture.sample(&across, &down) else { continue };
-                let opacity = opacity * f32::from(clip) / 255.0 * now.fill.opacity;
-                paint_over(&mut pixels[x], ink, opacity);
+        let [a, b, c, d, ..] = [a, b, c, d].map(f64::abs);
+        let (wide, high) = (self.sheet.width as f64, self.sheet.height as f64);
+        // Upright, or turned by a quarter. Then every column of the sheet always takes the same
+        // ones along one side of the picture, and every row along the other.
+        let turned = a * wide < 1e-4 && d * high < 1e-4;
+        let columns = (turned || b * wide < 1e-4 && c * high < 1e-4).then(|| {
+            let middle = (top + bottom) as f64 / 2.0;
+            let centres = (left..right).map(|x| back.apply(x as f64 + 0.5, middle));
+            match turned {
+                false => Columns::new(centres.map(|(u, _)| u), spread_x, picture.width),
+                true => Columns::new(centres.map(|(_, v)| v), spread_y, picture.height),
             }
         });
+        // Several rows at once, as those of a turned picture are next to each other in it.
+        let paint_rows = |lines: &mut Lines, (band, (pixels, owners)): (usize, (&mut [Pixel], &mut [Option<&mut [u32]>]))| {
+            let first = top + band * BAND;
+            let clip_of = |y: usize| now.clip.as_ref().map(|mask| &mask.data()[y * width..][..width]);
+            let is_clipped = |clip: Option<&[u8]>, x: usize| clip.is_some_and(|clip| clip[x] == 0);
+            let count = pixels.len() / width;
+            let mut used = 0..0;
+            if let Some(columns) = &columns {
+                for y in first..first + count {
+                    let is_open = |x: &usize| !is_clipped(clip_of(y), *x);
+                    if let Some((from, to)) = (left..right).find(is_open).zip((left..right).rfind(is_open)) {
+                        used = both(used, columns.used(from - left..to + 1 - left));
+                    }
+                }
+                let place = |line: usize, weights: &mut Weights| {
+                    let (u, v) = back.apply((left + right) as f64 / 2.0, (first + line) as f64 + 0.5);
+                    match turned {
+                        true => weights.place(u, spread_x, picture.width),
+                        false => weights.place(v, spread_y, picture.height),
+                    }
+                };
+                lines.weights.iter_mut().enumerate().for_each(|(line, weights)| place(line, weights));
+                lines.sums.clear();
+                lines.sums.resize(used.len() * count, ([0.0; 4], 0.0));
+                match turned {
+                    true => picture.columns(&lines.weights[..count], used.clone(), &mut lines.sums),
+                    false => picture.rows(&lines.weights[..count], used.clone(), &mut lines.sums),
+                }
+            }
+
+            let (mut area, mut covers) = ([usize::MAX, usize::MAX, 0, 0], 0);
+            for (row, (pixels, owners)) in pixels.chunks_mut(width).zip(owners).enumerate() {
+                let y = first + row;
+                let clip = clip_of(y);
+                let mut put = |x: usize, ink: [f32; 4], opacity: f32| {
+                    let clip = clip.map_or(255, |clip| clip[x]);
+                    let opacity = opacity * f32::from(clip) / 255.0 * now.fill.opacity;
+                    paint_over(&mut pixels[x], ink, opacity);
+                    if opacity > 0.5 && counting {
+                        if let Some(owners) = owners {
+                            owners[x] = number;
+                        }
+                        (area, covers) = (join(area, [x, y, x + 1, y + 1]), covers + 1);
+                    }
+                };
+                let Some(columns) = &columns else {
+                    let (mut across, mut down) = (Weights::default(), Weights::default());
+                    for x in (left..right).filter(|&x| !is_clipped(clip, x)) {
+                        let (u, v) = back.apply(x as f64 + 0.5, y as f64 + 0.5);
+                        across.place(u, spread_x, picture.width);
+                        down.place(v, spread_y, picture.height);
+                        if let Some((ink, opacity)) = picture.sample(&across, &down) {
+                            put(x, ink, opacity);
+                        }
+                    }
+                    continue;
+                };
+                let line = &lines.sums[row * used.len()..][..used.len()];
+                if line.iter().all(|sum| sum.1 == 0.0) {
+                    continue;
+                }
+                for x in (left..right).filter(|&x| !is_clipped(clip, x)) {
+                    let (first, amounts) = columns.at(x - left);
+                    let (ink, total) = match amounts {
+                        [] => continue,
+                        [1.0] => line[first - used.start],
+                        _ => {
+                            let (mut ink, mut total) = ([0.0_f32; 4], 0.0);
+                            for (amount, (part, opacity)) in amounts.iter().zip(&line[first - used.start..]) {
+                                (0..4).for_each(|i| ink[i] += amount * part[i]);
+                                total += amount * opacity;
+                            }
+                            (ink, total)
+                        }
+                    };
+                    if total > 0.002 {
+                        put(x, ink.map(|v| (v / total).clamp(0.0, 255.0)), total.min(1.0));
+                    }
+                }
+            }
+            (area, covers)
+        };
+        let bands = rows.par_chunks_mut(width * BAND).zip(owners.par_chunks_mut(BAND)).enumerate();
+        let painted = bands.map_init(Lines::default, paint_rows);
+        let painted = painted.reduce(|| ([usize::MAX, usize::MAX, 0, 0], 0), |a, b| (join(a.0, b.0), a.1 + b.1));
+        if let Some(part) = self.parts.as_mut().and_then(|parts| parts.list.last_mut()) {
+            (part.area, part.covers) = painted;
+        }
     }
 }
 
@@ -803,6 +1154,58 @@ pub struct Weights {
     pub first: usize,
     pub amounts: Vec<f32>,
     last: Option<f64>,
+}
+
+/// The same for many sheet pixels next to each other.
+struct Columns {
+    /// The first one for each, and where its amounts start.
+    first: Vec<(usize, usize)>,
+    amounts: Vec<f32>,
+}
+
+impl Columns {
+    fn new(centres: impl Iterator<Item = f64>, spread: f64, size: usize) -> Self {
+        let (mut first, mut amounts, mut weights) = (Vec::new(), Vec::new(), Weights::default());
+        for centre in centres {
+            weights.place(centre, spread, size);
+            first.push((weights.first, amounts.len()));
+            amounts.extend_from_slice(&weights.amounts);
+        }
+        first.push((0, amounts.len()));
+        Self { first, amounts }
+    }
+
+    fn at(&self, column: usize) -> (usize, &[f32]) {
+        let (first, from) = self.first[column];
+        (first, &self.amounts[from..self.first[column + 1].1])
+    }
+
+    /// All picture pixels that these need.
+    fn used(&self, columns: Range<usize>) -> Range<usize> {
+        let each = columns.map(|column| self.at(column)).filter(|(_, amounts)| !amounts.is_empty());
+        let each = each.map(|(first, amounts)| first..first + amounts.len());
+        each.fold(0..0, both)
+    }
+}
+
+/// How many rows are painted at once.
+const BAND: usize = 8;
+
+/// What those rows need, mixed along one side of the picture.
+#[derive(Default)]
+struct Lines {
+    weights: [Weights; BAND],
+    /// The inks times the opacity, and that, one row after the other.
+    sums: Vec<([f32; 4], f32)>,
+}
+
+/// From the start of the first to the end of the last.
+fn both(a: Range<usize>, b: Range<usize>) -> Range<usize> {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b,
+        (_, true) => a,
+        _ => a.start.min(b.start)..a.end.max(b.end),
+    }
 }
 
 impl Weights {
@@ -847,5 +1250,59 @@ fn cubic(x: f64) -> f64 {
         ..1.0 => 1.5 * x * x * x - 2.5 * x * x + 1.0,
         1.0..2.0 => -0.5 * x * x * x + 2.5 * x * x - 4.0 * x + 2.0,
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lopdf::dictionary;
+
+    /// A page with one picture of 40 by 30 pixels, partly see-through.
+    fn page(place: [f64; 6]) -> Document {
+        let mut doc = Document::with_version("1.4");
+        let picture = |space: &str| {
+            dictionary! { "Subtype" => "Image", "Width" => 40, "Height" => 30, "BitsPerComponent" => 8, "ColorSpace" => space }
+        };
+        let opacity = (0..1200).map(|i| if i % 40 < 12 { 0 } else { (i * 11 % 256) as u8 }).collect();
+        let mask = doc.add_object(Stream::new(picture("DeviceGray"), opacity));
+        let mut about = picture("DeviceCMYK");
+        about.set("SMask", mask);
+        let inks = (0..4800).map(|i| (i * i % 253) as u8).collect();
+        let picture = doc.add_object(Stream::new(about, inks));
+        let place = place.map(|v| format!("{v:.9}")).join(" ");
+        let content = format!("q 10 10 70 50 re W n {place} cm /A Do Q {place} cm /A Do");
+        let content = doc.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 80.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "A" => picture } },
+        });
+        let all = dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
+        doc.objects.insert(pages, all.into());
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+        doc
+    }
+
+    #[test]
+    fn upright_and_turned_pictures_look_like_any_other() {
+        let places = [[70.0, 0.0, 0.0, 50.0, 5.3, 7.1], [0.0, 61.0, -75.0, 0.0, 90.2, 8.0], [9.0, 0.0, 0.0, -7.0, 30.0, 40.0]];
+        for place in places {
+            // So little that it makes no difference, but enough to be worked out pixel by pixel.
+            let mut askew = place;
+            askew[if place[0] == 0.0 { 0 } else { 1 }] += 4e-4;
+            let [quick, slow] = [place, askew].map(|place| {
+                let drawn = draw_page(&page(place), None, false, 72.0, &Edits::default(), false).unwrap();
+                drawn.sheet.pixels
+            });
+            assert!(quick.iter().filter(|pixel| pixel[4] > 0).count() > 20);
+            for (a, b) in quick.iter().zip(&slow) {
+                // Where hardly anything is, the colour can be anything.
+                let off = (0..5).filter(|&i| i == 4 || a[4] > 20).map(|i| a[i].abs_diff(b[i])).max();
+                assert!(off <= Some(2), "{a:?} {b:?}");
+            }
+        }
     }
 }

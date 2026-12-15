@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// From how many pixels of streaks in one spot it is clear that the bleed is bad.
-const CLEAR: f32 = 75.0;
+const CLEAR: f32 = 26.5;
 /// How many pixels the logos that are out of view may have, apart from their small
 /// pictures.
 const KEEP: f32 = 20e6;

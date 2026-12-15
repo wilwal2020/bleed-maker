@@ -16,23 +16,30 @@ use eframe::egui::{
 };
 
 use crate::{
+    Held, Mode, NOT_FIXED, PICK_A_COLOUR, SOLID_IS_ON, Tool, auto_button, before_button,
+    bleed::Fix,
+    card::plain_colour,
+    fix_controls,
     image_file::{is_image, is_pdf},
     look::{self, bold, choices as choose_one, look, slide, tick},
     parts::{
         scroll_controls,
+        ListOptions, Wishes, put_last,
         Canvas, Checkers, Clearing, Footer, Picked, Progress, Row, Spot, Status, View, WHOLE_SHEET, add_buttons,
-        choose_files, hint, list, list_header, status_line, view_buttons, warning_colour, count_saved,
+        hint, list, list_header, status_line, view_buttons, warning_colour, count_saved,
     },
     picture::{Picture, draw_path},
     preview::Look,
-    settings::{Behind, Settings},
+    outline::Solid,
+    settings::{Behind, Hold, MOST_SIZES, NewSize, Settings},
+    sheet::DPI,
     single::{Choices, Made, Size, Source, WIDEST, short},
     single_worker::{self, Command, Event, ToSave},
     thumb::Thumb,
 };
 
 /// Most sizes of one logo.
-const MOST: usize = 4;
+const MOST: usize = MOST_SIZES;
 /// Pixels of files that aren't on screen to keep in memory.
 const KEEP: usize = 40_000_000;
 /// With fewer pixels per inch than this a print can look blurry.
@@ -59,8 +66,18 @@ struct Slot {
     number: u64,
     size: Size,
     made: Option<Outcome>,
+    /// The one before that, if it only differs in what was done at the edge.
+    other: Option<Outcome>,
     /// The choices that didn't work, and why.
     failed: Option<(Choices, String)>,
+    /// What is done at the edge.
+    fix: Fix,
+    /// Shown without that for a moment.
+    back: bool,
+    /// The fix that was found automatically, and the one before it.
+    found: Option<(Fix, Fix)>,
+    /// The colour that most of the edge has, once that was asked for.
+    outline: Option<[u8; 3]>,
 }
 
 struct Outcome {
@@ -68,9 +85,47 @@ struct Outcome {
     after: Picture,
 }
 
+/// Larger ones are made again instead of being kept.
+const KEEP_OTHER: usize = 12_000_000;
+
 impl Slot {
+    fn new(number: u64, size: Size, fix: Fix) -> Self {
+        Self { number, size, made: None, other: None, failed: None, fix, back: false, found: None, outline: None }
+    }
+
     fn choices(&self, trim: bool) -> Choices {
-        Choices { size: self.size, trim }
+        Choices { size: self.size, fix: if self.back { Fix::nothing(0) } else { self.fix }, trim }
+    }
+
+    fn is_fixed(&self) -> bool {
+        self.fix != Fix::nothing(0)
+    }
+
+    fn is_found(&self) -> bool {
+        self.found.is_some_and(|(fix, before)| fix == self.fix && before != fix)
+    }
+
+    /// Takes the one before that if it is the one that is wanted now.
+    fn swap(&mut self, trim: bool) {
+        let choices = self.choices(trim);
+        if self.made.as_ref().is_none_or(|outcome| outcome.made.choices != choices)
+            && self.other.as_ref().is_some_and(|outcome| outcome.made.choices == choices)
+        {
+            std::mem::swap(&mut self.made, &mut self.other);
+            self.other.iter_mut().for_each(|outcome| outcome.after.leave_screen());
+        }
+    }
+
+    fn set_made(&mut self, made: Made) {
+        let after = Picture::new(made.after.clone());
+        let (wide, high) = made.after.size();
+        let same = |outcome: &Outcome| {
+            let before = &outcome.made.choices;
+            wide * high <= KEEP_OTHER && (before.size, before.trim) == (made.choices.size, made.choices.trim)
+        };
+        self.other = self.made.take().filter(same);
+        self.other.iter_mut().for_each(|outcome| outcome.after.leave_screen());
+        (self.made, self.failed) = (Some(Outcome { made, after }), None);
     }
 
     fn ready(&self, trim: bool) -> bool {
@@ -92,12 +147,12 @@ impl Item {
     /// Forgets everything that takes much memory.
     fn close(&mut self) {
         (self.source, self.photo) = (None, None);
-        self.slots.iter_mut().for_each(|slot| slot.made = None);
+        self.slots.iter_mut().for_each(|slot| (slot.made, slot.other) = (None, None));
     }
 
     fn pixels(&self) -> usize {
         let count = |(wide, high): (usize, usize)| wide * high;
-        let made = self.slots.iter().filter_map(|slot| slot.made.as_ref());
+        let made = self.slots.iter().flat_map(|slot| slot.made.iter().chain(&slot.other));
         self.source.as_ref().map_or(0, |source| count(source.preview.size()))
             + made.map(|outcome| count(outcome.made.after.size())).sum::<usize>()
     }
@@ -115,8 +170,22 @@ pub struct SingleMode {
     events: Receiver<Event>,
     items: Vec<Item>,
     selected: Option<PathBuf>,
-    /// For the first size of the next logo.
-    bleed: f32,
+    /// The selected ones in the list, also those that aren't in the preview.
+    marked: Vec<PathBuf>,
+    /// The size that was clicked, and what the mouse wheel changes for that.
+    picked: Option<u64>,
+    wheel: Option<Tool>,
+    notches: f32,
+    /// The size that is being fixed, or waits for that.
+    fixing: Option<u64>,
+    /// The size that gets a colour for its outline from where is clicked next.
+    picking: Option<u64>,
+    /// What is held down to see a size without its fix.
+    held: Option<Held>,
+    /// Whether changes go to every size from now on, once that was ticked or unticked.
+    pub every_size: Option<bool>,
+    /// Something to say for a moment.
+    pub message: Option<String>,
     /// Since when something is being opened or made.
     busy: Option<Instant>,
     pub saving: bool,
@@ -131,15 +200,8 @@ pub struct SingleMode {
     clock: u64,
 }
 
-/// What the rest of the app should do.
-#[derive(Default)]
-pub struct Wishes {
-    pub keep_settings: bool,
-    pub paste: bool,
-}
-
 impl SingleMode {
-    pub fn new(ctx: &egui::Context, bleed: f32) -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         let wake = ctx.clone();
         let (commands, events) = single_worker::start(move || wake.request_repaint());
         Self {
@@ -147,7 +209,15 @@ impl SingleMode {
             events,
             items: Vec::new(),
             selected: None,
-            bleed,
+            marked: Vec::new(),
+            picked: None,
+            wheel: None,
+            notches: 0.0,
+            fixing: None,
+            picking: None,
+            held: None,
+            every_size: None,
+            message: None,
             busy: None,
             saving: false,
             closed: None,
@@ -169,9 +239,7 @@ impl SingleMode {
 
     pub fn add(&mut self, files: Vec<PathBuf>) {
         self.clearing = false;
-        // The first new one is shown.
-        let new = files.iter().find(|path| is_image(path) || is_pdf(path)).cloned();
-        for path in files {
+        for path in files.iter().cloned() {
             let status = match is_image(&path) || is_pdf(&path) {
                 true => Status::Waiting,
                 false => Status::Unreadable("This kind of file can't be used".into()),
@@ -183,26 +251,18 @@ impl SingleMode {
                 None => self.items.push(Item::new(path, status)),
             }
         }
+        // The first new one is shown.
+        let new = put_last(&mut self.items, &files, |item| &item.path);
         let first = || self.items.iter().find(|item| !item.is_broken()).map(|item| item.path.clone());
-        if let Some(path) = new.or_else(|| self.selected.is_none().then(first).flatten()) {
+        if let Some(path) = new.first().cloned().or_else(|| self.selected.is_none().then(first).flatten()) {
             self.select(path);
         }
-    }
-
-    pub fn choose(&mut self) {
-        if let Some(files) = choose_files("Choose logos") {
-            self.add(files);
+        if !new.is_empty() {
+            self.marked = new;
         }
     }
 
-    /// Shows a logo, if it is in the list and can be used.
-    pub fn show(&mut self, path: &Path) {
-        if self.items.iter().any(|item| item.path == path && !item.is_broken()) {
-            self.select(path.to_owned());
-        }
-    }
-
-    fn select(&mut self, path: PathBuf) {
+    pub fn select(&mut self, path: PathBuf) {
         if self.selected.as_ref() == Some(&path) {
             return;
         }
@@ -220,6 +280,12 @@ impl SingleMode {
         self.selected = Some(path);
         self.view = WHOLE_SHEET;
         self.lines.clear();
+        self.let_go();
+    }
+
+    /// Stops changing the size that was clicked.
+    fn let_go(&mut self) {
+        (self.picked, self.wheel, self.picking, self.fixing) = (None, None, None, None);
     }
 
     fn place(&self) -> Option<usize> {
@@ -234,20 +300,26 @@ impl SingleMode {
         if self.busy.is_some() || self.saving {
             return;
         }
-        let trim = settings.saving.trim;
+        let trim = settings.saving.single.trim;
+        for slot in self.items.iter_mut().flat_map(|item| &mut item.slots) {
+            slot.swap(trim);
+        }
         // The sizes of the logo on screen, and then what the others look like.
         let on_screen = self.place().filter(|&at| !self.items[at].is_broken());
         let waits = |item: &Item| item.slots.is_empty() && !item.is_broken();
         let to_make = on_screen.and_then(|at| {
             let item = &self.items[at];
-            let source = item.source.as_ref()?;
-            let slot = item.slots.iter().find(|slot| !slot.ready(trim))?;
-            Some((at, Command::Make {
-                file: item.path.clone(),
-                number: slot.number,
-                source: source.clone(),
-                choices: slot.choices(trim),
-            }))
+            let (file, source) = (item.path.clone(), item.source.clone()?);
+            if let Some(slot) = item.slots.iter().find(|slot| !slot.ready(trim)) {
+                return Some((at, Command::Make { file, number: slot.number, source, choices: slot.choices(trim) }));
+            }
+            // Then whatever its buttons are waiting for.
+            let unknown = |slot: &&Slot| slot.fix.solid.is_some_and(|solid| solid.colour.is_none()) && slot.outline.is_none();
+            if let Some(slot) = item.slots.iter().find(unknown) {
+                return Some((at, Command::Outline { file, number: slot.number, source, choices: slot.choices(trim) }));
+            }
+            let slot = item.slots.iter().find(|slot| Some(slot.number) == self.fixing)?;
+            Some((at, Command::AutoFix { file, number: slot.number, source, choices: slot.choices(trim) }))
         });
         let (at, command) = match to_make {
             Some(found) => found,
@@ -273,12 +345,13 @@ impl SingleMode {
         let (path, status) = match event {
             Event::Opened(path, source) => {
                 self.busy = None;
-                self.clock += 1;
-                let (number, bleed, trim) = (self.clock, self.bleed, settings.saving.trim);
+                let trim = settings.saving.single.trim;
                 if let Some(item) = self.items.iter_mut().find(|item| item.path == path) {
                     if item.slots.is_empty() {
-                        let size = source.own_size(true, bleed, trim);
-                        item.slots.push(Slot { number, size, made: None, failed: None });
+                        for size in source.first_sizes(&settings.new_logos, trim) {
+                            self.clock += 1;
+                            item.slots.push(Slot::new(self.clock, size, Fix::nothing(0)));
+                        }
                     }
                     item.thumb = Some(Thumb::new(&*source.preview));
                     item.photo = Some(Picture::new(source.preview.clone()));
@@ -295,15 +368,43 @@ impl SingleMode {
                     item.progress = None;
                     if let Some(slot) = item.slots.iter_mut().find(|slot| slot.number == number) {
                         match result {
-                            Ok(made) => {
-                                let after = Picture::new(made.after.clone());
-                                (slot.made, slot.failed) = (Some(Outcome { made, after }), None);
-                            }
-                            Err(why) => slot.failed = Some((slot.choices(settings.saving.trim), why)),
+                            Ok(made) => slot.set_made(made),
+                            Err(why) => slot.failed = Some((slot.choices(settings.saving.single.trim), why)),
                         }
                     }
                 }
                 self.make_room();
+                return;
+            }
+            Event::AutoFix(path, number, new) => {
+                self.busy = None;
+                if self.fixing.take() == Some(number)
+                    && let Some(item) = self.items.iter_mut().find(|item| item.path == path)
+                    && let Some(slot) = item.slots.iter_mut().find(|slot| slot.number == number)
+                {
+                    match new {
+                        None => self.message = Some("This logo has no streaks in its bleed".into()),
+                        Some(fix) if fix == Fix::nothing(0) => self.message = Some("No setting makes this bleed better".into()),
+                        Some(fix) if fix == slot.fix => {
+                            self.message = Some("These are already the best settings for this logo".into());
+                        }
+                        Some(fix) => {
+                            (slot.found, slot.fix) = (Some((fix, slot.fix)), fix);
+                            if settings.saving.single.bleed {
+                                item.status.save_again();
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            Event::Outline(path, number, colour) => {
+                self.busy = None;
+                if let Some(item) = self.items.iter_mut().find(|item| item.path == path)
+                    && let Some(slot) = item.slots.iter_mut().find(|slot| slot.number == number)
+                {
+                    slot.outline = Some(colour);
+                }
                 return;
             }
             Event::SavingDone => {
@@ -349,6 +450,39 @@ impl SingleMode {
         for item in &mut self.items {
             item.close();
             (item.progress, item.thumb) = (None, None);
+            item.slots.iter_mut().for_each(|slot| slot.outline = None);
+        }
+        self.let_go();
+    }
+
+    /// The file on the screen, if it can be used.
+    pub fn usable(&self) -> Option<&Path> {
+        self.place().map(|at| &self.items[at]).filter(|item| !item.is_broken()).map(|item| &*item.path)
+    }
+
+    /// Opens a file again after something was taken out of it.
+    pub fn reopen(&mut self, ctx: &egui::Context, file: &Path, settings: &Settings) {
+        let Some(at) = self.items.iter().position(|item| item.path == file) else { return };
+        if self.busy.take().is_some() {
+            // It can be about how it was before.
+            let wake = ctx.clone();
+            (self.commands, self.events) = single_worker::start(move || wake.request_repaint());
+        }
+        let trim = settings.saving.single.trim;
+        let item = &mut self.items[at];
+        // Sizes that nobody chose are found again.
+        let first = item.source.as_ref().map(|source| source.first_sizes(&settings.new_logos, trim));
+        if first.is_some_and(|first| item.slots.iter().map(|slot| slot.size).eq(first)) && item.slots.iter().all(|slot| !slot.is_fixed()) {
+            item.slots.clear();
+        }
+        item.close();
+        for slot in &mut item.slots {
+            (slot.outline, slot.found, slot.failed, slot.back) = (None, None, None, false);
+        }
+        (item.progress, item.thumb) = (None, None);
+        item.status = Status::Waiting;
+        if self.selected.as_deref() == Some(file) {
+            self.let_go();
         }
     }
 
@@ -365,8 +499,8 @@ impl SingleMode {
         let files = self.items.iter().filter(|item| which(item)).map(|item| ToSave {
             file: item.path.clone(),
             source: item.source.clone(),
-            sizes: item.slots.iter().map(|s| (s.size, s.made.as_ref().map(|outcome| outcome.made.clone()))).collect(),
-            bleed: self.bleed,
+            sizes: item.slots.iter().map(|s| (s.size, s.fix, s.made.as_ref().map(|outcome| outcome.made.clone()))).collect(),
+            new: settings.new_logos,
         });
         let files = files.collect();
         self.saving = true;
@@ -390,10 +524,7 @@ impl SingleMode {
 
     /// The list of logos and what to save.
     pub fn side(&mut self, ui: &mut Ui, settings: &mut Settings) -> Wishes {
-        let [add, paste] = add_buttons(ui);
-        if add {
-            self.choose();
-        }
+        let [choose, paste] = add_buttons(ui);
         match list_header(ui, self.items.iter().map(|item| &item.status), &mut self.clearing, self.saving) {
             Some(Clearing::All) => {
                 self.items.clear();
@@ -414,12 +545,10 @@ impl SingleMode {
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
             output: &mut settings.saving.single,
             as_image: None,
-            with_original: true,
-            close_saved: &mut settings.close_saved,
             saved: saved.as_deref(),
         };
         let room = (ui.available_height() - footer.height()).max(60.0);
-        let mut save_only = None;
+        let (mut save_only, mut moved, mut background) = (None, None, false);
         let rows = self.items.iter().map(|item| Row {
             path: &item.path,
             status: &item.status,
@@ -428,47 +557,54 @@ impl SingleMode {
             ready: item.is_broken() || !item.slots.is_empty(),
             thumb: item.thumb.as_ref(),
         });
-        let can_save = !self.saving && footer.output.any();
-        match list(ui, room, settings.backdrop, can_save, rows) {
+        let options = ListOptions {
+            height: room,
+            backdrop: settings.backdrop,
+            mode: Mode::Single,
+            saving: self.saving,
+            can_save: footer.output.any(),
+        };
+        match list(ui, &options, &mut self.marked, rows) {
             Some(Picked::Select(path)) => self.select(path),
-            Some(Picked::Save(path)) => save_only = Some(path),
-            Some(Picked::Remove(path)) if !self.saving => self.take_off(|item| item.path == path),
-            _ => {}
+            Some(Picked::Save(paths)) => save_only = Some(paths),
+            Some(Picked::Remove(paths)) => self.take_off(|item| paths.contains(&item.path)),
+            Some(Picked::Move(paths, mode)) => {
+                self.take_off(|item| paths.contains(&item.path));
+                moved = Some((paths, mode));
+            }
+            Some(Picked::Background(path)) => {
+                self.select(path);
+                background = true;
+            }
+            Some(Picked::Send(..)) | None => {}
         }
+        let trim = footer.output.trim;
         let pressed = footer.show(ui);
+        if settings.saving.single.trim != trim {
+            self.view = WHOLE_SHEET;
+        }
         if pressed.again {
             self.save_again();
         }
-        if let Some(path) = save_only {
-            self.save(settings, |item| item.path == path);
+        if let Some(paths) = save_only {
+            self.save(settings, |item| paths.contains(&item.path) && !item.is_broken());
         } else if pressed.save {
             self.save(settings, |item| item.status.can_save());
         }
-        Wishes { keep_settings: pressed.changed, paste }
+        Wishes { keep_settings: pressed.changed, paste, choose, moved, background }
     }
 
     /// The sizes of the logo on screen. Gives true when the settings should be kept.
     pub fn controls(&mut self, ui: &mut Ui, settings: &mut Settings) -> bool {
-        let before = (settings.saving.trim, settings.divided);
+        let before = (settings.divided, settings.new_logos);
         ui.add_enabled_ui(!self.saving, |ui| {
             scroll_controls(ui, |ui| self.all_controls(ui, settings));
         });
-        if settings.saving.trim != before.0 {
-            self.save_again();
-            self.view = WHOLE_SHEET;
-        }
-        (settings.saving.trim, settings.divided) != before
+        (settings.divided, settings.new_logos) != before
     }
 
     fn all_controls(&mut self, ui: &mut Ui, settings: &mut Settings) {
-        let trim = &mut settings.saving.trim;
-        tick(ui, trim, "No empty space around the logo")
-            .on_hover_text("The page ends right at the logo and its bleed, instead of where the file ends");
-        let trim = *trim;
-        ui.add_space(8.0);
-        look::divider(ui);
-        ui.add_space(8.0);
-
+        let trim = settings.saving.single.trim;
         let Some(at) = self.place() else { return };
         let item = &mut self.items[at];
         let Some(source) = item.source.clone() else { return };
@@ -487,10 +623,6 @@ impl SingleMode {
             look::divider(ui);
             ui.add_space(8.0);
         }
-        if changed && let Some(slot) = item.slots.first() {
-            // The next logo starts with it.
-            self.bleed = slot.size.bleed;
-        }
         if let Some(number) = remove {
             item.slots.remove(number);
             (changed, self.view) = (true, WHOLE_SHEET);
@@ -500,18 +632,29 @@ impl SingleMode {
             let name = ["Add second size", "Add third size", "Add fourth size"][count.clamp(1, 3) - 1];
             if ui.add_sized([ui.available_width(), 34.0], Button::new(name)).clicked() {
                 self.clock += 1;
-                let last = item.slots.last().map_or(source.own_size(true, self.bleed, trim), |slot| slot.size);
-                let (least, most) = source.sizes(last.tall, trim);
-                // Half of the last one, on a whole number if possible.
-                let half = if last.cm >= 4.0 { (last.cm / 2.0).round() } else { last.cm / 2.0 };
-                let size = Size { cm: half.clamp(least, most), ..last };
-                item.slots.push(Slot { number: self.clock, size, made: None, failed: None });
+                let last = item.slots.last();
+                let size = source.new_size(&settings.new_logos, count, last.map(|slot| slot.size), trim);
+                let fix = last.map_or(Fix::nothing(0), |slot| slot.fix);
+                item.slots.push(Slot::new(self.clock, size, fix));
                 (changed, self.view) = (true, WHOLE_SHEET);
                 self.lines.clear();
             }
         }
         if changed {
             item.status.save_again();
+        }
+        ui.add_space(6.0);
+        let mut new = settings.new_logos;
+        new.count = item.slots.len().max(1);
+        for (new, slot) in new.sizes.iter_mut().zip(&item.slots) {
+            *new = NewSize { fixed: true, tall: slot.size.tall, cm: slot.size.cm, bleed: slot.size.bleed };
+        }
+        let button = Button::new("Use these sizes for new logos");
+        let size = [ui.available_width(), 30.0];
+        let button = ui.add_enabled_ui(new != settings.new_logos, |ui| ui.add_sized(size, button)).inner;
+        let button = button.on_hover_text("Every logo you add from now on starts with these sizes and bleeds. Also in the settings");
+        if button.on_disabled_hover_text("New logos already start with these").clicked() {
+            settings.new_logos = new;
         }
         if item.slots.len() > 1 {
             ui.add_space(12.0);
@@ -566,15 +709,31 @@ impl SingleMode {
         let on_screen = self.place();
         let waiting = on_screen.is_some_and(|at| {
             let item = &self.items[at];
-            item.slots.is_empty() || item.slots.iter().any(|slot| !slot.ready(settings.saving.trim))
+            item.slots.is_empty() || item.slots.iter().any(|slot| !slot.ready(settings.saving.single.trim))
         });
+        let saying = match (self.picking, self.picked, self.wheel) {
+            (Some(_), ..) => PICK_A_COLOUR.to_owned(),
+            (None, Some(_), Some(tool)) => format!("Scroll to change {}, Escape when done", tool.name()),
+            (None, None, _) if self.shown == Shown::Bleed && on_screen.is_some() => "Click the logo to fix its bleed".into(),
+            _ => String::new(),
+        };
         status_line(ui, below, |ui| {
             if busy && waiting {
                 ui.add(egui::Spinner::new().size(14.0));
                 ui.label(RichText::new("Adding bleed…").weak());
+            } else {
+                ui.add(Label::new(RichText::new(saying).weak()).truncate());
             }
         });
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if escape && self.picking.take().is_none() {
+            (self.picked, self.wheel) = (None, None);
+        }
+        if self.saving {
+            self.let_go();
+        }
         let shown = match () {
+            () if self.picking.is_some() => Shown::Original,
             () if canvas.held(ui, settings.original) => Shown::Original,
             () if canvas.held(ui, settings.path) => Shown::Mask,
             () => self.shown,
@@ -604,7 +763,8 @@ impl SingleMode {
         let corner = around.min.to_vec2();
         let mut view = View { middle: self.view.middle - corner, zoom: self.view.zoom };
         let closest = 32.0 / made().map(scale_of).fold(scale_of(first), f32::min);
-        let spot = canvas.part(below_name(spaces[active])).look(ui, &mut view, around.size(), closest, true);
+        let use_wheel = self.wheel.is_none() || self.picked.is_none();
+        let spot = canvas.part(below_name(spaces[active])).look(ui, &mut view, around.size(), closest, use_wheel);
         self.view = View { middle: view.middle + corner, zoom: view.zoom };
 
         // What every size gets of the window.
@@ -618,6 +778,8 @@ impl SingleMode {
             spaces.clone()
         };
         let line = look(ui).line;
+        // Where each logo is: its size, its part of the window, and where it is in that.
+        let mut places = Vec::new();
         for (number, slot) in item.slots.iter_mut().enumerate() {
             let (space, strip) = (spaces[number], strips[number]);
             if strip.width() < 1.0 {
@@ -636,8 +798,13 @@ impl SingleMode {
                 zoom: spot.zoom * scale,
             };
             let page = outcome.after.size();
+            let pixels = ui.ctx().pixels_per_point();
+            let [left, top, right, bottom] = outcome.made.logo.map(|v| v as f32);
+            let room = slot.size.bleed / 25.4 * DPI as f32;
+            let corners = [vec2(left - room, top - room), vec2(right + room, bottom + room)];
+            let area = Rect::from_points(&corners.map(|corner| place.in_window(corner, pixels)));
+            places.push((slot.number, strip, area, place, outcome.made.logo));
             if divided {
-                let pixels = ui.ctx().pixels_per_point();
                 let [from, to] = [Vec2::ZERO, page].map(|corner| place.in_window(corner, pixels));
                 let painter = ui.painter().with_clip_rect(strip);
                 look::crop_marks(&painter, Rect::from_min_max(from, to), look(ui).marks);
@@ -676,8 +843,157 @@ impl SingleMode {
         }
         // The line has its own cursor.
         let on_line = divided && pointer.is_some_and(|pointer| strips[1..].iter().any(|s| (s.left() - pointer.x).abs() < GRIP));
-        if !on_line {
-            canvas.show_cursor(CursorIcon::Grab);
+        if on_line {
+            return;
+        }
+        let over = pointer.and_then(|pointer| places.iter().find(|(_, strip, area, ..)| strip.intersect(*area).contains(pointer)));
+        let clicked = if canvas.response.clicked() { canvas.response.interact_pointer_pos() } else { None };
+        if let Some(number) = self.picking {
+            if let Some(pointer) = clicked
+                && let Some((.., place, logo)) = places.iter().find(|(_, strip, ..)| strip.contains(pointer))
+            {
+                // The colour of the pixel in the file that is there.
+                let at = place.on_sheet(pointer, ui.ctx().pixels_per_point());
+                let [left, top, right, _] = source.logo.map(|v| v as f32);
+                let times = (right - left) / (logo[2] - logo[0]) as f32;
+                let own = vec2(left, top) + (at - vec2(logo[0] as f32, logo[1] as f32)) * times;
+                let sheet = source.preview.sheet();
+                let inside = own.x >= 0.0 && own.y >= 0.0 && own.x < sheet.width as f32 && own.y < sheet.height as f32;
+                if inside
+                    && let Some(colour) = plain_colour(sheet.visible(own.y as usize * sheet.width + own.x as usize))
+                    && let Some(slot) = item.slots.iter_mut().find(|slot| slot.number == number)
+                {
+                    slot.fix.solid = slot.fix.solid.map(|solid| Solid { colour: Some(colour), ..solid });
+                    self.picking = None;
+                    if settings.saving.single.bleed {
+                        item.status.save_again();
+                    }
+                }
+            }
+            return canvas.show_cursor(CursorIcon::Crosshair);
+        }
+        if shown != Shown::Bleed || self.saving {
+            return canvas.show_cursor(CursorIcon::Grab);
+        }
+        let over = over.map(|(number, ..)| *number);
+        if clicked.is_some() {
+            (self.picked, self.wheel) = (over, None);
+        }
+        canvas.show_cursor(if over.is_some() { CursorIcon::PointingHand } else { CursorIcon::Grab });
+        let [chosen, pointed_at] = look::on_backdrop(ui, settings.backdrop);
+        for (number, strip, area, ..) in &places {
+            let painter = ui.painter().with_clip_rect(*strip);
+            if Some(*number) == self.picked {
+                look::corners(&painter, area.expand(6.0), 12.0, Stroke::new(2.0, chosen));
+            } else if Some(*number) == over {
+                look::corners(&painter, area.expand(6.0), 12.0, Stroke::new(1.5, pointed_at));
+            }
+        }
+        self.change_fix(ui, &canvas, settings, over);
+    }
+
+    /// The bar with what can be done for the size that was clicked, and the keys for that.
+    fn change_fix(&mut self, ui: &mut Ui, canvas: &Canvas, settings: &Settings, over: Option<u64>) {
+        let Some(at) = self.place() else { return };
+        let item = &mut self.items[at];
+        let Some(number) = over.or(self.picked) else { return };
+        // Keys work on the size under the pointer, and give it the mouse wheel.
+        let mut switch = None;
+        let solid = item.slots.iter().any(|slot| slot.number == number && slot.fix.solid.is_some());
+        if let Some(tool) = Tool::ALL.into_iter().find(|tool| canvas.pressed(ui, tool.key(settings))) {
+            if solid {
+                (self.picked, self.message) = (Some(number), Some(SOLID_IS_ON.into()));
+            } else {
+                let again = self.picked == Some(number) && self.wheel == Some(tool);
+                switch = Some((tool, !again));
+                (self.picked, self.wheel, self.notches) = (Some(number), (!again).then_some(tool), 0.0);
+            }
+        }
+        let mut auto = canvas.pressed(ui, settings.auto);
+        let mut hold = canvas.pressed(ui, settings.before).then_some(Held::Key);
+        if auto || hold.is_some() {
+            self.picked = Some(number);
+        }
+        let Some(picked) = self.picked else { return };
+        let (sizes, mut every) = (item.slots.len(), self.every_size.unwrap_or(settings.every_size));
+        let Some(slot) = item.slots.iter_mut().find(|slot| slot.number == picked) else {
+            self.picked = None;
+            return;
+        };
+        let before = slot.fix;
+        let mut after = before;
+        if let Some((tool, on)) = switch
+            && tool.is_on(&after) != on
+        {
+            tool.switch(&mut after, on);
+        }
+        if let Some(tool) = self.wheel {
+            self.notches += canvas.notches(ui);
+            tool.turn(&mut after, &mut self.notches);
+        }
+        let (fixing, mut pick) = (self.fixing == Some(picked), false);
+        let after = canvas.bar(ui, |ui| {
+            ui.horizontal(|ui| {
+                let name = |ui: &mut Ui, key: Hold| {
+                    if matches!(key, Hold::Key(_)) {
+                        ui.label(RichText::new(key.name()).weak());
+                    }
+                };
+                auto |= auto_button(ui, fixing, slot.is_found(), after.solid.is_some(), settings);
+                name(ui, settings.auto);
+                ui.add_space(8.0);
+                if before_button(ui, "Hold for before", slot.is_fixed(), slot.back, settings) {
+                    hold = Some(Held::Button);
+                }
+                name(ui, settings.before);
+            });
+            ui.add_space(4.0);
+            let after = fix_controls(ui, after, settings, self.wheel, None, slot.outline, &mut pick);
+            if sizes > 1 {
+                ui.add_space(4.0);
+                tick(ui, &mut every, "Change the bleed of every size").on_hover_text("What is changed here is done to the other sizes too");
+            }
+            after
+        });
+        if every != self.every_size.unwrap_or(settings.every_size) {
+            self.every_size = Some(every);
+        }
+        self.wheel = self.wheel.filter(|tool| tool.is_on(&after) && after.solid.is_none());
+        if pick {
+            self.picking = Some(picked);
+        }
+        slot.fix = after;
+        if auto && after.solid.is_some() {
+            self.message = Some(SOLID_IS_ON.into());
+        } else if auto && slot.is_found() {
+            slot.fix = slot.found.take().map_or(after, |(_, undone)| undone);
+        } else if auto {
+            self.fixing = Some(picked);
+        }
+        match hold {
+            Some(_) if !slot.is_fixed() => self.message = Some(NOT_FIXED.into()),
+            Some(held) if self.held.is_none() => (self.held, slot.back) = (Some(held), true),
+            _ => {}
+        }
+        if slot.fix != before {
+            // Each size keeps its own logo.
+            let fix = slot.fix;
+            if every && sizes > 1 {
+                for other in item.slots.iter_mut().filter(|other| other.number != picked) {
+                    other.fix = Fix { logo: other.fix.logo, ..fix };
+                }
+            }
+            if settings.saving.single.bleed {
+                item.status.save_again();
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// Goes back to how it is now once this is let go.
+    pub fn stop_looking_back(&mut self, ui: &Ui, settings: &Settings) {
+        if self.held.take_if(|held| !held.is_held(ui, settings)).is_some() {
+            self.items.iter_mut().flat_map(|item| &mut item.slots).for_each(|slot| slot.back = false);
         }
     }
 }
@@ -848,7 +1164,7 @@ mod tests {
             mode.work(settings);
             let ready = |item: &Item| item.is_broken() || !item.slots.is_empty();
             let at = mode.place().unwrap();
-            let made = mode.items[at].slots.iter().all(|slot| slot.ready(settings.saving.trim));
+            let made = mode.items[at].slots.iter().all(|slot| slot.ready(settings.saving.single.trim));
             if mode.busy.is_none() && made && mode.items.iter().all(ready) {
                 return;
             }
@@ -867,7 +1183,8 @@ mod tests {
         picture.save(&file).unwrap();
         let ctx = Context::default();
         let mut settings = Settings::default();
-        let mut mode = SingleMode::new(&ctx, 1.0);
+        settings.new_logos.sizes[0].bleed = 1.0;
+        let mut mode = SingleMode::new(&ctx);
         mode.add(vec![file.clone(), "notes.txt".into()]);
         finish(&mut mode, &settings);
         std::fs::remove_file(&file).unwrap();
@@ -882,7 +1199,7 @@ mod tests {
         };
         frame(&mut mode, &settings, vec![]);
         let size = Size { tall: true, cm: 6.0, bleed: 4.0 };
-        mode.items[0].slots.push(Slot { number: 99, size, made: None, failed: None });
+        mode.items[0].slots.push(Slot::new(99, size, Fix::nothing(0)));
         finish(&mut mode, &settings);
         let logos: Vec<[usize; 4]> = mode.items[0].slots.iter().map(|slot| slot.made.as_ref().unwrap().made.logo).collect();
         // 1 mm is 12 pixels, 4 mm is 48.
@@ -919,6 +1236,41 @@ mod tests {
         frame(&mut mode, &settings, vec![Input::PointerMoved(to)]);
         frame(&mut mode, &settings, button(to, false));
         assert!(mode.lines[0] > 0.55 && mode.view.zoom.is_none(), "{:?}", mode.lines);
+
+        // A click on one of them is for its bleed, and looking back takes no time.
+        mode.lines = vec![0.5];
+        let here = pos2(300.0, 300.0);
+        frame(&mut mode, &settings, vec![Input::PointerMoved(here)]);
+        frame(&mut mode, &settings, button(here, true));
+        frame(&mut mode, &settings, button(here, false));
+        assert_eq!(mode.picked, Some(mode.items[0].slots[0].number));
+        mode.items[0].slots[0].fix = Fix { clean: 2, ..Fix::nothing(0) };
+        finish(&mut mode, &settings);
+        let slot = &mut mode.items[0].slots[0];
+        assert!(slot.made.as_ref().unwrap().made.choices.fix.clean == 2 && slot.other.is_some());
+        slot.back = true;
+        assert!(!slot.ready(true));
+        slot.swap(true);
+        assert!(slot.ready(true));
+    }
+
+    #[test]
+    fn new_logos_start_with_the_chosen_sizes() {
+        let file = std::env::temp_dir().join(format!("bleed-maker-starts-{}.png", std::process::id()));
+        let picture = image::RgbaImage::from_pixel(600, 300, image::Rgba([20, 60, 200, 255]));
+        picture.save(&file).unwrap();
+        let (ctx, mut settings) = (Context::default(), Settings::default());
+        settings.new_logos.count = 3;
+        settings.new_logos.sizes[0] = NewSize { fixed: true, tall: false, cm: 10.0, bleed: 1.0 };
+        settings.new_logos.sizes[1] = NewSize { fixed: true, tall: false, cm: 20.0, bleed: 2.0 };
+        let mut mode = SingleMode::new(&ctx);
+        mode.add(vec![file.clone()]);
+        finish(&mut mode, &settings);
+        std::fs::remove_file(&file).unwrap();
+        let sizes: Vec<Size> = mode.items[0].slots.iter().map(|slot| slot.size).collect();
+        let size = |tall, cm, bleed| Size { tall, cm, bleed };
+        assert_eq!(sizes, [size(false, 10.0, 1.0), size(false, 20.0, 2.0), size(true, 5.0, 0.6)]);
+        assert_eq!(mode.marked, [file]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Turns images into vectors away from the window, one at a time.
 
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -10,11 +11,14 @@ use std::{
 };
 
 use crate::{
+    Mode,
     image_file,
+    pieces::keep_drawing,
     preview::Photo,
-    settings::Saving,
+    settings::{LineUp, Saving},
+    single::resample,
     vector::{Choices, Drawing, Drawn, Source, from_sheet, open_image},
-    worker::{Made, Parts, load, save_files},
+    worker::{Made, Parts, load, save_files, unless_it_breaks},
     write::Art,
 };
 
@@ -22,6 +26,8 @@ pub enum Command {
     Open(PathBuf),
     Draw { file: PathBuf, source: Arc<Source>, choices: Choices },
     Save { files: Vec<ToSave>, saving: Saving },
+    /// Make files of the shapes, for another mode.
+    Keep { files: Vec<ToSave>, mode: Mode },
 }
 
 /// An image to save, with whatever is already worked out for it.
@@ -43,6 +49,8 @@ pub enum Event {
     Saved(PathBuf, Vec<PathBuf>),
     NotSaved(PathBuf, String),
     SavingDone,
+    /// With why some of them couldn't be made.
+    Kept(Vec<PathBuf>, Mode, Option<String>),
 }
 
 pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Event>) {
@@ -69,6 +77,16 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
                     let with_bleed = Drawn::new(drawing, true);
                     tell(Event::Drawn(file, choices, Arc::new(plain), Arc::new(with_bleed)));
                 }
+                Command::Keep { files, mode } => {
+                    let (mut kept, mut problem) = (Vec::new(), None);
+                    for todo in files {
+                        match unless_it_breaks(|| keep_drawing(&todo.file.clone(), &*draw(todo)?)) {
+                            Ok(file) => kept.push(file),
+                            Err(why) => problem = Some(why),
+                        }
+                    }
+                    tell(Event::Kept(kept, mode, problem));
+                }
                 Command::Save { files, saving } => {
                     for todo in files {
                         let file = todo.file.clone();
@@ -94,7 +112,8 @@ fn open(file: &Path) -> Result<Source, String> {
     }
 }
 
-fn save(todo: ToSave, saving: &Saving, made: &mut Made) -> Result<Vec<PathBuf>, String> {
+/// The shapes of an image, if it has any.
+fn draw(todo: ToSave) -> Result<Arc<Drawing>, String> {
     let ToSave { file, source, choices, drawing, bleed } = todo;
     let drawing = match drawing {
         Some(drawing) => drawing,
@@ -103,15 +122,36 @@ fn save(todo: ToSave, saving: &Saving, made: &mut Made) -> Result<Vec<PathBuf>, 
             Arc::new(source.draw(&choices.unwrap_or_else(|| Choices::new(&source, bleed))))
         }
     };
-    if drawing.mask.is_empty() {
-        return Err("Everything in this image is see-through".into());
-    }
+    if drawing.mask.is_empty() { Err("Everything in this image is see-through".into()) } else { Ok(drawing) }
+}
+
+fn save(todo: ToSave, saving: &Saving, made: &mut Made) -> Result<Vec<PathBuf>, String> {
+    let file = todo.file.clone();
+    let drawing = draw(todo)?;
     let output = saving.vector;
+    // The artwork as it was, where it is on the page with bleed.
+    let original = if output.original {
+        let own = if image_file::is_pdf(&file) { load(&file, false)? } else { image_file::open(&file)?.to_plain_sheet(true) };
+        let times = (drawing.width as f64 - 2.0 * drawing.margin) / own.width as f64;
+        Some(Cow::Owned(resample(&own, times, [-drawing.margin / times; 2], [drawing.width, drawing.height])))
+    } else {
+        None
+    };
+    let area = drawing.area();
+    let size = (drawing.width, drawing.height);
+    let mask = output.mask.then(|| (Cow::Borrowed(&drawing.mask[..]), size));
+    let mut parts = Parts { original, art: None, mask, line_up: LineUp::NOTHING };
+    let drawing = match output.trim {
+        true => {
+            parts = parts.cropped(area, output);
+            Arc::new(drawing.cropped(area))
+        }
+        false => drawing.clone(),
+    };
     let sheet = (output.bleed && saving.as_image).then(|| drawing.to_sheet());
     let art = output.bleed.then(|| sheet.as_ref().map_or(Art::Vector(&drawing), Art::Picture));
-    let mask = output.mask.then_some((&drawing.mask[..], (drawing.width, drawing.height)));
     let mut new = Vec::new();
-    save_files(&file, "", saving, output, made, Parts { original: None, art, mask }, &mut new)?;
+    save_files(&file, "", saving, output, made, Parts { art, ..parts }, &mut new)?;
     Ok(new)
 }
 
@@ -138,12 +178,25 @@ mod tests {
             let new = save(todo, &saving, &mut made).unwrap();
             new.iter().map(|f| f.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>()
         };
-        let apart = Output { bleed: true, mask: true, original: false, together: false, original_apart: false };
+        let apart = Output::BOTH;
         assert_eq!(try_save(apart, false), ["square bleed.pdf", "square mask.pdf"]);
         assert_eq!(try_save(Output { together: true, ..apart }, false), ["square bleed and mask.pdf"]);
         assert_eq!(try_save(apart, true), ["square bleed.pdf", "square mask.pdf"]);
 
         let sheet = read_sheet(&folder.join("square bleed.pdf"), false).unwrap();
+
+        // The original goes with it, also when the empty space is cut off.
+        for (trim, size) in [(false, (300, 200)), (true, (136, 136))] {
+            let wanted = Output { original: true, path: true, trim, ..apart };
+            assert_eq!(try_save(wanted, true), ["square bleed.pdf", "square mask.pdf", "square original.pdf"]);
+            let [bleed, original] = ["bleed", "original"].map(|name| {
+                read_sheet(&folder.join(format!("square {name}.pdf")), false).unwrap()
+            });
+            assert!(bleed.width.abs_diff(size.0) <= 2 && bleed.height.abs_diff(size.1) <= 2, "{}", bleed.width);
+            // The image itself is filled to its edges, so that stays whole.
+            assert_eq!((original.width, original.height), (300, 200));
+            assert!(original.pixels[100 * 300 + 60][1] > 200 && original.pixels[5][4] == 255);
+        }
         std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!((sheet.width, sheet.height), (300, 200));
         let at = |x: usize, y: usize| sheet.pixels[y * 300 + x];

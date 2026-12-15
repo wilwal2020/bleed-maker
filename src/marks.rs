@@ -3,6 +3,8 @@
 //! They are rings with a cross in them and solid boxes, in the rich black of the
 //! sheet template, standing on their own close to the edge of the sheet.
 
+use rayon::prelude::*;
+
 use crate::sheet::{Pixel, Sheet};
 
 /// All in pixels at 300 dpi.
@@ -12,21 +14,22 @@ const LARGEST: usize = 150;
 
 pub fn set_apart(sheet: &mut Sheet) {
     let (w, h) = (sheet.width, sheet.height);
+    let black_near_the_edge = |(y, row): (usize, &[Pixel])| -> Vec<usize> {
+        let middle = if y >= EDGE && y + EDGE < h { EDGE..w.saturating_sub(EDGE) } else { 0..0 };
+        let near = (0..w).filter(|x| !middle.contains(x));
+        near.filter(|&x| is_template_black(row[x])).map(|x| y * w + x).collect()
+    };
+    let found = sheet.pixels.par_chunks(w).enumerate().flat_map_iter(black_near_the_edge);
+    let found: Vec<usize> = found.collect();
     let mut seen = vec![false; w * h];
-    for y in 0..h {
-        for x in 0..w {
-            if y >= EDGE && y + EDGE < h && x >= EDGE && x + EDGE < w {
-                continue; // the middle of the sheet
-            }
-            let start = y * w + x;
-            if seen[start] || !is_template_black(sheet.pixels[start]) {
-                continue;
-            }
-            if let Some(mark) = shape_at(sheet, &mut seen, start) {
-                for at in mark {
-                    sheet.marks.push((at, sheet.pixels[at]));
-                    sheet.pixels[at] = [0; 5];
-                }
+    for start in found {
+        if seen[start] || !is_template_black(sheet.pixels[start]) {
+            continue;
+        }
+        if let Some(mark) = shape_at(sheet, &mut seen, start) {
+            for at in mark {
+                sheet.marks.push((at, sheet.pixels[at]));
+                sheet.pixels[at] = [0; 5];
             }
         }
     }

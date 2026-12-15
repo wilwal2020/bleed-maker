@@ -12,9 +12,10 @@ use eframe::egui::{
 };
 
 use crate::{
+    Mode,
     image_file::{KINDS, is_image, is_pdf},
-    look::{self, AROUND, BACKDROP, bold, look, number, slide, tick},
-    settings::{Hold, Output, WIDEST},
+    look::{self, AROUND, bold, look, number, slide, tick},
+    settings::{Backdrop, Hold, Output, Settings, WIDEST},
     thumb::Thumb,
 };
 
@@ -69,10 +70,23 @@ pub struct Row<'a> {
     pub path: &'a Path,
     pub status: &'a Status,
     pub progress: Option<&'a Progress>,
+    /// Shown in the preview.
     pub chosen: bool,
     /// Opened and worked out.
     pub ready: bool,
     pub thumb: Option<&'a Thumb>,
+}
+
+/// What a mode wants the rest of the app to do.
+#[derive(Default)]
+pub struct Wishes {
+    pub keep_settings: bool,
+    pub paste: bool,
+    pub choose: bool,
+    /// Files that go to another mode.
+    pub moved: Option<(Vec<PathBuf>, Mode)>,
+    /// Go to where the background of the file on the screen can be removed.
+    pub background: bool,
 }
 
 /// Asks for images and PDFs.
@@ -84,9 +98,25 @@ pub fn choose_files(title: &str) -> Option<Vec<PathBuf>> {
 /// What was done with the list.
 pub enum Picked {
     Select(PathBuf),
-    /// Save only this one.
-    Save(PathBuf),
-    Remove(PathBuf),
+    /// Save only these.
+    Save(Vec<PathBuf>),
+    Remove(Vec<PathBuf>),
+    /// Take them to another mode.
+    Move(Vec<PathBuf>, Mode),
+    /// Add the shapes that were made of them to another mode.
+    Send(Vec<PathBuf>, Mode),
+    /// Go to where its background can be removed.
+    Background(PathBuf),
+}
+
+/// How the list looks, and what can be done with it.
+pub struct ListOptions {
+    pub height: f32,
+    pub backdrop: Backdrop,
+    pub mode: Mode,
+    pub saving: bool,
+    /// Whether there is anything to make.
+    pub can_save: bool,
 }
 
 /// What to take off the list.
@@ -109,50 +139,107 @@ pub fn scroll_controls(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     });
 }
 
-/// The files, with a picture of each on a background this bright. They can be saved
-/// one by one if there is something to make, and not while others are being saved.
-pub fn list<'a>(
-    ui: &mut Ui,
-    height: f32,
-    backdrop: f32,
-    can_save: bool,
-    rows: impl Iterator<Item = Row<'a>>,
-) -> Option<Picked> {
-    let mut picked = None;
-    ScrollArea::vertical().max_height(height).auto_shrink([false, false]).show(ui, |ui| {
-        for row in rows {
-            let response = draw_row(ui, &row, backdrop);
+/// The files, with a picture of each. `marked` are the selected ones, of which one is in the
+/// preview: more of them with Ctrl or Shift. A right-click tells what can be done with those.
+pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, rows: impl Iterator<Item = Row<'a>>) -> Option<Picked> {
+    let rows: Vec<Row> = rows.collect();
+    marked.retain(|path| rows.iter().any(|row| row.path == path));
+    let chosen = rows.iter().position(|row| row.chosen);
+    if let Some(chosen) = chosen.map(|at| rows[at].path).filter(|chosen| marked.iter().all(|path| path != chosen)) {
+        *marked = vec![chosen.to_owned()];
+    }
+    let (mut picked, mut clicked) = (None, None);
+    ScrollArea::vertical().max_height(options.height).auto_shrink([false, false]).show(ui, |ui| {
+        for (at, row) in rows.iter().enumerate() {
+            let is_marked = marked.iter().any(|path| path == row.path);
+            let response = draw_row(ui, row, is_marked, options.backdrop);
             let seen = egui::Id::unique("chosen file");
             if row.chosen && ui.data(|d| d.get_temp::<PathBuf>(seen)).as_deref() != Some(row.path) {
-                // One that was just added can be below the others.
-                response.scroll_to_me(None);
+                // One that was just added can be below the others, with more below it.
+                response.scroll_to_me((marked.len() > 1).then_some(Align::Min));
                 ui.data_mut(|d| d.insert_temp(seen, row.path.to_owned()));
             }
             if response.clicked() {
-                picked = Some(Picked::Select(row.path.to_owned()));
+                clicked = Some(at);
             }
             response.context_menu(|ui| {
-                let can_save = can_save && !matches!(row.status, Status::Unreadable(_));
-                if ui.add_enabled(can_save, Button::new("Save only this file")).clicked() {
-                    picked = Some(Picked::Save(row.path.to_owned()));
-                    ui.close();
-                }
-                if ui.button("Remove from the list").clicked() {
-                    picked = Some(Picked::Remove(row.path.to_owned()));
-                    ui.close();
-                }
+                let these = if is_marked { marked.clone() } else { vec![row.path.to_owned()] };
+                picked = file_menu(ui, options, these, matches!(row.status, Status::Unreadable(_))).or(picked.take());
             });
         }
     });
+    if let Some(at) = clicked {
+        let path = rows[at].path.to_owned();
+        let (more, up_to) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
+        match chosen {
+            Some(from) if up_to => {
+                *marked = rows[from.min(at)..=from.max(at)].iter().map(|row| row.path.to_owned()).collect();
+            }
+            Some(_) if more && marked.contains(&path) => {
+                // Another one takes its place in the preview.
+                marked.retain(|other| *other != path);
+                if rows[at].chosen {
+                    picked = marked.last().cloned().map(Picked::Select);
+                }
+            }
+            Some(_) if more => marked.push(path),
+            _ => {
+                *marked = vec![path.clone()];
+                picked = Some(Picked::Select(path));
+            }
+        }
+    }
     picked
+}
+
+/// What can be done with files in the list.
+fn file_menu(ui: &mut Ui, options: &ListOptions, files: Vec<PathBuf>, unreadable: bool) -> Option<Picked> {
+    ui.set_min_width(190.0);
+    let count = files.len();
+    let these = |one: &str, more: &str| if count == 1 { one.to_owned() } else { more.replace('#', &count.to_string()) };
+    let (free, can_save) = (!options.saving, options.can_save && !options.saving && !(count == 1 && unreadable));
+    let mut picked = None;
+    let mut item = |ui: &mut Ui, on: bool, name: String, what: &dyn Fn(Vec<PathBuf>) -> Picked| {
+        if ui.add_enabled(on, Button::new(name)).clicked() {
+            picked = Some(what(files.clone()));
+            ui.close();
+        }
+    };
+    item(ui, can_save, these("Save only this file", "Save only these # files"), &Picked::Save);
+    item(ui, free, these("Remove from the list", "Remove these # from the list"), &Picked::Remove);
+    if count == 1 {
+        ui.separator();
+        item(ui, !unreadable, "Remove its background".into(), &|files| Picked::Background(files[0].clone()));
+    }
+    ui.separator();
+    let others = || Mode::ALL.into_iter().filter(|(mode, _)| *mode != options.mode);
+    for (mode, name) in others() {
+        let text = format!("{} to {name}", these("Move file", "Move # files"));
+        item(ui, free, text, &|files| Picked::Move(files, mode));
+    }
+    if options.mode == Mode::Vector {
+        ui.separator();
+        for (mode, name) in others() {
+            let text = format!("{} to {name}", these("Send vector", "Send # vectors"));
+            item(ui, free && !unreadable, text, &|files| Picked::Send(files, mode));
+        }
+    }
+    picked
+}
+
+/// The files that are added, below the ones that are already there. What is added again goes
+/// down too. Gives the ones that can be used, which are then selected.
+pub fn put_last<T>(items: &mut Vec<T>, files: &[PathBuf], path: impl Fn(&T) -> &PathBuf) -> Vec<PathBuf> {
+    items.sort_by_key(|item| files.iter().position(|file| file == path(item)).map_or(0, |at| at + 1));
+    files.iter().filter(|file| is_image(file) || is_pdf(file)).cloned().collect()
 }
 
 /// Room for the picture of a file, and where the text beside it starts.
 const THUMB: Vec2 = vec2(48.0, 40.0);
 const TEXT: f32 = 62.0;
 
-fn draw_row(ui: &mut Ui, item: &Row, backdrop: f32) -> Response {
-    let fill = if item.chosen { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
+fn draw_row(ui: &mut Ui, item: &Row, marked: bool, backdrop: Backdrop) -> Response {
+    let fill = if item.chosen || marked { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
     // Room for a small picture on the left.
     let margin = Margin { left: TEXT as i8, right: 8, top: 8, bottom: 9 };
     let frame = Frame::new().fill(fill).corner_radius(2).inner_margin(margin);
@@ -203,7 +290,7 @@ fn draw_row(ui: &mut Ui, item: &Row, backdrop: f32) -> Response {
         draw_check(ui, egui::pos2(place.right() - 16.0, row.inner), colour);
     }
     let row = row.response.interact(Sense::click()).on_hover_text(item.path.display().to_string());
-    row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, item.chosen, file_name(item.path)));
+    row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, item.chosen || marked, file_name(item.path)));
     row
 }
 
@@ -272,10 +359,6 @@ pub struct Footer<'a> {
     pub output: &'a mut Output,
     /// Whether vector artwork is saved as an image.
     pub as_image: Option<&'a mut bool>,
-    /// Whether the artwork as it was can be saved too.
-    pub with_original: bool,
-    /// Take files off the list once they are saved.
-    pub close_saved: &'a mut bool,
     /// The last file that was made.
     pub saved: Option<&'a Path>,
 }
@@ -298,9 +381,8 @@ const GAP: f32 = 8.0;
 
 impl Footer<'_> {
     pub fn height(&self) -> f32 {
-        let lines = f32::from(self.as_image.is_some()) + f32::from(self.with_original);
-        let more = lines * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP);
-        42.0 + 3.0 * (THIN + GAP) + more + 20.0
+        let lines = 6.0 + f32::from(self.as_image.is_some());
+        42.0 + lines * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP) + 20.0
     }
 
     pub fn show(mut self, ui: &mut Ui) -> Pressed {
@@ -323,44 +405,39 @@ impl Footer<'_> {
                 pressed.save = ui.add_enabled(ready, button).clicked();
             });
             ui.add_space(2.0);
+            let (before, output) = (*self.output, &mut *self.output);
             line(ui, THIN, &mut |ui| {
                 let about = "Takes files off the list once they are saved. One that couldn't be saved stays";
-                pressed.changed |= tick(ui, self.close_saved, "Close files when saved").on_hover_text(about).changed();
+                tick(ui, &mut output.close, "Close files when saved").on_hover_text(about);
             });
-
-            let (before, output) = (*self.output, &mut *self.output);
-            if self.with_original {
-                line(ui, THIN, &mut |ui| {
-                    let about = "Leaves the original out of the PDF with the others, and saves it as its own PDF";
-                    let on = !self.saving && output.original && output.together && output.more_than_one();
-                    ui.add_enabled_ui(on, |ui| tick(ui, &mut output.original_apart, "Original as separate file"))
-                        .inner
-                        .on_hover_text(about)
-                        .on_disabled_hover_text("For when both Original file and All in one are ticked");
-                });
-            }
             line(ui, THIN, &mut |ui| {
-                let (name, about, when) = match self.with_original {
-                    true => (
-                        "All in one",
-                        "One PDF with a layer for each: the original at the bottom, then the artwork with bleed, and the mask path on top",
-                        "For when more than one of the files is ticked",
-                    ),
-                    false => (
-                        "Both in one file",
-                        "One PDF with two layers: the artwork with bleed, and the mask path on top",
-                        "For when both the bleed file and the mask file are ticked",
-                    ),
-                };
-                ui.spacing_mut().item_spacing.x = 16.0;
-                if self.with_original {
-                    let about = "The logo without bleed, in the same size";
-                    ui.add_enabled_ui(!self.saving, |ui| tick(ui, &mut output.original, "Original file")).inner.on_hover_text(about);
-                }
-                ui.add_enabled_ui(!self.saving && output.more_than_one(), |ui| tick(ui, &mut output.together, name))
+                let about = "The page ends right at the artwork and its bleed, instead of where the file ends";
+                ui.add_enabled_ui(!self.saving, |ui| tick(ui, &mut output.trim, "No empty space around it")).inner.on_hover_text(about);
+            });
+            line(ui, THIN, &mut |ui| {
+                let about = "Puts a clipping path along the outside of the bleed. The mask keeps its own path, without bleed";
+                ui.add_enabled_ui(!self.saving && output.bleed, |ui| tick(ui, &mut output.path, "Path around the bleed"))
                     .inner
                     .on_hover_text(about)
-                    .on_disabled_hover_text(when);
+                    .on_disabled_hover_text("For when Bleed file is ticked");
+            });
+            line(ui, THIN, &mut |ui| {
+                let about = "Leaves the original out of the PDF with the others, and saves it as its own PDF";
+                let on = !self.saving && output.original && output.together && output.more_than_one();
+                ui.add_enabled_ui(on, |ui| tick(ui, &mut output.original_apart, "Original as separate file"))
+                    .inner
+                    .on_hover_text(about)
+                    .on_disabled_hover_text("For when both Original file and All in one are ticked");
+            });
+            line(ui, THIN, &mut |ui| {
+                ui.spacing_mut().item_spacing.x = 16.0;
+                let about = "The artwork without bleed, in the same size";
+                ui.add_enabled_ui(!self.saving, |ui| tick(ui, &mut output.original, "Original file")).inner.on_hover_text(about);
+                let about = "One PDF with a layer for each: the original at the bottom, then the artwork with bleed, and the mask path on top";
+                ui.add_enabled_ui(!self.saving && output.more_than_one(), |ui| tick(ui, &mut output.together, "All in one"))
+                    .inner
+                    .on_hover_text(about)
+                    .on_disabled_hover_text("For when more than one of the files is ticked");
             });
             line(ui, THIN, &mut |ui| {
                 ui.add_enabled_ui(!self.saving, |ui| {
@@ -387,6 +464,8 @@ impl Footer<'_> {
             pressed.again |= output.bleed && !before.bleed
                 || output.mask && !before.mask
                 || output.original && !before.original
+                || output.trim != before.trim
+                || output.bleed && output.path != before.path
                 || output.one_file() != before.one_file()
                 || output.original_inside() != before.original_inside();
             if let Some(to) = self.saved {
@@ -558,6 +637,8 @@ pub struct Canvas {
     pub response: Response,
     /// How much to keep free around the whole sheet.
     margin: f32,
+    /// Whether dragging moves the sheet. It always does with Space or the middle button.
+    pub drags: bool,
 }
 
 /// Where the sheet is drawn.
@@ -595,17 +676,17 @@ impl Canvas {
         let line = Stroke::new(1.0, look.line);
         ui.painter().hline(whole.x_range(), space.bottom(), line);
         let below = Rect::from_min_max(egui::pos2(whole.left(), space.bottom()), whole.max);
-        (Self { space, response, margin: AROUND }, below)
+        (Self { space, response, margin: AROUND, drags: true }, below)
     }
 
     pub fn sized(ui: &mut Ui, size: Vec2) -> Self {
         let (space, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-        Self { space, response, margin: 10.0 }
+        Self { space, response, margin: 10.0, drags: true }
     }
 
     /// Only this part of the window, that is dragged along with the rest.
     pub fn part(&self, space: Rect) -> Self {
-        Self { space, response: self.response.clone(), margin: self.margin }
+        Self { space, response: self.response.clone(), margin: self.margin, drags: self.drags }
     }
 
     /// How wide a whole sheet of this size is in the window, when it just fits.
@@ -683,6 +764,11 @@ impl Canvas {
         })
     }
 
+    /// Whether the sheet is moved around with Space or the middle button.
+    pub fn is_moving(&self, ui: &Ui) -> bool {
+        ui.input(|i| i.key_down(egui::Key::Space) || i.pointer.middle_down())
+    }
+
     /// Moves the view with the mouse. Zooms in until a sheet pixel is this many
     /// screen pixels. The wheel can be left for something else.
     pub fn look(&self, ui: &Ui, view: &mut View, sheet: Vec2, closest: f32, use_wheel: bool) -> Spot {
@@ -705,7 +791,7 @@ impl Canvas {
                 view.zoom = Some(zoom);
             }
         }
-        if response.dragged() {
+        if response.dragged() && (self.drags || self.is_moving(ui)) {
             middle -= response.drag_delta() * scale / zoom;
             view.zoom = Some(zoom);
             // Keep drawing without waiting for the next mouse message.
@@ -736,9 +822,15 @@ impl Canvas {
     /// Draws the pattern that shows which parts are empty. The painter only
     /// draws on the sheet.
     pub fn painter(&self, ui: &Ui, checkers: &mut Checkers, sheet: Vec2, spot: Spot) -> Painter {
+        self.painter_on(ui, checkers, Rect::from_min_size(Pos2::ZERO, sheet), spot)
+    }
+
+    /// The same for only a part of the sheet, given in its pixels.
+    pub fn painter_on(&self, ui: &Ui, checkers: &mut Checkers, part: Rect, spot: Spot) -> Painter {
         let scale = ui.ctx().pixels_per_point();
         let corner = spot.centre - spot.middle * spot.zoom / scale;
-        let area = Rect::from_min_size(corner, sheet * spot.zoom / scale).intersect(self.space);
+        let place = |pixel: Pos2| corner + pixel.to_vec2() * spot.zoom / scale;
+        let area = Rect::from_min_max(place(part.min), place(part.max)).intersect(self.space);
         let painter = ui.painter().with_clip_rect(area);
         // The pattern moves along with the sheet.
         let squares = Rect::from_min_size(
@@ -749,23 +841,22 @@ impl Canvas {
         painter
     }
 
-    pub fn show_cursor(self, over: CursorIcon) {
-        let cursor = if self.response.dragged() { CursorIcon::Grabbing } else { over };
-        self.response.on_hover_cursor(cursor);
+    pub fn show_cursor(&self, over: CursorIcon) {
+        let cursor = if self.response.dragged() && (self.drags || over == CursorIcon::Grab) { CursorIcon::Grabbing } else { over };
+        self.response.clone().on_hover_cursor(cursor);
     }
 }
 
 /// The pattern behind the sheet.
 pub struct Checkers {
-    /// From 0 to 1.
-    pub brightness: f32,
-    /// With the greys it was made of.
-    texture: Option<([u8; 2], TextureHandle)>,
+    pub backdrop: Backdrop,
+    /// With the colours it was made of.
+    texture: Option<([[u8; 3]; 2], TextureHandle)>,
 }
 
 impl Default for Checkers {
     fn default() -> Self {
-        Self { brightness: BACKDROP, texture: None }
+        Self { backdrop: Settings::default().backdrop, texture: None }
     }
 }
 
@@ -777,13 +868,13 @@ impl Checkers {
     }
 
     fn texture(&mut self, ui: &Ui) -> egui::TextureId {
-        let greys = look::backdrop(self.brightness);
-        if self.texture.as_ref().is_none_or(|(made_of, _)| *made_of != greys) {
-            let [a, b] = greys;
-            let pattern = egui::ColorImage::from_gray([2, 2], &[a, b, b, a]);
+        let colours = look::backdrop(self.backdrop);
+        if self.texture.as_ref().is_none_or(|(made_of, _)| *made_of != colours) {
+            let [a, b] = colours;
+            let pattern = egui::ColorImage::from_rgb([2, 2], [a, b, b, a].as_flattened());
             let options =
                 egui::TextureOptions { wrap_mode: egui::TextureWrapMode::Repeat, ..egui::TextureOptions::NEAREST };
-            self.texture = Some((greys, ui.ctx().load_texture("checkers", pattern, options)));
+            self.texture = Some((colours, ui.ctx().load_texture("checkers", pattern, options)));
         }
         self.texture.as_ref().expect("made above").1.id()
     }
@@ -826,7 +917,7 @@ pub fn primary<'a>(ui: &Ui, text: &str) -> Button<'a> {
 }
 
 /// The picture of a file, or an empty sheet while there is none.
-fn draw_thumb(ui: &Ui, room: Rect, item: &Row, backdrop: f32) {
+fn draw_thumb(ui: &Ui, room: Rect, item: &Row, backdrop: Backdrop) {
     let look = look(ui);
     let size = match item.thumb {
         Some(thumb) => thumb.size() * (room.width() / thumb.size().x).min(room.height() / thumb.size().y),

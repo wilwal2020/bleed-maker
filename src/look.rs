@@ -9,7 +9,7 @@ use eframe::egui::{
     style::HandleShape, vec2,
 };
 
-use crate::{sheet::DPI, theme::READY};
+use crate::{picker::colour_button, settings::Backdrop, sheet::DPI, theme::READY};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Look {
@@ -46,22 +46,28 @@ impl Look {
 /// Brightness of what is see-through, from 0 to 1, until it is changed.
 pub const BACKDROP: f32 = 0.89;
 
-/// The two greys of the squares behind a sheet.
-pub fn backdrop(brightness: f32) -> [u8; 2] {
-    let dark = (brightness * 238.0).round() as u8;
-    [dark, dark + 17]
+/// The two colours of the squares behind a sheet. They are the same if it is one colour.
+pub fn backdrop(backdrop: Backdrop) -> [[u8; 3]; 2] {
+    if backdrop.solid {
+        return [backdrop.colour; 2];
+    }
+    let dark = (backdrop.brightness * 238.0).round() as u8;
+    [[dark; 3], [dark + 17; 3]]
 }
 
 /// Their average, for behind something small.
-pub fn flat_backdrop(brightness: f32) -> Color32 {
-    Color32::from_gray(backdrop(brightness)[0] + 8)
+pub fn flat_backdrop(behind: Backdrop) -> Color32 {
+    let [[r, g, b], light] = backdrop(behind);
+    let more = (light[0] - r) / 2;
+    Color32::from_rgb(r + more, g + more, b + more)
 }
 
-/// What shows up on a background this bright: for the chosen logo, and for the one
-/// under the pointer.
-pub fn on_backdrop(ui: &Ui, brightness: f32) -> [Color32; 2] {
+/// What shows up on this background: for the chosen logo, and for the one under the
+/// pointer.
+pub fn on_backdrop(ui: &Ui, behind: Backdrop) -> [Color32; 2] {
     let [bright, dark] = look(ui).on_sheet;
-    if brightness > 0.55 { [bright, Color32::from_gray(90)] } else { [dark, Color32::from_gray(225)] }
+    let is_bright = if behind.solid { flat_backdrop(behind).intensity() > 0.52 } else { behind.brightness > 0.55 };
+    if is_bright { [bright, Color32::from_gray(90)] } else { [dark, Color32::from_gray(225)] }
 }
 
 /// The colours of the theme that is used.
@@ -248,21 +254,35 @@ pub fn slide(ui: &mut Ui, slider: Slider, width: f32) -> Response {
     .inner
 }
 
-/// The slider for how bright the see-through parts are. From right to left, as
-/// that side of the header.
-pub fn backdrop_slider(ui: &mut Ui, brightness: &mut f32) -> Response {
+/// What is behind the see-through parts: a slider for how bright that is, or one colour.
+/// From right to left, as that side of the header.
+pub fn backdrop_controls(ui: &mut Ui, behind: &mut Backdrop) {
     const ABOUT: &str = "How bright the see-through background is";
-    let slider = slide(ui, Slider::new(brightness, 0.0..=1.0).show_value(false), 84.0).on_hover_text(ABOUT);
-    slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, ABOUT));
-    let (place, icon) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
-    icon.on_hover_text(ABOUT);
-    let [dark, light] = backdrop(*brightness).map(Color32::from_gray);
-    ui.painter().rect_filled(place, 0.0, light);
-    for corner in [place.min, place.center()] {
-        ui.painter().rect_filled(Rect::from_min_size(corner, place.size() / 2.0), 0.0, dark);
+    const COLOUR: &str = "Colour of the see-through background";
+    let squares = !behind.solid;
+    let [dark, light] = backdrop(Backdrop { solid: false, ..*behind }).map(|[r, g, b]| Color32::from_rgb(r, g, b));
+    ui.add_enabled_ui(squares, |ui| {
+        let slider = slide(ui, Slider::new(&mut behind.brightness, 0.0..=1.0).show_value(false), 76.0);
+        let slider = slider.on_hover_text(ABOUT).on_disabled_hover_text("Turn off the solid colour to use this");
+        slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, squares, ABOUT));
+        let (place, icon) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+        icon.on_hover_text(ABOUT);
+        let fade = if squares { 1.0 } else { 0.4 };
+        ui.painter().rect_filled(place, 0.0, light.gamma_multiply(fade));
+        for corner in [place.min, place.center()] {
+            ui.painter().rect_filled(Rect::from_min_size(corner, place.size() / 2.0), 0.0, dark.gamma_multiply(fade));
+        }
+        ui.painter().rect_stroke(place, 0.0, Stroke::new(1.0, look(ui).rail), egui::StrokeKind::Outside);
+    });
+    ui.add_space(2.0);
+    ui.spacing_mut().item_spacing.x = 6.0;
+    let mut colour = behind.colour;
+    colour_button(ui, vec2(26.0, 20.0), &mut colour, COLOUR).on_hover_text("One colour behind the artwork. Click to choose it");
+    if colour != behind.colour {
+        (behind.colour, behind.solid) = (colour, true);
     }
-    ui.painter().rect_stroke(place, 0.0, Stroke::new(1.0, look(ui).rail), egui::StrokeKind::Outside);
-    slider
+    let on = tick(ui, &mut behind.solid, "").on_hover_text("One colour behind the artwork, instead of the squares");
+    on.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, behind.solid, "Solid background colour"));
 }
 
 /// A small button on top of a picture, to go to where it came from.

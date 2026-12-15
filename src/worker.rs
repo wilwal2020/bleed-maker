@@ -1,6 +1,7 @@
 //! Does the slow work away from the window, one file at a time.
 
 use std::{
+    borrow::Cow,
     collections::HashMap,
     io::{Read, Seek, SeekFrom},
     panic::{AssertUnwindSafe, catch_unwind},
@@ -20,13 +21,15 @@ use crate::{
     image_file,
     judge::Bad,
     logos::Logos,
-    preview::{Look, Preview},
+    preview::Preview,
     read::read_sheet,
-    settings::{Output, Saving, WIDEST},
+    settings::{LineUp, Output, Saving, WIDEST},
     sheet::{DPI, Sheet},
+    single::{cut as cut_sheet, visible_area},
     thumb::Thumb,
     trace::{Shape, trace},
     twins::twins,
+    vector::shifted,
     write::{self, Art},
 };
 
@@ -125,7 +128,8 @@ pub enum Event {
     AutoFix { file: PathBuf, bleed: f32, logo: usize, fix: Option<Fix> },
     /// Red, green and blue on screen.
     Outline { file: PathBuf, logo: usize, colour: [u8; 3] },
-    After(PathBuf, f32, Vec<Fix>, Arc<Preview>),
+    /// With the part of the sheet that isn't empty.
+    After(PathBuf, f32, Vec<Fix>, Arc<Preview>, Option<[usize; 4]>),
     Changed { file: PathBuf, bleed: f32, fix: Fix, patch: Patch },
     Mask(PathBuf, Mask),
     Unreadable(PathBuf, String),
@@ -171,7 +175,10 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> Workers {
                         Ok(Preview::new(with_bleed(&before, bleed, &fixes)))
                     });
                     tell(match made {
-                        Ok(after) => Event::After(file, bleed, fixes, Arc::new(after)),
+                        Ok(after) => {
+                            let area = visible_area(after.sheet());
+                            Event::After(file, bleed, fixes, Arc::new(after), area)
+                        }
                         Err(why) => Event::Unreadable(file, why),
                     });
                 }
@@ -270,7 +277,7 @@ fn unpack(last: &mut Option<Unpacked>, suspect: Arc<Suspect>) -> &Unpacked {
 const AROUND: usize = 12;
 
 /// Bad spots with fewer pixels of streaks than this can hardly be seen.
-const TOO_SMALL: f32 = 25.0;
+const TOO_SMALL: f32 = 12.0;
 
 fn open(file: &Path, look: bool, keep_rgb: bool) -> Result<(Original, Option<Vec<Suspect>>), String> {
     let mut sheet = load(file, keep_rgb)?;
@@ -345,29 +352,64 @@ pub type Made = HashMap<PathBuf, PathBuf>;
 fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Vec<PathBuf>, String> {
     let ToSave { file, fixes, before, after, mask } = todo;
     let output = saving.bleed;
+    // The mask alone needs to know how large the sheet is, and what is on it.
+    let missing = output.original || output.mask && mask.is_none() || !output.bleed || after.is_none();
     let before = match before {
-        Some(before) => Some(before),
-        None if output.mask && mask.is_none() || output.bleed && after.is_none() => Some(open(&file, false, saving.keep_rgb)?.0),
-        None => None,
+        None if missing => Some(open(&file, false, saving.keep_rgb)?.0),
+        before => before,
     };
     let opened = || before.as_ref().expect("opened when something is missing");
-    let after = output.bleed.then(|| after.unwrap_or_else(|| Arc::new(Preview::new(with_bleed(opened(), bleed, &fixes)))));
-    let opened_one = before.as_ref().map(|before| &before.preview);
-    let size = after.as_ref().or(opened_one).map_or((0, 0), |sheet| sheet.size());
+    let after = match after {
+        None if output.bleed => Some(Arc::new(Preview::new(with_bleed(opened(), bleed, &fixes)))),
+        after => after,
+    };
+    let sheet = after.as_ref().filter(|_| output.bleed).unwrap_or_else(|| &opened().preview).sheet();
+    let has_marks = !sheet.marks.is_empty();
     let mask = output.mask.then(|| mask.unwrap_or_else(|| Arc::new(trace(opened().preview.sheet()))));
-    let art = after.as_ref().map(|after| Art::Picture(after.sheet()));
-    let (mask, mut new) = (mask.as_ref().map(|mask| (&mask[..], size)), Vec::new());
-    save_files(&file, "", saving, output, made, Parts { original: None, art, mask }, &mut new)?;
+    let size = (sheet.width, sheet.height);
+    let mut parts = Parts {
+        original: output.original.then(|| Cow::Borrowed(opened().preview.sheet())),
+        art: output.bleed.then_some(Art::Picture(sheet)),
+        mask: mask.as_ref().map(|mask| (Cow::Borrowed(&mask[..]), size)),
+        line_up: if has_marks || !saving.line_up.only_marked { saving.line_up } else { LineUp::NOTHING },
+    };
+    let cropped;
+    if output.trim
+        && let Some(area) = visible_area(sheet)
+    {
+        if output.bleed {
+            cropped = cut_sheet(sheet, area);
+            parts.art = Some(Art::Picture(&cropped));
+        }
+        parts = Parts { art: parts.art, ..parts.cropped(area, output) };
+    }
+    let mut new = Vec::new();
+    save_files(&file, "", saving, output, made, parts, &mut new)?;
     Ok(new)
 }
 
 /// What can be saved of one artwork. All of the same size, unless they get their own
 /// files.
 pub struct Parts<'a> {
-    pub original: Option<&'a Sheet>,
+    pub original: Option<Cow<'a, Sheet>>,
     pub art: Option<Art<'a>>,
     /// With the size of its page.
-    pub mask: Option<(&'a [Shape], (usize, usize))>,
+    pub mask: Option<(Cow<'a, [Shape]>, (usize, usize))>,
+    /// What makes the mask as large as the artwork.
+    pub line_up: LineUp,
+}
+
+impl Parts<'_> {
+    /// Only this part of the original and the mask. An original that is saved by itself
+    /// needs no room for bleed.
+    pub fn cropped(self, area @ [left, top, right, bottom]: [usize; 4], output: Output) -> Self {
+        let original = self.original.map(|sheet| {
+            let own = if output.original_inside() { None } else { visible_area(&sheet) };
+            Cow::Owned(cut_sheet(&sheet, own.unwrap_or(area)))
+        });
+        let mask = self.mask.map(|(shapes, _)| (Cow::Owned(shifted(&shapes, [left, top])), (right - left, bottom - top)));
+        Self { original, mask, ..self }
+    }
 }
 
 /// Saves these, on their own or together. `label` comes after the name of the artwork,
@@ -388,23 +430,30 @@ pub fn save_files(
         made.insert(to.clone(), file.to_owned());
         to
     };
-    let Parts { mut original, art, mask } = parts;
+    let Parts { mut original, art, mask, line_up } = parts;
     let one_file = output.one_file();
+    // Along the outside of the bleed.
+    let around = art.filter(|_| output.path).map(|art| match art {
+        Art::Picture(sheet) => trace(sheet),
+        Art::Vector(drawing) => trace(&drawing.to_sheet()),
+    });
+    let around = around.as_deref();
     if one_file {
         // From the bottom up.
-        let below = original.take_if(|_| output.original_inside()).map(|sheet| ("Original", Art::Picture(sheet)));
+        let below = original.take_if(|_| output.original_inside());
+        let below = below.as_ref().map(|sheet| ("Original", Art::Picture(sheet)));
         let arts: Vec<(&str, Art)> = below.into_iter().chain(art.map(|art| ("Artwork", art))).collect();
-        let mask = mask.map(|(mask, _)| (mask, saving.line_up));
-        write::save_together(&arts, mask, &place(&saving.together_ending)).map_err(not_saved)?;
+        let mask = mask.as_ref().map(|(mask, _)| (&mask[..], line_up));
+        write::save_together(&arts, around, mask, &place(&saving.together_ending)).map_err(not_saved)?;
     }
     if let Some(art) = art.filter(|_| !one_file) {
-        write::save_art(art, &place(&saving.bleed_ending)).map_err(not_saved)?;
+        write::save_art(art, around, &place(&saving.bleed_ending)).map_err(not_saved)?;
     }
-    if let Some((mask, size)) = mask.filter(|_| !one_file) {
-        write::save_mask(mask, saving.line_up, size, &place(&saving.mask_ending)).map_err(not_saved)?;
+    if let Some((mask, size)) = mask.as_ref().filter(|_| !one_file) {
+        write::save_mask(mask, line_up, *size, &place(&saving.mask_ending)).map_err(not_saved)?;
     }
     if let Some(original) = original {
-        write::save_pdf(original, &place(&saving.original_ending)).map_err(not_saved)?;
+        write::save_pdf(&original, &place(&saving.original_ending)).map_err(not_saved)?;
     }
     Ok(())
 }
@@ -485,12 +534,56 @@ mod tests {
         assert_eq!(new, in_folder(&["fox bleed and mask.pdf"]));
 
         // Artwork with the same name from two places, saved in one new folder.
-        let only_bleed = Output { bleed: true, mask: false, original: false, together: true, original_apart: false };
+        let only_bleed = Output { mask: false, together: true, ..Output::BOTH };
         saving = Saving { folder: Some(folder.join("out/new")), grouped: true, bleed: only_bleed, ..Saving::default() };
         let first = save(artwork("a/cow.pdf"), 0.6, &saving, &mut made).unwrap();
         let second = save(artwork("b/cow.pdf"), 0.6, &saving, &mut made).unwrap();
         assert_eq!(first, in_folder(&["out/new/cow/cow bleed.pdf"]));
         assert_eq!(second, in_folder(&["out/new/cow/cow bleed 2.pdf"]));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn everything_can_be_cut_off_and_gets_a_path() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-options-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut sheet = Sheet::new(400, 300);
+        for y in 100..180 {
+            sheet.pixels[y * 400 + 150..][..100].fill([0, 250, 0, 0, 255]);
+        }
+        let file = folder.join("pink.pdf");
+        write::save_artwork(&sheet, DPI, &file).unwrap();
+        let mut made = Made::new();
+        let mut try_save = |output: Output, only_marked: bool| {
+            let line_up = LineUp { dots: true, frame: false, only_marked };
+            let saving = Saving { bleed: output, line_up, ..Saving::default() };
+            let todo = ToSave { file: file.clone(), fixes: Vec::new(), before: None, after: None, mask: None };
+            save(todo, 12.0 / DPI as f32 * 25.4, &saving, &mut made).unwrap()
+        };
+        let size = |file: &Path| {
+            let sheet = read_sheet(file, false).unwrap();
+            (sheet.width, sheet.height, sheet.pixels.iter().filter(|pixel| pixel[4] > 127).count())
+        };
+        let all = Output { original: true, ..Output::BOTH };
+        let new = try_save(all, false);
+        let [bleed, mask, original] = [0, 1, 2].map(|at| size(&new[at]));
+        assert!((bleed.0, bleed.1) == (400, 300) && bleed.2 > 124 * 104 - 200);
+        assert_eq!((original, (mask.0, mask.1)), ((400, 300, 8000), (400, 300)));
+        let dots = |file: &Path| size(file).2 > 0 && read_sheet(file, false).unwrap().pixels[0][4] > 0;
+        assert!(dots(&new[1]));
+        // It has no registration marks.
+        assert!(!dots(&try_save(all, true)[1]));
+
+        let cut = Output { trim: true, path: true, ..all };
+        let new = try_save(cut, true);
+        let [trimmed, mask, original] = [0, 1, 2].map(|at| size(&new[at]));
+        assert!(trimmed.2.abs_diff(bleed.2) < 80, "{trimmed:?} {bleed:?}");
+        assert!((trimmed.0, trimmed.1) == (124, 104) && (mask.0, mask.1) == (124, 104) && original == (100, 80, 8000));
+        let sheet = read_sheet(&new[1], false).unwrap();
+        assert_eq!([5, 20, 110, 118].map(|x| sheet.pixels[50 * 124 + x][4] > 0), [false, true, true, false]);
+        // In one file they are all as large.
+        let new = try_save(Output { together: true, ..cut }, true);
+        assert!(new.len() == 1 && size(&new[0]) == trimmed, "{:?}", size(&new[0]));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -532,7 +625,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 let (corner, original) = suspect.original.open();
                 let opened = start.elapsed();
-                let fix = Fix { clean: 2, even: Some(0.5), ..Fix::nothing(suspect.bad.logo) };
+                let fix = Fix { clean: 2, skip: 2, even: Some(0.5), ..Fix::nothing(suspect.bad.logo) };
                 let start = std::time::Instant::now();
                 let alone = change_bleed(&original, corner, pixels(mm), &logos, fix);
                 let made = start.elapsed();
@@ -548,7 +641,7 @@ mod tests {
                     let (corner, original) = suspect.original.open();
                     let opened = start.elapsed();
                     let fix = auto_fix(&original, corner, pixels(mm), &logos, suspect.bad.logo);
-                    println!("  auto {} {:?} {:?} opened {opened:.2?} all {:.2?}", suspect.bad.logo, fix.map(|f| (f.clean, f.even)), suspect.bad.area, start.elapsed());
+                    println!("  auto {} {:?} {:?} opened {opened:.2?} all {:.2?}", suspect.bad.logo, fix.map(|f| (f.clean, f.skip, f.even)), suspect.bad.area, start.elapsed());
                 }
                 println!("auto for all: {:.2?}", start.elapsed());
                 continue;
@@ -556,6 +649,7 @@ mod tests {
             (0..logos.count()).for_each(|i| println!("  {i} {:?}", logos.area(i)));
             let start = std::time::Instant::now();
             let fix = |s: &[f32]| Fix {
+                skip: 0,
                 logo: logos.near(s[0], s[1]).unwrap(),
                 clean: s[2] as usize,
                 even: Some(s[3]).filter(|v| *v >= 0.0),

@@ -84,6 +84,17 @@ impl Logos {
         (logo != NONE).then_some(logo as usize)
     }
 
+    /// Which pixels of a row belong to this logo, from `left` on.
+    pub fn row_of(&self, logo: usize, left: usize, y: usize, row: &mut [bool]) {
+        let cells = self.cells.get(y / CELL * self.wide..).unwrap_or_default();
+        let mut from = 0;
+        while from < row.len() {
+            let to = ((left + from) / CELL * CELL + CELL - left).min(row.len());
+            row[from..to].fill(cells.get((left + from) / CELL) == Some(&(logo as u32)));
+            from = to;
+        }
+    }
+
     /// The logo at or right beside a place on the sheet.
     pub fn near(&self, x: f32, y: f32) -> Option<usize> {
         let (x, y) = ((x / CELL as f32).floor() as isize, (y / CELL as f32).floor() as isize);
@@ -107,7 +118,7 @@ impl Logos {
         self.boxes[logo]
     }
 
-    #[cfg(test)]
+    /// How many there are.
     pub fn count(&self) -> usize {
         self.boxes.len()
     }

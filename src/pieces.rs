@@ -1,0 +1,323 @@
+//! Makes files out of a part of another file: one page of a PDF, or what was selected on
+//! a sheet. Shapes stay shapes where that is possible.
+
+use std::path::{Path, PathBuf};
+
+use lopdf::{Dictionary, Document, Object, Stream};
+use rayon::prelude::*;
+use tiny_skia::{FillRule, PathBuilder, Transform};
+
+use crate::{
+    edit::{self, Edits},
+    image_file,
+    paste::place_for_piece,
+    pdf,
+    read::{cut_sheet, draw_page, number, resolve},
+    settings::short_name,
+    sheet::{DPI, Sheet},
+    thumb::Thumb,
+    vector::Drawing,
+    write,
+};
+
+/// Empty space around a piece, for its bleed, in millimetres.
+const ROOM: f64 = 5.5;
+
+fn failed(why: impl std::fmt::Display) -> String {
+    format!("Couldn't keep this part: {why}")
+}
+
+// ------------------------------------------------------------------- pages
+
+/// How many pages a PDF has. One if it can't be read, as that is told once it is opened.
+pub fn count_pages(file: &Path) -> u32 {
+    pdf::count_pages(file).map_or(1, |count| count.max(1))
+}
+
+/// A small picture of every page, as soon as it is there. Stops once it gives false.
+pub fn show_pages(file: &Path, mut show: impl FnMut(u32, Option<Thumb>) -> bool) {
+    /// Pixels per inch. Enough for something this small.
+    const SMALL: f64 = 36.0;
+    let Ok(doc) = pdf::open(file) else { return };
+    for page in doc.get_pages().into_keys() {
+        let drawn = crate::worker::unless_it_breaks(|| draw_page(&doc, Some(page), false, SMALL, &Edits::default(), false));
+        let thumb = drawn.ok().map(|drawn| {
+            let mut sheet = drawn.sheet;
+            crate::bleed::paint_marks(&mut sheet);
+            Thumb::of_page(&sheet)
+        });
+        if !show(page, thumb) {
+            return;
+        }
+    }
+}
+
+/// Each of these pages as a file of its own.
+pub fn take_pages(file: &Path, pages: &[u32]) -> Result<Vec<PathBuf>, String> {
+    let doc = pdf::open(file)?;
+    let all: Vec<u32> = doc.get_pages().into_keys().collect();
+    let take = |&page: &u32| {
+        let mut one = doc.clone();
+        let others: Vec<u32> = all.iter().copied().filter(|other| *other != page).collect();
+        one.delete_pages(&others);
+        one.prune_objects();
+        let to = place_for_piece(file, &format!("{} page {page}", short_name(file)), false).map_err(failed)?;
+        one.save(&to).map_err(failed)?;
+        Ok(to)
+    };
+    pages.iter().map(take).collect()
+}
+
+// -------------------------------------------------------------- selections
+
+/// What is inside of this outline, as a file of its own. Its corners go from 0 to 1
+/// across and down the picture.
+pub fn separate(file: &Path, outline: &[[f32; 2]]) -> Result<PathBuf, String> {
+    const NOTHING: &str = "There is nothing in the part you selected";
+    let name = format!("{} part", short_name(file));
+    let place = || place_for_piece(file, &name, true).map_err(failed);
+    let save = |sheet: Sheet, dpi: f64| {
+        let room = (ROOM / 25.4 * dpi).ceil() as usize;
+        let piece = crop(&sheet, outline, room).ok_or(NOTHING)?;
+        let to = place()?;
+        write::save_artwork(&piece, dpi, &to).map_err(failed)?;
+        Ok(to)
+    };
+    if image_file::is_image(file) {
+        let opened = image_file::open(file)?;
+        let dpi = opened.dpi;
+        return save(opened.to_plain_sheet(true), dpi);
+    }
+    let (mut doc, edits) = (pdf::open(file)?, edit::of(file));
+    let drawn = draw_page(&doc, None, true, DPI, &edits, false)?;
+    let mut sheet = drawn.sheet;
+    // What was deleted by hand is only on the picture.
+    if drawn.shapes && edits.cut.points.is_empty() && edits.erased.is_empty() {
+        let area = filled_area(&sheet, outline).ok_or(NOTHING)?;
+        let room = (ROOM / 25.4 * DPI).ceil();
+        let [left, top, right, bottom] = area.map(|v| v as f64);
+        let size = [sheet.width as f64, sheet.height as f64];
+        let page = [(left - room) / size[0], (top - room) / size[1], (right + room) / size[0], (bottom + room) / size[1]];
+        cut_page(&mut doc, outline, page).ok_or("Can't read this PDF")?;
+        let to = place()?;
+        doc.save(&to).map_err(failed)?;
+        // What was left out of it stays out.
+        edit::set(&to, Edits { hidden: edits.hidden, holes: edits.holes, ..Edits::default() });
+        return Ok(to);
+    }
+    let dpi = drawn.picture_dpi.unwrap_or(DPI).clamp(DPI, 1200.0).min((80e6 / sheet.pixels.len() as f64).sqrt() * DPI).max(DPI);
+    if dpi > DPI * 1.03 {
+        sheet = draw_page(&doc, None, true, dpi, &edits, false)?.sheet;
+    }
+    cut_sheet(&mut sheet, &edits, dpi / DPI);
+    save(sheet, dpi)
+}
+
+/// How much of every pixel is inside of the outline.
+fn inside(sheet: &Sheet, outline: &[[f32; 2]]) -> Option<tiny_skia::Mask> {
+    let mut path = PathBuilder::new();
+    for (i, &[x, y]) in outline.iter().enumerate() {
+        let (x, y) = (x * sheet.width as f32, y * sheet.height as f32);
+        if i == 0 { path.move_to(x, y) } else { path.line_to(x, y) }
+    }
+    path.close();
+    let mut mask = tiny_skia::Mask::new(sheet.width as u32, sheet.height as u32)?;
+    mask.fill_path(&path.finish()?, FillRule::Winding, true, Transform::identity());
+    Some(mask)
+}
+
+fn area_of(sheet: &Sheet, mask: &tiny_skia::Mask) -> Option<[usize; 4]> {
+    let wide = sheet.width;
+    let rows = sheet.pixels.par_chunks(wide).zip(mask.data().par_chunks(wide)).enumerate().filter_map(|(y, (row, mask))| {
+        let there = |x: &usize| row[*x][4] > 0 && mask[*x] > 0;
+        let (left, right) = ((0..wide).find(there)?, (0..wide).rev().find(there)?);
+        Some([left, y, right + 1, y + 1])
+    });
+    rows.reduce_with(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
+}
+
+/// Left, top, right and bottom of what there is inside of the outline.
+fn filled_area(sheet: &Sheet, outline: &[[f32; 2]]) -> Option<[usize; 4]> {
+    area_of(sheet, &inside(sheet, outline)?)
+}
+
+/// Only what is inside of the outline, with this much room around it.
+fn crop(sheet: &Sheet, outline: &[[f32; 2]], room: usize) -> Option<Sheet> {
+    let mask = inside(sheet, outline)?;
+    let [left, top, right, bottom] = area_of(sheet, &mask)?;
+    let mut piece = sheet.part(right - left + 2 * room, bottom - top + 2 * room);
+    piece.profile.clone_from(&sheet.profile);
+    let wide = piece.width;
+    piece.pixels.par_chunks_mut(wide).skip(room).take(bottom - top).enumerate().for_each(|(y, row)| {
+        let from = (top + y) * sheet.width + left;
+        for (x, out) in row[room..room + right - left].iter_mut().enumerate() {
+            let [c, m, y, k, opacity] = sheet.pixels[from + x];
+            let opacity = (u32::from(opacity) * u32::from(mask.data()[from + x]) + 127) / 255;
+            if opacity > 0 {
+                *out = [c, m, y, k, opacity as u8];
+            }
+        }
+    });
+    Some(piece)
+}
+
+/// Makes the only page smaller, and leaves out everything outside of the outline. `area`
+/// is the part that stays. Both go from 0 to 1 across and down the page.
+fn cut_page(doc: &mut Document, outline: &[[f32; 2]], area: [f64; 4]) -> Option<()> {
+    let id = *doc.get_pages().values().next()?;
+    let mut node = doc.get_dictionary(id).ok()?;
+    // It can have its size from something above it.
+    let edges = loop {
+        if let Ok(edges) = node.get(b"MediaBox") {
+            break resolve(doc, edges).as_array().ok()?.iter().filter_map(|v| number(resolve(doc, v))).collect::<Vec<_>>();
+        }
+        node = resolve(doc, node.get(b"Parent").ok()?).as_dict().ok()?;
+    };
+    let &[a, b, c, d] = &edges[..] else { return None };
+    let (left, top, wide, high) = (a.min(c), b.max(d), (c - a).abs(), (d - b).abs());
+    let place = |x: f64, y: f64| (left + x * wide, top - y * high);
+    // Nothing that was outside of the page may show up now.
+    let mut before = format!("q\n{left:.4} {:.4} {wide:.4} {high:.4} re\nW n\n", top - high);
+    for (i, &[x, y]) in outline.iter().enumerate() {
+        let (x, y) = place(f64::from(x), f64::from(y));
+        before += &format!("{x:.4} {y:.4} {}\n", if i == 0 { "m" } else { "l" });
+    }
+    before += "h\nW n\nq\n";
+    let mut contents = vec![Object::Reference(doc.add_object(Stream::new(Dictionary::new(), before.into_bytes())))];
+    contents.extend(doc.get_page_contents(id).into_iter().map(Object::Reference));
+    contents.push(Object::Reference(doc.add_object(Stream::new(Dictionary::new(), b"\nQ\nQ\n".to_vec()))));
+    let (from, to) = (place(area[0], area[3]), place(area[2], area[1]));
+    let page = doc.get_dictionary_mut(id).ok()?;
+    for name in ["CropBox", "TrimBox", "BleedBox", "ArtBox"] {
+        page.remove(name.as_bytes());
+    }
+    page.set("MediaBox", [from.0, from.1, to.0, to.1].map(|v| Object::Real(v)).to_vec());
+    page.set("Contents", contents);
+    Some(())
+}
+
+/// The shapes an image was turned into, as a file of its own.
+pub fn keep_drawing(file: &Path, drawing: &Drawing) -> Result<PathBuf, String> {
+    let to = place_for_piece(file, &format!("{} vector", short_name(file)), false).map_err(failed)?;
+    write::save_shapes(drawing, &to).map_err(failed)?;
+    Ok(to)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        read::{Drawn, draw_sheet, read_sheet},
+        settings::Saving,
+    };
+
+    const PAGE: &str = "0 1 0 0 k\n0 0 144 72 re\nf\n1 0 0 0 k\n10 10 30 30 re\nf\n0 0 1 0 k\n80 10 40 40 re\nf\n";
+
+    /// A pink page with a blue and a yellow block on it, and more pages if there should be.
+    fn pdf(name: &str, pages: &[&str]) -> PathBuf {
+        let mut doc = Document::with_version("1.4");
+        let tree = doc.new_object_id();
+        let kids: Vec<Object> = pages
+            .iter()
+            .map(|page| {
+                let contents = doc.add_object(Stream::new(Dictionary::new(), page.as_bytes().to_vec()));
+                let mut page = Dictionary::new();
+                page.set("Type", "Page");
+                page.set("Parent", tree);
+                page.set("Contents", contents);
+                doc.add_object(page).into()
+            })
+            .collect();
+        let mut root = Dictionary::new();
+        root.set("Type", "Pages");
+        root.set("Count", kids.len() as i64);
+        root.set("Kids", kids);
+        root.set("MediaBox", [0, 0, 144, 72].map(Object::Integer).to_vec());
+        doc.objects.insert(tree, root.into());
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", "Catalog");
+        catalog.set("Pages", tree);
+        let catalog = doc.add_object(catalog);
+        doc.trailer.set("Root", catalog);
+        let file = std::env::temp_dir().join(format!("bleed-maker-{name}-{}.pdf", std::process::id()));
+        doc.save(&file).unwrap();
+        file
+    }
+
+    #[test]
+    fn pages_become_files() {
+        let file = pdf("pages", &[PAGE, "1 0 0 0 k\n0 0 144 72 re\nf\n", "0 0 1 0 k\n0 0 72 72 re\nf\n"]);
+        assert_eq!(count_pages(&file), 3);
+        assert!(read_sheet(&file, false).is_err());
+        let mut seen = Vec::new();
+        show_pages(&file, |page, thumb| {
+            seen.push((page, thumb.is_some()));
+            true
+        });
+        assert_eq!(seen, [(1, true), (2, true), (3, true)]);
+        let made = take_pages(&file, &[2, 3]).unwrap();
+        let left = made.iter().map(|file| read_sheet(file, false).unwrap().pixels[150 * 600 + 500]).collect::<Vec<_>>();
+        assert_eq!(left, [[255, 0, 0, 0, 255], [0; 5]]);
+        assert!(made.iter().all(|file| count_pages(file) == 1));
+        // What is made from them goes beside the PDF.
+        assert!(Saving::default().place(&made[0], " bleed", 1).parent() == file.parent());
+        made.iter().chain([&file]).for_each(|file| std::fs::remove_file(file).unwrap());
+    }
+
+    #[test]
+    fn shapes_in_the_colour_of_the_background_go_with_it() {
+        // Inside the blue block a small pink one, as if the background showed there.
+        let hole = "0 1 0 0 k\n15 15 10 10 re\nf\n";
+        let page = format!("{PAGE}{hole}0 1 0 0 K\n100 20 m 110 20 l S\n");
+        let white = page.replacen("0 1 0 0 k", "0 0 0 0 k", 1).replace(hole, "0 0 0 0 k\n15 15 10 10 re\nf\n");
+        for (page, found) in [(page, (vec![0], vec![3])), (white, (vec![0], Vec::new()))] {
+            let file = pdf("alike", &[&page]);
+            let doc = pdf::open(&file).unwrap();
+            let Drawn { sheet, parts, .. } = draw_page(&doc, None, false, DPI, &Edits::default(), true).unwrap();
+            assert_eq!(parts.unwrap().background([sheet.width, sheet.height]), found);
+            // Where the small one was, nothing is left, not even the blue under it.
+            let (hidden, holes) = found;
+            let edits = Edits { hidden, holes, ..Edits::default() };
+            let sheet = draw_page(&doc, None, false, DPI, &edits, false).unwrap().sheet;
+            let at = |x: usize, y: usize| sheet.pixels[y * sheet.width + x];
+            let inside = if edits.holes.is_empty() { [0, 0, 0, 0, 255] } else { [0; 5] };
+            assert_eq!([at(5, 5), at(150, 150), at(83, 216)], [[0; 5], [255, 0, 0, 0, 255], inside]);
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_background_of_a_pdf_can_be_left_out() {
+        let file = pdf("parts", &[PAGE]);
+        let doc = pdf::open(&file).unwrap();
+        let Drawn { sheet, parts, .. } = draw_page(&doc, None, false, DPI, &Edits::default(), true).unwrap();
+        let parts = parts.unwrap();
+        assert_eq!((parts.list.len(), parts.background([sheet.width, sheet.height])), (3, (vec![0], Vec::new())));
+        let at = |x: usize, y: usize| parts.at[y * sheet.width + x];
+        assert_eq!([at(5, 5), at(100, 200), at(400, 200)], [0, 1, 2]);
+        edit::set(&file, Edits { hidden: vec![0], ..Edits::default() });
+        let sheet = draw_sheet(&file, false, DPI).unwrap().sheet;
+        let at = |x: usize, y: usize| sheet.pixels[y * sheet.width + x];
+        assert_eq!([at(5, 5), at(100, 200), at(400, 200)], [[0; 5], [255, 0, 0, 0, 255], [0, 0, 255, 0, 255]]);
+
+        // A piece of it stays sharp, and has no background either.
+        let left = [[0.0, 0.0], [0.4, 0.0], [0.4, 1.0], [0.0, 1.0]];
+        let piece = separate(&file, &left).unwrap();
+        let drawn = draw_sheet(&piece, false, DPI).unwrap();
+        assert!(drawn.shapes);
+        let room = (ROOM / 25.4 * DPI).ceil() as usize;
+        assert!(drawn.sheet.width.abs_diff(125 + 2 * room) <= 2 && drawn.sheet.height.abs_diff(125 + 2 * room) <= 2);
+        let filled = drawn.sheet.pixels.iter().filter(|pixel| pixel[4] > 200).count();
+        assert!(filled.abs_diff(125 * 125) < 600 && drawn.sheet.pixels[0] == [0; 5], "{filled}");
+        assert!(separate(&file, &[[0.45, 0.0], [0.5, 0.0], [0.5, 1.0]]).is_err());
+        // With a background that was clicked away it becomes a picture.
+        let cut = edit::Cut { points: vec![[0.01, 0.01]], ..edit::Cut::default() };
+        edit::set(&file, Edits { cut, ..Edits::default() });
+        let second = separate(&file, &left).unwrap();
+        let drawn = draw_sheet(&second, false, DPI).unwrap();
+        assert!(!drawn.shapes && second != piece);
+        let filled = drawn.sheet.pixels.iter().filter(|pixel| pixel[4] > 200).count();
+        assert!(filled.abs_diff(125 * 125) < 600, "{filled}");
+        [file, piece, second].iter().for_each(|file| std::fs::remove_file(file).unwrap());
+    }
+}

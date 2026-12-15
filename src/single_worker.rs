@@ -1,6 +1,7 @@
 //! Opens logos and makes them in every size, away from the window.
 
 use std::{
+    borrow::Cow,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -10,8 +11,9 @@ use std::{
 };
 
 use crate::{
-    settings::Saving,
-    single::{Choices, Made, Size, Source, cut, make},
+    bleed::Fix,
+    settings::{LineUp, NewLogos, Saving},
+    single::{Choices, Made, Placed, Size, Source, cut, make},
     worker::{self, Parts, save_files, unless_it_breaks},
     write::Art,
 };
@@ -20,7 +22,35 @@ pub enum Command {
     Open { file: PathBuf, keep_rgb: bool },
     /// Make one size, which has this number.
     Make { file: PathBuf, number: u64, source: Arc<Source>, choices: Choices },
+    /// Find the settings that make the bleed of this one better.
+    AutoFix { file: PathBuf, number: u64, source: Arc<Source>, choices: Choices },
+    /// Find the colour that most of its edge has.
+    Outline { file: PathBuf, number: u64, source: Arc<Source>, choices: Choices },
     Save { files: Vec<ToSave>, saving: Saving },
+}
+
+/// Those with more pixels aren't kept, to leave memory for something else.
+const KEEP: usize = 20_000_000;
+
+/// The last one that was placed. Its sliders may still be moving.
+#[derive(Default)]
+struct Last(Option<(PathBuf, Arc<Source>, Placed)>);
+
+impl Last {
+    fn get(&mut self, file: &Path, source: Arc<Source>, choices: &Choices) -> Result<&Placed, String> {
+        let fits = |(of, from, placed): &(PathBuf, Arc<Source>, Placed)| of == file && Arc::ptr_eq(from, &source) && placed.fits(choices);
+        if !self.0.as_ref().is_some_and(fits) {
+            // That one goes first, to make room.
+            self.0 = None;
+            let placed = Placed::new(&source, choices)?;
+            self.0 = Some((file.to_owned(), source, placed));
+        }
+        Ok(&self.0.as_ref().expect("made above").2)
+    }
+
+    fn make_room(&mut self) {
+        self.0.take_if(|(.., placed)| placed.pixels() > KEEP);
+    }
 }
 
 /// A logo to save, with whatever is already worked out for it.
@@ -28,15 +58,18 @@ pub struct ToSave {
     pub file: PathBuf,
     pub source: Option<Arc<Source>>,
     /// None if it was never opened.
-    pub sizes: Vec<(Size, Option<Made>)>,
-    /// For when there are no sizes yet, in millimetres.
-    pub bleed: f32,
+    pub sizes: Vec<(Size, Fix, Option<Made>)>,
+    /// For when there are no sizes yet.
+    pub new: NewLogos,
 }
 
 pub enum Event {
     Opened(PathBuf, Arc<Source>),
     Unreadable(PathBuf, String),
     Made(PathBuf, u64, Result<Made, String>),
+    /// Nothing if there are no streaks.
+    AutoFix(PathBuf, u64, Option<Fix>),
+    Outline(PathBuf, u64, [u8; 3]),
     Saving(PathBuf),
     Saved(PathBuf, Vec<PathBuf>),
     NotSaved(PathBuf, String),
@@ -51,7 +84,7 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
             let _ = news.send(event);
             wake();
         };
-        let mut made = worker::Made::new();
+        let (mut made, mut last) = (worker::Made::new(), Last::default());
         for command in todo {
             match command {
                 Command::Open { file, keep_rgb } => match unless_it_breaks(|| Source::open(&file, keep_rgb)) {
@@ -59,12 +92,22 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
                     Err(why) => tell(Event::Unreadable(file, why)),
                 },
                 Command::Make { file, number, source, choices } => {
-                    let result = unless_it_breaks(|| make(&source, &choices));
-                    // Not kept here, so that it can make room for something else.
-                    drop(source);
+                    let result = unless_it_breaks(|| Ok(last.get(&file, source, &choices)?.make(&choices)));
+                    last.make_room();
                     tell(Event::Made(file, number, result));
                 }
+                Command::AutoFix { file, number, source, choices } => {
+                    let found = unless_it_breaks(|| Ok(last.get(&file, source, &choices)?.auto_fix()));
+                    last.make_room();
+                    tell(Event::AutoFix(file, number, found.unwrap_or(None)));
+                }
+                Command::Outline { file, number, source, choices } => {
+                    let found = unless_it_breaks(|| Ok(last.get(&file, source, &choices)?.outline()));
+                    last.make_room();
+                    tell(Event::Outline(file, number, found.unwrap_or_default()));
+                }
                 Command::Save { files, saving } => {
+                    last = Last::default();
                     for todo in files {
                         let file = todo.file.clone();
                         tell(Event::Saving(file.clone()));
@@ -82,31 +125,32 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
 }
 
 fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<PathBuf>, String> {
-    let ToSave { file, source, mut sizes, bleed } = todo;
+    let ToSave { file, source, mut sizes, new: start } = todo;
     let output = saving.single;
     let open = |file: &Path| Source::open(file, saving.keep_rgb).map(Arc::new);
     let source = source.map_or_else(|| open(&file), Ok)?;
     if sizes.is_empty() {
-        sizes.push((source.own_size(true, bleed, saving.trim), None));
+        sizes = source.first_sizes(&start, output.trim).into_iter().map(|size| (size, Fix::nothing(0), None)).collect();
     }
     let mut new = Vec::new();
-    for (size, ready) in sizes {
-        let choices = Choices { size, trim: saving.trim };
+    for (size, fix, ready) in sizes {
+        let choices = Choices { size, fix, trim: output.trim };
         let result = ready.filter(|ready| ready.choices == choices).map_or_else(|| make(&source, &choices), Ok)?;
         let original = match output.original {
             true => {
                 let (sheet, logo) = source.place(&choices)?;
                 // By itself it needs no room for bleed. Its middle is still that of
                 // the others.
-                Some(if saving.trim && !output.original_inside() { cut(&sheet, logo) } else { sheet })
+                Some(if output.trim && !output.original_inside() { cut(&sheet, logo) } else { sheet })
             }
             false => None,
         };
         let sheet = result.after.sheet();
         let parts = Parts {
-            original: original.as_ref(),
+            original: original.map(Cow::Owned),
             art: output.bleed.then_some(Art::Picture(sheet)),
-            mask: output.mask.then_some((&result.mask[..], (sheet.width, sheet.height))),
+            mask: output.mask.then_some((Cow::Borrowed(&result.mask[..]), (sheet.width, sheet.height))),
+            line_up: LineUp::NOTHING,
         };
         save_files(&file, &format!(" {}", size.name()), saving, output, made, parts, &mut new)?;
     }
@@ -130,19 +174,19 @@ mod tests {
         picture.save(&file).unwrap();
         let mut saving = Saving { folder: Some(folder.join("out")), ..Saving::default() };
         let mut made = worker::Made::new();
-        let sizes = [(true, 2.0, 1.0), (false, 3.0, 4.0)].map(|(tall, cm, bleed)| (Size { tall, cm, bleed }, None));
+        let sizes = [(true, 2.0, 1.0), (false, 3.0, 4.0)].map(|(tall, cm, bleed)| (Size { tall, cm, bleed }, Fix::nothing(0), None));
         let mut try_save = |output: Output, saving: &mut Saving| {
             saving.single = output;
             let todo = ToSave {
                 file: file.clone(),
                 source: None,
                 sizes: sizes.to_vec(),
-                bleed: 1.0,
+                new: NewLogos::default(),
             };
             let files = save(todo, saving, &mut made).unwrap();
             files.iter().map(|to| crate::parts::file_name(to)).collect::<Vec<_>>()
         };
-        let all = Output { bleed: true, mask: true, original: true, together: false, original_apart: false };
+        let all = Output { original: true, trim: true, ..Output::BOTH };
         let names = try_save(all, &mut saving);
         let expected = ["2 cm tall bleed", "2 cm tall mask", "2 cm tall original", "3 cm wide bleed", "3 cm wide mask", "3 cm wide original"];
         assert_eq!(names, expected.map(|name| format!("Cat {name}.pdf")));

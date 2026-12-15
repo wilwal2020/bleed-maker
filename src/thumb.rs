@@ -15,6 +15,8 @@ use crate::{
 const MOST: [f32; 2] = [96.0, 80.0];
 /// The same for a logo, which is enough for the usual width of the bar.
 const MOST_OF_LOGO: [f32; 2] = [720.0, 720.0];
+/// For a page to choose.
+const MOST_OF_PAGE: [f32; 2] = [280.0, 280.0];
 /// Every pixel is the average of at most this many by this many. Fewer for a logo, as
 /// each pixel of that stands for less.
 const SAMPLES: usize = 6;
@@ -41,6 +43,10 @@ impl Thumb {
 
     pub fn of_sheet(sheet: &Sheet) -> Self {
         Self::sample([sheet.width, sheet.height], MOST, SAMPLES, |at| sheet.visible(at))
+    }
+
+    pub fn of_page(sheet: &Sheet) -> Self {
+        Self::sample([sheet.width, sheet.height], MOST_OF_PAGE, SAMPLES_OF_LOGO, |at| sheet.visible(at))
     }
 
     pub fn of_logo(sheet: &Sheet) -> Self {

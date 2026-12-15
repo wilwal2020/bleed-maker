@@ -15,11 +15,12 @@ use eframe::egui::{
 };
 
 use crate::{
+    Mode,
     image_file::{is_image, is_pdf},
     look::{self, choices as choose_one, number, slide},
     parts::{
-        scroll_controls,
-        Canvas, Checkers, Footer, Picked, Progress, Row, Status, View, WHOLE_SHEET, bleed_field, choose_files, hint, list,
+        scroll_controls, ListOptions, Wishes, put_last,
+        Canvas, Checkers, Footer, Picked, Progress, Row, Status, View, WHOLE_SHEET, bleed_field, hint, list,
         Clearing, add_buttons, list_header, millimetres, status_line, view_buttons, warning_colour, count_saved,
     },
     picture::{Picture, draw_path},
@@ -55,6 +56,20 @@ struct Outcome {
 }
 
 impl Item {
+    fn new(path: PathBuf, status: Status) -> Self {
+        Self {
+            path,
+            status,
+            source: None,
+            photo: None,
+            thumb: None,
+            choices: None,
+            result: None,
+            progress: None,
+            used: 0,
+        }
+    }
+
     fn ready(&self) -> bool {
         let made = self.result.as_ref().map(|result| &result.choices);
         made.is_some() && made == self.choices.as_ref() || matches!(self.status, Status::Unreadable(_))
@@ -78,6 +93,12 @@ pub struct VectorMode {
     events: Receiver<Event>,
     items: Vec<Item>,
     selected: Option<PathBuf>,
+    /// The selected ones in the list, also those that aren't in the preview.
+    marked: Vec<PathBuf>,
+    /// Files with shapes that go to another mode.
+    pub sent: Option<(Vec<PathBuf>, Mode)>,
+    /// Something to say for a moment.
+    pub message: Option<String>,
     bleed: f32,
     /// Since when something is being opened or drawn.
     busy: Option<Instant>,
@@ -92,13 +113,6 @@ pub struct VectorMode {
     clock: u64,
 }
 
-/// What the rest of the app should do.
-#[derive(Default)]
-pub struct Wishes {
-    pub keep_settings: bool,
-    pub paste: bool,
-}
-
 impl VectorMode {
     pub fn new(ctx: &egui::Context, bleed: f32, room: usize) -> Self {
         let wake = ctx.clone();
@@ -108,6 +122,9 @@ impl VectorMode {
             events,
             items: Vec::new(),
             selected: None,
+            marked: Vec::new(),
+            sent: None,
+            message: None,
             bleed,
             busy: None,
             room,
@@ -130,24 +147,12 @@ impl VectorMode {
 
     pub fn add(&mut self, files: Vec<PathBuf>) {
         self.clearing = false;
-        // The first new one is shown.
-        let new = files.iter().find(|path| is_image(path) || is_pdf(path)).cloned();
-        for path in files {
+        for path in files.iter().cloned() {
             let status = match is_image(&path) || is_pdf(&path) {
                 true => Status::Waiting,
                 false => Status::Unreadable("This kind of file can't be used".into()),
             };
-            let item = Item {
-                path,
-                status,
-                source: None,
-                photo: None,
-                thumb: None,
-                choices: None,
-                result: None,
-                progress: None,
-                used: 0,
-            };
+            let item = Item::new(path, status);
             // An image that is added again is opened again.
             match self.items.iter_mut().find(|i| i.path == item.path) {
                 Some(old) if !self.saving && self.busy.is_none() => *old = item,
@@ -155,26 +160,18 @@ impl VectorMode {
                 None => self.items.push(item),
             }
         }
+        // The first new one is shown.
+        let new = put_last(&mut self.items, &files, |item| &item.path);
         let first = || self.items.iter().find(|i| !matches!(i.status, Status::Unreadable(_))).map(|i| i.path.clone());
-        if let Some(path) = new.or_else(|| self.selected.is_none().then(first).flatten()) {
+        if let Some(path) = new.first().cloned().or_else(|| self.selected.is_none().then(first).flatten()) {
             self.select(path);
         }
-    }
-
-    pub fn choose(&mut self) {
-        if let Some(files) = choose_files("Choose images") {
-            self.add(files);
+        if !new.is_empty() {
+            self.marked = new;
         }
     }
 
-    /// Shows an image, if it is in the list and can be used.
-    pub fn show(&mut self, path: &Path) {
-        if self.items.iter().any(|i| i.path == path && !matches!(i.status, Status::Unreadable(_))) {
-            self.select(path.to_owned());
-        }
-    }
-
-    fn select(&mut self, path: PathBuf) {
+    pub fn select(&mut self, path: PathBuf) {
         if self.selected.as_ref() == Some(&path) {
             return;
         }
@@ -281,6 +278,11 @@ impl VectorMode {
                 self.saving = false;
                 return;
             }
+            Event::Kept(files, mode, problem) => {
+                self.message = problem;
+                self.sent = (!files.is_empty()).then_some((files, mode));
+                return;
+            }
             Event::Unreadable(path, why) => {
                 self.busy = None;
                 (path, Status::Unreadable(why))
@@ -298,6 +300,24 @@ impl VectorMode {
         }
     }
 
+    /// The file on the screen, if it can be used.
+    pub fn usable(&self) -> Option<&Path> {
+        let usable = |item: &&Item| !matches!(item.status, Status::Unreadable(_));
+        self.place().map(|at| &self.items[at]).filter(usable).map(|item| &*item.path)
+    }
+
+    /// Opens a file again after something was taken out of it.
+    pub fn reopen(&mut self, ctx: &egui::Context, file: &Path) {
+        let Some(item) = self.items.iter_mut().find(|item| item.path == file) else { return };
+        let used = item.used;
+        *item = Item { used, ..Item::new(file.to_owned(), Status::Waiting) };
+        if self.busy.take().is_some() {
+            // It can be about how it was before.
+            let wake = ctx.clone();
+            (self.commands, self.events) = vector_worker::start(move || wake.request_repaint());
+        }
+    }
+
     /// Takes these off the list.
     fn take_off(&mut self, which: impl Fn(&Item) -> bool) {
         self.items.retain(|item| !which(item));
@@ -305,6 +325,19 @@ impl VectorMode {
             self.selected = None;
             self.add(Vec::new());
         }
+    }
+
+    /// Makes files of the shapes of these, without bleed, for another mode.
+    fn send(&mut self, paths: &[PathBuf], mode: Mode) {
+        let files = self.items.iter().filter(|item| paths.contains(&item.path)).map(|item| ToSave {
+            file: item.path.clone(),
+            source: item.source.clone(),
+            choices: item.choices.clone().map(|choices| Choices { bleed: 0.0, ..choices }),
+            drawing: None,
+            bleed: 0.0,
+        });
+        self.message = Some("Making the vector file…".into());
+        let _ = self.commands.send(Command::Keep { files: files.collect(), mode });
     }
 
     fn save(&mut self, settings: &Settings, which: impl Fn(&Item) -> bool) {
@@ -340,10 +373,7 @@ impl VectorMode {
 
     /// The list of images and what to save.
     pub fn side(&mut self, ui: &mut Ui, settings: &mut Settings) -> Wishes {
-        let [add, paste] = add_buttons(ui);
-        if add {
-            self.choose();
-        }
+        let [choose, paste] = add_buttons(ui);
         bleed_field(ui, &mut self.bleed, !self.saving);
         ui.add_space(8.0);
         look::divider(ui);
@@ -367,12 +397,10 @@ impl VectorMode {
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
             output: &mut settings.saving.vector,
             as_image: Some(&mut settings.saving.as_image),
-            with_original: false,
-            close_saved: &mut settings.close_saved,
             saved: saved.as_deref(),
         };
         let room = (ui.available_height() - footer.height()).max(60.0);
-        let mut save_only = None;
+        let (mut save_only, mut moved, mut background) = (None, None, false);
         let rows = self.items.iter().map(|item| Row {
             path: &item.path,
             status: &item.status,
@@ -381,23 +409,38 @@ impl VectorMode {
             ready: item.ready(),
             thumb: item.thumb.as_ref(),
         });
-        let can_save = !self.saving && footer.output.any();
-        match list(ui, room, settings.backdrop, can_save, rows) {
+        let options = ListOptions {
+            height: room,
+            backdrop: settings.backdrop,
+            mode: Mode::Vector,
+            saving: self.saving,
+            can_save: footer.output.any(),
+        };
+        match list(ui, &options, &mut self.marked, rows) {
             Some(Picked::Select(path)) => self.select(path),
-            Some(Picked::Save(path)) => save_only = Some(path),
-            Some(Picked::Remove(path)) if !self.saving => self.take_off(|item| item.path == path),
-            _ => {}
+            Some(Picked::Save(paths)) => save_only = Some(paths),
+            Some(Picked::Remove(paths)) => self.take_off(|item| paths.contains(&item.path)),
+            Some(Picked::Move(paths, mode)) => {
+                self.take_off(|item| paths.contains(&item.path));
+                moved = Some((paths, mode));
+            }
+            Some(Picked::Send(paths, mode)) => self.send(&paths, mode),
+            Some(Picked::Background(path)) => {
+                self.select(path);
+                background = true;
+            }
+            None => {}
         }
         let pressed = footer.show(ui);
         if pressed.again {
             self.save_again();
         }
-        if let Some(path) = save_only {
-            self.save(settings, |item| item.path == path);
+        if let Some(paths) = save_only {
+            self.save(settings, |item| paths.contains(&item.path) && !matches!(item.status, Status::Unreadable(_)));
         } else if pressed.save {
             self.save(settings, |item| item.status.can_save());
         }
-        Wishes { keep_settings: pressed.changed, paste }
+        Wishes { keep_settings: pressed.changed, paste, choose, moved, background }
     }
 
     /// The colours and sizes of the image on screen.
@@ -490,8 +533,15 @@ impl VectorMode {
         let sheet = plain.size();
         let spot = canvas.look(ui, &mut self.view, sheet, 64.0, true);
         let edge = vec2(1.0, 1.0) * drawing.margin as f32;
-        canvas.marks(ui, spot, egui::Rect::from_min_max(edge.to_pos2(), (sheet - edge).to_pos2()), "");
-        let painter = canvas.painter(ui, checkers, sheet, spot);
+        let painter = if settings.saving.vector.trim {
+            let [left, top, right, bottom] = with_bleed.preview().area.map(|v| v as f32);
+            let area = egui::Rect::from_min_max(egui::pos2(left, top), egui::pos2(right, bottom));
+            canvas.marks(ui, spot, area, "");
+            canvas.painter_on(ui, checkers, area, spot)
+        } else {
+            canvas.marks(ui, spot, egui::Rect::from_min_max(edge.to_pos2(), (sheet - edge).to_pos2()), "");
+            canvas.painter(ui, checkers, sheet, spot)
+        };
         let behind = settings.behind_path;
         if shown == Shown::Original || shown == Shown::Mask && behind == Behind::Original {
             // The image is in the middle of the sheet, at another scale.

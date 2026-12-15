@@ -1,25 +1,47 @@
 //! Saves the sheet as a PDF laid out like the ones Photoshop makes: one CMYK or RGB
 //! picture with a transparency mask. The picture is stored without any loss.
 
-use std::{fs::File, io::Write, path::Path};
+use std::{
+    fs::File,
+    io::{BufWriter, Write},
+    path::Path,
+};
 
 use flate2::{Compress, Compression, FlushCompress, Status};
 use rayon::prelude::*;
 
 use crate::{
     settings::LineUp,
-    sheet::{DPI, Sheet},
+    sheet::{DPI, Pixel, Sheet},
     trace::{Point, Segment, Shape},
     vector::Drawing,
 };
 
 /// Marks the files made by this app.
 pub const SIGNATURE: &str = "(Bleed Maker)";
+/// And those that are artwork themselves, to be opened again.
+const ARTWORK: &str = "(Bleed Maker artwork)";
 
 pub fn save_pdf(sheet: &Sheet, to: &Path) -> std::io::Result<()> {
+    save_picture(sheet, None, DPI, SIGNATURE, to)
+}
+
+/// Saves a sheet with this many pixels per inch as artwork, to open again.
+pub fn save_artwork(sheet: &Sheet, dpi: f64, to: &Path) -> std::io::Result<()> {
+    save_picture(sheet, None, dpi, ARTWORK, to)
+}
+
+/// Saves shapes as artwork, to open again.
+pub fn save_shapes(drawing: &Drawing, to: &Path) -> std::io::Result<()> {
+    save_layers(&[("Artwork", Art::Vector(drawing))], None, None, ARTWORK, to)
+}
+
+/// `around` is a path that everything outside of is left out.
+fn save_picture(sheet: &Sheet, around: Option<&[Shape]>, dpi: f64, signature: &str, to: &Path) -> std::io::Result<()> {
     let (w, h) = (sheet.width, sheet.height);
-    let (wide, high) = (points(w), points(h));
-    let page = format!("q\n{wide:.6} 0 0 {high:.6} 0 0 cm\n/Im0 Do\nQ\n");
+    let (wide, high) = (w as f64 * 72.0 / dpi, h as f64 * 72.0 / dpi);
+    let around = around.map(|shapes| clip(shapes, high)).unwrap_or_default();
+    let page = format!("q\n{around}{wide:.6} 0 0 {high:.6} 0 0 cm\n/Im0 Do\nQ\n");
     let [inks, opacity] = pictures(sheet, 6);
     let (name, channels) = colours(sheet);
     let spaces = match sheet.profile {
@@ -34,16 +56,16 @@ pub fn save_pdf(sheet: &Sheet, to: &Path) -> std::io::Result<()> {
              /Resources << /XObject << /Im0 5 0 R >>{spaces} >> >>"
         )
         .into_bytes(),
-        stream("", page.as_bytes()),
+        if around.is_empty() { stream("", page.as_bytes()) } else { zipped(&page)? },
         inks,
         opacity,
-        format!("<< /Producer {SIGNATURE} >>").into_bytes(),
+        format!("<< /Producer {signature} >>").into_bytes(),
     ];
     if let Some(profile) = &sheet.profile {
         objects.push(stream(&format!("/N {channels}"), profile));
     }
 
-    save_objects(&objects, to)
+    save_objects(&objects, signature, to)
 }
 
 /// What a PDF calls the colours of a sheet, and how many there are.
@@ -80,10 +102,10 @@ fn pictures(sheet: &Sheet, opacity_at: usize) -> [Vec<u8>; 2] {
     let (name, channels) = colours(sheet);
     let (inks, opacity) = rayon::join(
         || match sheet.rgb {
-            true => compress(sheet, 3, |pixel, out| (0..3).for_each(|i| out[i] = 255 - pixel[i])),
-            false => compress(sheet, 4, |pixel, out| out.copy_from_slice(&pixel[..4])),
+            true => compress(sheet, |&[c, m, y, ..]| [255 - c, 255 - m, 255 - y]),
+            false => compress(sheet, |&[c, m, y, k, _]| [c, m, y, k]),
         },
-        || compress(sheet, 1, |pixel, out| out[0] = pixel[4]),
+        || compress(sheet, |pixel| [pixel[4]]),
     );
     [
         picture(&format!("Device{name}"), channels, &format!(" /SMask {opacity_at} 0 R"), &inks),
@@ -98,22 +120,29 @@ pub enum Art<'a> {
     Vector(&'a Drawing),
 }
 
-/// Saves the artwork on its own.
-pub fn save_art(art: Art, to: &Path) -> std::io::Result<()> {
+/// Saves the artwork on its own. `around` is the path to put around it, if it gets one.
+pub fn save_art(art: Art, around: Option<&[Shape]>, to: &Path) -> std::io::Result<()> {
     match art {
-        Art::Picture(sheet) => save_pdf(sheet, to),
-        Art::Vector(_) => save_layers(&[("Artwork", art)], None, to),
+        Art::Picture(sheet) => save_picture(sheet, around, DPI, SIGNATURE, to),
+        Art::Vector(_) => save_layers(&[("Artwork", art)], around, None, SIGNATURE, to),
     }
 }
 
 /// Saves artwork and its mask on one page, as layers with names, the lowest first. The
 /// mask lies on top. It is set to overprint, so it only ends up on the plate of its own spot
-/// colour, and the artwork below stays whole on the others.
-pub fn save_together(arts: &[(&str, Art)], mask: Option<(&[Shape], LineUp)>, to: &Path) -> std::io::Result<()> {
-    save_layers(arts, mask, to)
+/// colour, and the artwork below stays whole on the others. `around` goes around the
+/// highest artwork.
+pub fn save_together(arts: &[(&str, Art)], around: Option<&[Shape]>, mask: Option<(&[Shape], LineUp)>, to: &Path) -> std::io::Result<()> {
+    save_layers(arts, around, mask, SIGNATURE, to)
 }
 
-fn save_layers(arts: &[(&str, Art)], mask: Option<(&[Shape], LineUp)>, to: &Path) -> std::io::Result<()> {
+fn save_layers(
+    arts: &[(&str, Art)],
+    around: Option<&[Shape]>,
+    mask: Option<(&[Shape], LineUp)>,
+    signature: &str,
+    to: &Path,
+) -> std::io::Result<()> {
     let (w, h) = match arts[0].1 {
         Art::Picture(sheet) => (sheet.width, sheet.height),
         Art::Vector(drawing) => (drawing.width, drawing.height),
@@ -146,6 +175,10 @@ fn save_layers(arts: &[(&str, Art)], mask: Option<(&[Shape], LineUp)>, to: &Path
         if layered {
             page += &format!("/OC /MC{i} BDC\nq\n/op0 gs\n");
         }
+        let around = around.filter(|_| i + 1 == arts.len()).map(|shapes| clip(shapes, high));
+        if let Some(around) = &around {
+            page += &format!("q\n{around}");
+        }
         match art {
             Art::Picture(sheet) => {
                 page += &format!("q\n{wide:.6} 0 0 {high:.6} 0 0 cm\n/Im{i} Do\nQ\n");
@@ -168,6 +201,9 @@ fn save_layers(arts: &[(&str, Art)], mask: Option<(&[Shape], LineUp)>, to: &Path
                     page += &format!("{ink} k\n{}f*\n", path(&layer.shapes, high));
                 }
             }
+        }
+        if around.is_some() {
+            page += "Q\n";
         }
         if layered {
             page += "Q\nEMC\n";
@@ -193,13 +229,18 @@ fn save_layers(arts: &[(&str, Art)], mask: Option<(&[Shape], LineUp)>, to: &Path
         String::new(),
         format!("<< /ColorSpace <<{spaces} >>{extra} >>"),
         "null".into(),
-        format!("<< /Producer {SIGNATURE} >>"),
+        format!("<< /Producer {signature} >>"),
     ];
     for (object, fixed) in objects.iter_mut().zip(fixed) {
         *object = fixed.into_bytes();
     }
     objects[3] = zipped(&page)?;
-    save_objects(&objects, to)
+    save_objects(&objects, signature, to)
+}
+
+/// Leaves out everything outside of these shapes.
+fn clip(shapes: &[Shape], high: f64) -> String {
+    path(shapes, high) + "W* n\n"
 }
 
 /// The way the pen goes around shapes on a page of this height.
@@ -242,31 +283,35 @@ fn frame(line_up: LineUp, wide: f64, high: f64) -> String {
 
 /// Puts the parts of a PDF together and saves it. The first part is the root
 /// and the seventh says who made it.
-fn save_objects(objects: &[Vec<u8>], to: &Path) -> std::io::Result<()> {
-    let mut pdf = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n".to_vec();
+fn write_objects(objects: &[Vec<u8>], signature: &str, file: &mut impl Write) -> std::io::Result<()> {
+    let head = b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
+    file.write_all(head)?;
+    let mut at = head.len();
     let mut offsets = Vec::new();
     for (i, object) in objects.iter().enumerate() {
-        offsets.push(pdf.len());
-        pdf.extend(format!("{} 0 obj\n", i + 1).bytes());
-        pdf.extend(object);
-        pdf.extend(b"\nendobj\n");
+        offsets.push(at);
+        let (before, after) = (format!("{} 0 obj\n", i + 1), b"\nendobj\n");
+        file.write_all(before.as_bytes())?;
+        file.write_all(object)?;
+        file.write_all(after)?;
+        at += before.len() + object.len() + after.len();
     }
-    let (xref, count) = (pdf.len(), objects.len() + 1);
-    pdf.extend(format!("xref\n0 {count}\n0000000000 65535 f \n").bytes());
+    let count = objects.len() + 1;
+    write!(file, "xref\n0 {count}\n0000000000 65535 f \n")?;
     for offset in offsets {
-        pdf.extend(format!("{offset:010} 00000 n \n").bytes());
+        write!(file, "{offset:010} 00000 n \n")?;
     }
-    let end = format!("trailer\n<< /Size {count} /Root 1 0 R /Info 7 0 R >>\n% {SIGNATURE}\nstartxref\n{xref}\n%%EOF\n");
-    pdf.extend(end.bytes());
+    write!(file, "trailer\n<< /Size {count} /Root 1 0 R /Info 7 0 R >>\n% {signature}\nstartxref\n{at}\n%%EOF\n")
+}
 
+fn save_objects(objects: &[Vec<u8>], signature: &str, to: &Path) -> std::io::Result<()> {
     // Never leave half a file under the real name.
     let mut temp = to.as_os_str().to_owned();
     temp.push(".saving");
     let save = || {
-        let mut file = File::create(&temp)?;
-        file.write_all(&pdf)?;
-        file.sync_all()?;
-        drop(file);
+        let mut file = BufWriter::new(File::create(&temp)?);
+        write_objects(objects, signature, &mut file)?;
+        file.into_inner()?.sync_all()?;
         std::fs::rename(&temp, to)
     };
     let result = save();
@@ -327,35 +372,32 @@ pub fn save_mask(
     ];
     let mut objects = objects.map(String::into_bytes);
     objects[4] = page;
-    save_objects(&objects, to)
+    save_objects(&objects, SIGNATURE, to)
 }
 
 /// Zlib data, made in pieces on all processor cores.
-fn compress(sheet: &Sheet, channels: usize, pick: impl Fn(&[u8; 5], &mut [u8]) + Sync) -> Vec<u8> {
+fn compress<const N: usize>(sheet: &Sheet, pick: impl Fn(&Pixel) -> [u8; N] + Sync) -> Vec<u8> {
     const ROWS: usize = 64;
-    let row_bytes = sheet.width * channels;
     let pieces = sheet.height.div_ceil(ROWS);
-    let done: Vec<(Vec<u8>, u32, usize)> = sheet
-        .pixels
-        .par_chunks(ROWS * sheet.width)
-        .enumerate()
-        .map(|(i, pixels)| {
-            let mut raw = vec![0; pixels.len() * channels];
-            for (pixel, out) in pixels.iter().zip(raw.chunks_exact_mut(channels)) {
-                pick(pixel, out);
-            }
+    let one = |raw: &mut Vec<u8>, (i, pixels): (usize, &[Pixel])| {
+        raw.clear();
+        raw.resize(pixels.len() * N, 0);
+        for (row, out) in pixels.chunks(sheet.width).zip(raw.chunks_exact_mut(sheet.width * N)) {
             // Store differences to the pixel on the left, which pack better.
-            for row in raw.chunks_exact_mut(row_bytes) {
-                for x in (channels..row_bytes).rev() {
-                    row[x] = row[x].wrapping_sub(row[x - channels]);
-                }
+            let mut last = [0; N];
+            for (pixel, out) in row.iter().zip(out.as_chunks_mut::<N>().0) {
+                let now = pick(pixel);
+                *out = std::array::from_fn(|i| now[i].wrapping_sub(last[i]));
+                last = now;
             }
-            let check = simd_adler32::adler32(&&raw[..]);
-            (deflate(&raw, i + 1 == pieces), check, raw.len())
-        })
-        .collect();
+        }
+        (deflate(raw, i + 1 == pieces), simd_adler32::adler32(&&raw[..]), raw.len())
+    };
+    let done: Vec<(Vec<u8>, u32, usize)> =
+        sheet.pixels.par_chunks(ROWS * sheet.width).enumerate().map_init(Vec::new, one).collect();
 
-    let mut out = vec![0x78, 0x9C];
+    let mut out = Vec::with_capacity(done.iter().map(|(piece, ..)| piece.len()).sum::<usize>() + 6);
+    out.extend([0x78, 0x9C]);
     let mut check = 1;
     for (piece, part, length) in done {
         out.extend(piece);
@@ -366,7 +408,7 @@ fn compress(sheet: &Sheet, channels: usize, pick: impl Fn(&[u8; 5], &mut [u8]) +
 }
 
 fn deflate(raw: &[u8], last: bool) -> Vec<u8> {
-    let mut packer = Compress::new(Compression::new(5), false);
+    let mut packer = Compress::new(Compression::new(3), false);
     let mut out = Vec::with_capacity(raw.len() / 2 + 1024);
     let finish = if last { FlushCompress::Finish } else { FlushCompress::Sync };
     loop {
@@ -403,7 +445,7 @@ mod tests {
         let file = std::env::temp_dir().join(format!("bleed-maker-mask-{}.pdf", std::process::id()));
         // Every corner of every path, on a page of 144 x 72 points.
         let made = |dots, frame| {
-            save_mask(std::slice::from_ref(&shape), LineUp { dots, frame }, (600, 300), &file).unwrap();
+            save_mask(std::slice::from_ref(&shape), LineUp { dots, frame, only_marked: false }, (600, 300), &file).unwrap();
             let pdf = std::fs::read(&file).unwrap();
             let start = pdf.windows(14).position(|w| w == b"/FlateDecode /").expect("a page") + 14;
             let start = start + pdf[start..].windows(7).position(|w| w == b"stream\n").unwrap() + 7;
@@ -448,5 +490,33 @@ mod tests {
             assert!(!inks.rgb && (inks.pixels == sheet.pixels) != rgb);
             std::fs::remove_file(&file).unwrap();
         }
+    }
+
+    #[test]
+    fn a_path_goes_around_the_artwork() {
+        // Everything is filled, but the path only goes around a part of it.
+        let mut sheet = Sheet::new(300, 200);
+        sheet.pixels.fill([0, 250, 0, 0, 255]);
+        let corner = [100.0, 50.0];
+        let sides = [[200.0, 50.0], [200.0, 150.0], [100.0, 150.0]].map(Segment::Line).to_vec();
+        let around = [Shape { start: corner, segments: sides }];
+        let file = std::env::temp_dir().join(format!("bleed-maker-around-{}.pdf", std::process::id()));
+        for layers in [false, true] {
+            let mask = layers.then_some((&around[..], LineUp::NOTHING));
+            match layers {
+                false => save_art(Art::Picture(&sheet), Some(&around), &file).unwrap(),
+                true => save_together(&[("Artwork", Art::Picture(&sheet))], Some(&around), mask, &file).unwrap(),
+            }
+            let back = read_sheet(&file, false).unwrap();
+            let filled = |x: usize, y: usize| back.pixels[y * 300 + x][4];
+            assert_eq!([filled(90, 100), filled(110, 100), filled(190, 140), filled(150, 160)], [0, 255, 255, 0]);
+            assert!(crate::worker::is_ours(&file));
+        }
+        // What is saved as artwork can be opened again, at its own size.
+        save_artwork(&sheet, 600.0, &file).unwrap();
+        assert!(!crate::worker::is_ours(&file));
+        let back = read_sheet(&file, false).unwrap();
+        assert_eq!((back.width, back.height, back.pixels[50 * 150 + 75]), (150, 100, [0, 250, 0, 0, 255]));
+        std::fs::remove_file(&file).unwrap();
     }
 }

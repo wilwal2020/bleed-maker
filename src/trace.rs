@@ -5,11 +5,11 @@
 //! 3. Between corners, use as few curves as possible while every point of the
 //!    edge stays within a small distance of the path.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
 
 use rayon::prelude::*;
 
-use crate::sheet::Sheet;
+use crate::{even::ByNumber, sheet::Sheet};
 
 /// Opacity where the edge is, halfway between empty and solid.
 const EDGE: f64 = 127.5;
@@ -31,6 +31,9 @@ const SHARP: f64 = 0.65; // radians, 37 degrees
 const DIRECTION: f64 = 9.0;
 /// Looks further than that where the edge is this jagged.
 const STEPPED: f64 = 0.12;
+
+/// How many points are worth another thread.
+const MANY: usize = 256;
 
 pub type Point = [f64; 2];
 
@@ -77,31 +80,48 @@ fn outlines(w: i64, h: i64, value: impl Fn(usize) -> u8 + Sync) -> Vec<Vec<Point
     let pair = |x: i64, y: i64, down: bool| ((y + 1) * wide + x + 1) * 2 + i64::from(down);
 
     // Looks at the pixels in blocks of two by two. The edge enters and leaves
-    // a block between neighbours on opposite sides of it.
-    let steps: Vec<(i64, i64)> = (-1..h)
-        .into_par_iter()
-        .flat_map_iter(|y| {
-            let mut found = Vec::new();
-            for x in -1..w {
-                let corners = [opacity(x, y), opacity(x + 1, y), opacity(x + 1, y + 1), opacity(x, y + 1)];
-                let solid = corners.map(|v| v > EDGE);
-                if solid == [true; 4] || solid == [false; 4] {
-                    continue;
-                }
-                let sides = [pair(x, y, false), pair(x + 1, y, true), pair(x, y + 1, false), pair(x, y, true)];
-                // Going round the block: where it turns solid, and where it stops.
-                let enter = |i: usize| !solid[i] && solid[(i + 1) % 4];
-                let leave = |i: usize| solid[i] && !solid[(i + 1) % 4];
-                let joined = corners.iter().sum::<f64>() / 4.0 > EDGE;
-                for i in (0..4).filter(|&i| enter(i)) {
-                    let order = if joined { [3, 2, 1] } else { [1, 2, 3] };
-                    let out = order.into_iter().map(|d| (i + d) % 4).find(|&o| leave(o));
-                    found.push((sides[i], sides[out.expect("what turns solid also stops")]));
-                }
+    // a block between neighbours on opposite sides of it, if not all four are alike.
+    let solid_row = |y: i64, row: &mut Vec<u8>| {
+        row.clear();
+        row.resize(w as usize + 2, 0);
+        if (0..h).contains(&y) {
+            let from = (y * w) as usize;
+            row[1..=w as usize].iter_mut().enumerate().for_each(|(x, on)| *on = u8::from(f64::from(value(from + x)) > EDGE));
+        }
+    };
+    let find = |y: i64, above: &[u8], below: &[u8]| -> Vec<(i64, i64)> {
+        let mut found = Vec::new();
+        for x in mixed(above, below) {
+            let x = x as i64 - 1;
+            let corners = [opacity(x, y), opacity(x + 1, y), opacity(x + 1, y + 1), opacity(x, y + 1)];
+            let solid = corners.map(|v| v > EDGE);
+            let sides = [pair(x, y, false), pair(x + 1, y, true), pair(x, y + 1, false), pair(x, y, true)];
+            // Going round the block: where it turns solid, and where it stops.
+            let enter = |i: usize| !solid[i] && solid[(i + 1) % 4];
+            let leave = |i: usize| solid[i] && !solid[(i + 1) % 4];
+            let joined = corners.iter().sum::<f64>() / 4.0 > EDGE;
+            for i in (0..4).filter(|&i| enter(i)) {
+                let order = if joined { [3, 2, 1] } else { [1, 2, 3] };
+                let out = order.into_iter().map(|d| (i + d) % 4).find(|&o| leave(o));
+                found.push((sides[i], sides[out.expect("what turns solid also stops")]));
             }
-            found
-        })
-        .collect();
+        }
+        found
+    };
+    const ROWS: i64 = 64;
+    let bands: Vec<i64> = (-1..h).step_by(ROWS as usize).collect();
+    let in_band = |first: i64| {
+        let (mut above, mut below) = (Vec::new(), Vec::new());
+        solid_row(first, &mut above);
+        let mut found = Vec::new();
+        for y in first..(first + ROWS).min(h) {
+            solid_row(y + 1, &mut below);
+            found.extend(find(y, &above, &below));
+            std::mem::swap(&mut above, &mut below);
+        }
+        found
+    };
+    let steps: Vec<(i64, i64)> = bands.into_par_iter().flat_map_iter(in_band).collect();
 
     let place = |pair: i64| -> Point {
         let (at, down) = (pair / 2, pair % 2 == 1);
@@ -111,12 +131,12 @@ fn outlines(w: i64, h: i64, value: impl Fn(usize) -> u8 + Sync) -> Vec<Vec<Point
         let (x, y) = (x as f64 + 0.5, y as f64 + 0.5);
         if down { [x, y + part] } else { [x + part, y] }
     };
-    let mut next: HashMap<i64, i64> = steps.iter().copied().collect();
+    let mut next: ByNumber<u64, i64> = steps.iter().map(|&(from, to)| (from as u64, to)).collect();
     let mut outlines = Vec::new();
     for (start, _) in steps {
         let mut points: Vec<Point> = Vec::new();
         let mut at = start;
-        while let Some(to) = next.remove(&at) {
+        while let Some(to) = next.remove(&(at as u64)) {
             let point = place(at);
             if points.last().is_none_or(|last| distance(*last, point) > 0.05) {
                 points.push(point);
@@ -128,6 +148,22 @@ fn outlines(w: i64, h: i64, value: impl Fn(usize) -> u8 + Sync) -> Vec<Vec<Point
         }
     }
     outlines
+}
+
+/// Where these two rows have blocks of two by two that are not all the same.
+fn mixed(above: &[u8], below: &[u8]) -> Vec<usize> {
+    const MANY: usize = 32;
+    let mut found = Vec::new();
+    let last = above.len() - 1;
+    for from in (0..last).step_by(MANY) {
+        let to = (from + MANY).min(last);
+        let (a, b, c, d) = (&above[from..to], &above[from + 1..=to], &below[from..to], &below[from + 1..=to]);
+        let differs = |i: usize| (a[i] ^ b[i]) | (a[i] ^ c[i]) | (a[i] ^ d[i]);
+        if (0..to - from).fold(0, |any, i| any | differs(i)) > 0 {
+            found.extend((0..to - from).filter(|&i| differs(i) > 0).map(|i| from + i));
+        }
+    }
+    found
 }
 
 // ----------------------------------------------------------------- the curves
@@ -183,12 +219,15 @@ impl Outline {
     }
 
     fn wrap(&self, i: isize) -> usize {
-        i.rem_euclid(self.points.len() as isize) as usize
+        let count = self.points.len() as isize;
+        // At most once around, so there is no need to divide.
+        (if i < 0 { i + count } else if i >= count { i - count } else { i }) as usize
     }
 
     /// Distance along the edge from one point forward to another.
     fn between(&self, from: usize, to: usize) -> f64 {
-        (self.far[to] - self.far[from]).rem_euclid(self.around)
+        let ahead = self.far[to] - self.far[from];
+        if ahead < 0.0 { ahead + self.around } else { ahead }
     }
 
     /// Points on one side of a point, up to a distance along the edge.
@@ -219,16 +258,16 @@ impl Outline {
             stops.push(self.calmest());
         }
 
-        let mut segments = Vec::new();
-        for (k, &from) in stops.iter().enumerate() {
+        let one_run = |(k, &from): (usize, &usize)| {
             let to = stops[(k + 1) % stops.len()];
             let length = match (to + count - from) % count {
                 0 => count,
                 length => length,
             };
             let run: Vec<usize> = (0..=length).map(|k| (from + k) % count).collect();
-            self.fit_run(&run, smooth, &mut segments);
-        }
+            self.fit_run(&run, smooth)
+        };
+        let segments: Vec<Segment> = stops.par_iter().enumerate().flat_map_iter(one_run).collect();
         // Round shapes end where the first curve begins.
         let start = match segments.last() {
             Some(&Segment::Line(to) | &Segment::Curve(_, _, to)) => to,
@@ -253,7 +292,7 @@ impl Outline {
                 _ => 0.0,
             }
         };
-        let turns: Vec<f64> = (0..count).map(|i| turn(i, ARM)).collect();
+        let turns: Vec<f64> = (0..count).into_par_iter().with_min_len(MANY).map(|i| turn(i, ARM)).collect();
         let mut found = Vec::new();
         for i in 0..count {
             if turns[i] < SHARP {
@@ -301,6 +340,8 @@ impl Outline {
             is_corner[i] = true;
         }
         self.room = (0..self.points.len())
+            .into_par_iter()
+            .with_min_len(MANY)
             .map(|i| {
                 let near = self.near(i, DIRECTION, |j| is_corner[j]);
                 let off = self.curve_through(i, &near).map_or(0.0, |bend| bend.off);
@@ -365,15 +406,19 @@ impl Outline {
     }
 
     /// Covers the edge from corner to corner with curves as long as possible.
-    fn fit_run(&self, run: &[usize], smooth: bool, segments: &mut Vec<Segment>) {
+    fn fit_run(&self, run: &[usize], smooth: bool) -> Vec<Segment> {
         let end = run.len() - 1;
+        // Most of it is asked for more than once.
+        let known_stops = RefCell::new(ByNumber::<u64, (Point, Option<Point>)>::default());
+        let known_pieces = RefCell::new(ByNumber::<u64, Option<Segment>>::default());
         // Where a curve begins or ends, and its direction if that isn't a corner.
         let stop = |at: usize| -> (Point, Option<Point>) {
             let corner = !smooth && (at == 0 || at == end);
-            match self.bend(run, at, smooth).filter(|_| !corner) {
+            let find = || match self.bend(run, at, smooth).filter(|_| !corner) {
                 Some(bend) => (bend.place, Some(bend.direction)),
                 None => (self.points[run[at]], None),
-            }
+            };
+            *known_stops.borrow_mut().entry(at as u64).or_insert_with(find)
         };
         // The path from one place to another in one piece, if that is close enough.
         let piece_within = |from: usize, to: usize, room: f64| -> Option<Segment> {
@@ -385,7 +430,10 @@ impl Outline {
             }
             self.fit_curve(part, begin, finish, room)
         };
-        let piece = |from, to| piece_within(from, to, 1.0);
+        let piece = |from: usize, to: usize| {
+            let find = || piece_within(from, to, 1.0);
+            *known_pieces.borrow_mut().entry((from as u64) << 32 | to as u64).or_insert_with(find)
+        };
 
         let mut stops = vec![0];
         let mut from = 0;
@@ -445,9 +493,8 @@ impl Outline {
                 k += 1;
             }
         }
-        for pair in stops.windows(2) {
-            segments.push(loose(pair[0], pair[1]).unwrap_or_else(|| Segment::Line(stop(pair[1]).0)));
-        }
+        let one = |pair: &[usize]| loose(pair[0], pair[1]).unwrap_or_else(|| Segment::Line(stop(pair[1]).0));
+        stops.windows(2).map(one).collect()
     }
 
     fn is_straight(&self, part: &[usize]) -> bool {

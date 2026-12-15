@@ -3,14 +3,15 @@
 use std::path::Path;
 
 use eframe::egui::{
-    Align, Button, Event, Grid, Key, Label, Layout, PointerButton, Popup, Rect, RichText, ScrollArea, Sense, Stroke,
+    Align, Button, DragValue, Event, Role, WidgetInfo, Grid, Key, Label, Layout, PointerButton, Popup, Rect, RichText, ScrollArea, Sense, Stroke,
     StrokeKind, TextEdit, TextStyle, Ui, UiBuilder, vec2,
 };
 
 use crate::{
     look::{self, bold, look},
     picker::colour_button,
-    settings::{Behind, Hold, Settings, fits_in_name},
+    settings::{Behind, Hold, MOST_SIZES, NewLogos, Settings, fits_in_name},
+    single::{LARGEST, SMALLEST, WIDEST},
     theme::{self, Chosen, LONGEST_NAME, Own, PARTS, READY},
 };
 
@@ -19,6 +20,7 @@ const WIDTH: f32 = 620.0;
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     General,
+    Single,
     Colours,
 }
 
@@ -48,19 +50,22 @@ enum Action {
     Original,
     Path,
     Clean,
+    Skip,
     Smooth,
     Auto,
     Before,
 }
 
 impl Action {
-    const ALL: [Self; 6] = [Self::Original, Self::Path, Self::Before, Self::Clean, Self::Smooth, Self::Auto];
+    const ALL: [Self; 7] =
+        [Self::Original, Self::Path, Self::Before, Self::Clean, Self::Skip, Self::Smooth, Self::Auto];
 
     fn name(self) -> &'static str {
         match self {
             Self::Original => "Original",
             Self::Path => "Mask path",
             Self::Clean => "Clean edge",
+            Self::Skip => "Skip edge",
             Self::Smooth => "Smooth bleed",
             Self::Auto => "Auto fix",
             Self::Before => "Logo without any fix",
@@ -72,6 +77,7 @@ impl Action {
             Self::Original => &mut settings.original,
             Self::Path => &mut settings.path,
             Self::Clean => &mut settings.clean,
+            Self::Skip => &mut settings.skip,
             Self::Smooth => &mut settings.smooth,
             Self::Auto => &mut settings.auto,
             Self::Before => &mut settings.before,
@@ -113,7 +119,7 @@ impl Page {
         ui.add_space(4.0);
         ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), Layout::left_to_right(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 20.0;
-            for (tab, name) in [(Tab::General, "General"), (Tab::Colours, "Colours")] {
+            for (tab, name) in [(Tab::General, "General"), (Tab::Single, "Single logo"), (Tab::Colours, "Colours")] {
                 if look::tab(ui, name, self.tab == tab).clicked() {
                     // A key that is waited for could not be seen on the other one.
                     (self.tab, self.waiting) = (tab, None);
@@ -123,11 +129,13 @@ impl Page {
         ui.spacing_mut().item_spacing.y = 0.0;
         line(ui);
         ui.spacing_mut().item_spacing.y = 6.0;
-        let area = ScrollArea::vertical().id_salt(self.tab == Tab::Colours).auto_shrink([false, false]);
+        let area = ScrollArea::vertical().id_salt(self.tab as u8).auto_shrink([false, false]);
         area.show(ui, |ui| {
             ui.add_space(12.0);
-            if self.tab == Tab::Colours {
-                return self.themes(ui, settings);
+            match self.tab {
+                Tab::Colours => return self.themes(ui, settings),
+                Tab::Single => return new_logos(ui, &mut settings.new_logos),
+                Tab::General => {}
             }
             self.folder(ui, settings);
             self.names(ui, settings, artwork);
@@ -357,7 +365,7 @@ impl Page {
             });
         }
         ui.add_space(6.0);
-        let about = "After the first two, the mouse wheel moves the slider.";
+        let about = "After the first three, the mouse wheel moves the slider.";
         ui.add(Label::new(RichText::new(about).weak()).wrap());
         let mut standard = Settings::default();
         let changed = Action::ALL.iter().any(|action| action.key(settings) != action.key(&mut standard));
@@ -401,13 +409,71 @@ impl Page {
     }
 }
 
+/// The sizes that a logo starts with.
+fn new_logos(ui: &mut Ui, new: &mut NewLogos) {
+    title(ui, "Sizes of a new logo");
+    ui.add(Label::new(RichText::new("How many sizes a logo has when you add it, and what those are.").weak()).wrap());
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        for count in 1..=MOST_SIZES {
+            let name = if count == 1 { "1 size".into() } else { format!("{count} sizes") };
+            if look::choice(ui, &name, new.count == count).clicked() {
+                new.count = count;
+            }
+        }
+    });
+    ui.add_space(14.0);
+    let count = new.count;
+    Grid::new("new sizes").spacing(vec2(18.0, 8.0)).min_row_height(34.0).show(ui, |ui| {
+        for name in ["", "Size", "", "Bleed", ""] {
+            ui.label(RichText::new(name).weak());
+        }
+        ui.end_row();
+        for (at, size) in new.sizes.iter_mut().enumerate() {
+            ui.label(bold(&format!("Size {}", at + 1), 13.5));
+            ui.allocate_ui_with_layout(vec2(191.0, 30.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                let automatic = if at == 0 { "As large as it is in its file" } else { "Half of the size before it" };
+                if look::choice(ui, "Automatic", !size.fixed).on_hover_text(automatic).clicked() {
+                    size.fixed = false;
+                }
+                for (tall, name, about) in [(true, "Tall", "Always this tall"), (false, "Wide", "Always this wide")] {
+                    if look::choice(ui, name, size.fixed && size.tall == tall).on_hover_text(about).clicked() {
+                        (size.fixed, size.tall) = (true, tall);
+                    }
+                }
+            });
+            if size.fixed {
+                let field = DragValue::new(&mut size.cm).range(SMALLEST..=LARGEST).speed(0.05).fixed_decimals(1);
+                let field = ui.add_sized([92.0, 28.0], field.update_while_editing(false).suffix(" cm"));
+                field.widget_info(|| WidgetInfo::labeled(Role::SpinButton, true, format!("Size {} in cm", at + 1)));
+            } else {
+                ui.label(RichText::new(if at == 0 { "As in its file" } else { "Half as large" }).weak());
+            }
+            let field = DragValue::new(&mut size.bleed).range(0.1..=WIDEST).speed(0.02).fixed_decimals(1);
+            let field = ui.add_sized([80.0, 28.0], field.update_while_editing(false).suffix(" mm"));
+            field.widget_info(|| WidgetInfo::labeled(Role::SpinButton, true, format!("Bleed of size {}", at + 1)));
+            ui.label(RichText::new(if at < count { "" } else { "When you add it" }).weak());
+            ui.end_row();
+        }
+    });
+    ui.add_space(10.0);
+    let about = "Logos that are already in the list keep their sizes. A logo can't get larger than fits on a sheet, \
+                 so a very large size can come out smaller.";
+    ui.add(Label::new(RichText::new(about).weak()).wrap());
+}
+
 /// How to line up the mask with the artwork.
 fn line_up(ui: &mut Ui, settings: &mut Settings) {
     heading(ui, "Lining up the mask with the artwork");
     let line_up = &mut settings.saving.line_up;
     look::tick(ui, &mut line_up.dots, "Tiny dots in two corners");
     look::tick(ui, &mut line_up.frame, "An empty frame around it, as large as the artwork");
-    let about = "Both make the mask as large as the artwork, so that they fit when you line up their edges. \
+    ui.add_enabled_ui(line_up.dots || line_up.frame, |ui| {
+        look::tick(ui, &mut line_up.only_marked, "Only when the artwork has registration marks")
+            .on_hover_text("Those that don't get any bleed. Other artwork gets a mask without dots or frame");
+    });
+    let about = "Only in Add bleed. Both make the mask as large as the artwork, so that they fit when you line up their edges. \
                  The mask itself stays the same. The dots are 0.05 mm and work in any program. The frame adds \
                  nothing that can be seen, but some programs may not count it.";
     ui.add(Label::new(RichText::new(about).weak()).wrap());

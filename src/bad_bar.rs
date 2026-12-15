@@ -16,7 +16,7 @@ use crate::{
     look::{self, bold, look, number},
     outline::Solid,
     parts::{Canvas, Progress, Status, View, file_name},
-    settings::{BadBar, Settings},
+    settings::{AutoFix, BadBar, Settings},
     sheet::DPI,
     stamp,
     worker::{Command, Side},
@@ -136,6 +136,7 @@ impl App {
                 }
             });
         });
+        self.auto_fix_choice(ui);
         let is_waiting = |item: &&Item| !item.loaded && !matches!(item.status, Status::Unreadable(_));
         let unknown = self.items.iter().filter(is_waiting).count();
         if unknown > 0 {
@@ -149,6 +150,16 @@ impl App {
             let some = self.cards().any(|card| !card.hidden);
             let text = if some { "No clear streaks were found." } else { "No streaks were found in the bleed." };
             ui.add(Label::new(RichText::new(text).weak()).wrap());
+        }
+        // A background joins everything on the sheet into one logo.
+        let joined = self.items.iter().filter(|item| item.loaded && crate::edit::background_of(&item.path).is_some());
+        for item in joined.filter(|item| !crate::edit::is_without_background(&item.path)) {
+            ui.add_space(8.0);
+            let text = format!(
+                "{} has a background, which makes the whole sheet one logo. Press Remove background on the sheet to check each logo.",
+                crate::parts::file_name(&item.path)
+            );
+            ui.add(Label::new(RichText::new(text).color(look(ui).streak)).wrap());
         }
         if count > 0 {
             let text = match &self.card {
@@ -164,10 +175,64 @@ impl App {
         look::divider(ui);
     }
 
+    /// When the settings of bad logos are found, and whether they are used at once.
+    fn auto_fix_choice(&mut self, ui: &mut Ui) {
+        let ways = [
+            (AutoFix::Pressed, "When pressed", "Only looks for the settings of a logo once Auto fix is pressed"),
+            (AutoFix::Ahead, "In advance", "Looks for the settings of every bad logo, so that Auto fix is instant"),
+            (AutoFix::All, "Fix all", "Fixes every bad logo at once. Hold for before to compare"),
+        ];
+        ui.add_space(6.0);
+        ui.label(RichText::new("Auto fix").weak());
+        ui.add_space(2.0);
+        // Side by side across the bar, at any width.
+        let room = ui.available_width() - 14.0;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let wide = (room - 12.0) / 3.0;
+            for (way, text, about) in ways {
+                let chosen = self.settings.bad.auto == way;
+                let button = ui.scope(|ui| {
+                    // Like the other choices.
+                    if chosen {
+                        let accent = egui::Stroke::new(1.0, look(ui).accent);
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        (widgets.inactive.bg_stroke, widgets.hovered.bg_stroke) = (accent, accent);
+                    }
+                    ui.add_sized([wide, 28.0], egui::Button::selectable(chosen, text).frame_when_inactive(true))
+                });
+                let button = button.inner;
+                if button.on_hover_text(about).clicked() && !chosen {
+                    self.settings.bad.auto = way;
+                    self.keep_settings();
+                }
+            }
+        });
+        // How far it is.
+        let all = self.in_order().map(|(item, card)| (item, card.logo(), card)).collect::<Vec<_>>();
+        let known = all.iter().filter(|(_, logo, card)| card.answer(*logo, self.wanted).is_some()).count();
+        let text = match self.settings.bad.auto {
+            _ if all.is_empty() => String::new(),
+            AutoFix::Pressed => String::new(),
+            AutoFix::Ahead if known < all.len() => format!("Finding fixes: {known} of {} ready…", all.len()),
+            AutoFix::Ahead => "Every fix is ready.".into(),
+            AutoFix::All => {
+                let fixed = all.iter().filter(|(item, logo, _)| item.is_found(*logo)).count();
+                match known < all.len() {
+                    true => format!("{fixed} of {} fixed, the others are being looked at…", all.len()),
+                    false => format!("{fixed} of {} fixed. Hold for before to compare.", all.len()),
+                }
+            }
+        };
+        if !text.is_empty() {
+            ui.add(Label::new(RichText::new(text).weak().small()).wrap());
+        }
+    }
+
     fn keys_for_a_logo(&self) -> String {
-        let Settings { clean, smooth, auto, before, .. } = &self.settings;
-        let [clean, smooth, auto, before] = [clean, smooth, auto, before].map(|key| key.name());
-        format!("{clean} cleans, {smooth} smooths, {auto} fixes, {before} shows before")
+        let Settings { clean, skip, smooth, auto, before, .. } = &self.settings;
+        let [clean, skip, smooth, auto, before] = [clean, skip, smooth, auto, before].map(|key| key.name());
+        format!("{clean} cleans, {skip} skips, {smooth} smooths, {auto} fixes, {before} shows before")
     }
 
     fn bar_list(&mut self, ui: &mut Ui) {
@@ -448,6 +513,20 @@ impl App {
         }
         let place = Rect::from_min_size(pos2(canvas.space.left(), sliders), vec2(width, f32::INFINITY));
         let outer = ui;
+        // Whether Auto fix has its settings ready, or has used them, in the corner of the picture.
+        let ready = card.answer(logo, self.wanted).flatten().is_some_and(|fix| fix != Fix::nothing(logo));
+        let tag = match () {
+            () if found => "Fixed",
+            () if ready && self.settings.bad.auto != AutoFix::Pressed => "Fix ready",
+            () => "",
+        };
+        if !tag.is_empty() {
+            let painter = outer.painter().with_clip_rect(canvas.space);
+            let text = painter.layout_no_wrap(tag.into(), egui::FontId::proportional(12.0), look(outer).on_accent);
+            let at = canvas.space.left_top() + vec2(8.0, 8.0);
+            painter.rect_filled(Rect::from_min_size(at, text.size() + vec2(12.0, 6.0)), 0.0, look(outer).accent);
+            painter.galley(at + vec2(6.0, 3.0), text, look(outer).on_accent);
+        }
         let ui = &mut outer.new_child(UiBuilder::new().id_salt("below").max_rect(place));
         if let Some(place) = on_picture {
             // What is behind it can't be clicked.
@@ -465,6 +544,7 @@ impl App {
             if ui.add_enabled_ui(!self.saving, |ui| auto_button(ui, fixing, found, old.solid.is_some(), &self.settings)).inner {
                 pressed = Some(Pressed::AutoFix);
             }
+
             let whole = card.view.zoom.is_none();
             let (text, about) = match whole {
                 true => ("Zoom to streak", "Shows the worst spot up close"),

@@ -13,7 +13,9 @@
 use rayon::prelude::*;
 
 use crate::{
-    even::Field,
+    bleed::{Ring, RingPixel},
+    even::{ALIKE, Field},
+    near::in_bands,
     sheet::{Pixel, Sheet},
 };
 
@@ -37,10 +39,11 @@ const BEHIND: usize = 3;
 const OUTSIDE: usize = 2;
 
 /// `edge` has the outermost pixels of the logo, and `depth` is how many pixels
-/// from there may change. The sheet is part of a larger one, from `corner`.
-pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [usize; 2], depth: usize) {
+/// from there may change. The sheet is part of a larger one, from `corner`. Gives the
+/// pixels that change, in reading order.
+pub fn clean(sheet: &Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [usize; 2], depth: usize) -> Vec<(usize, Pixel)> {
     if edge.is_empty() {
-        return;
+        return Vec::new();
     }
     let reach = BAND.max(depth + BEHIND);
     let least = |of: fn(&(u32, u32)) -> u32| (edge.iter().map(of).min().unwrap_or(0) as usize).saturating_sub(reach);
@@ -49,20 +52,14 @@ pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [us
     let (right, bottom) = (most(|p| p.0).min(sheet.width), most(|p| p.1).min(sheet.height));
     let wide = right - left;
 
-    // Squared distance to the outermost pixels.
-    let mut far = vec![usize::MAX; wide * (bottom - top)];
-    for &(x, y) in edge {
-        let (x, y) = (x as usize, y as usize);
-        for row in y.saturating_sub(reach).max(top)..(y + reach + 1).min(bottom) {
-            for column in x.saturating_sub(reach).max(left)..(x + reach + 1).min(right) {
-                let slot = &mut far[(row - top) * wide + column - left];
-                *slot = (*slot).min(row.abs_diff(y).pow(2) + column.abs_diff(x).pow(2));
-            }
-        }
-    }
+    // Everything close to the outermost pixels, and how far it is from them.
     let width = sheet.width;
-    let near = far.iter().enumerate().filter(|(_, far)| **far < usize::MAX);
-    let near: Vec<_> = near.map(|(i, &far)| (i % wide + left, i / wide + top, (far as f32).sqrt())).collect();
+    let ring = Ring::new(edge.iter().map(|&(x, y)| RingPixel { x: x - left as u32, y: y - top as u32 }).collect(), bottom - top);
+    let near = in_bands(&ring, [wide, bottom - top], reach, |rows, far| {
+        let near = far.iter().enumerate().filter(|(_, found)| found.0 < u32::MAX);
+        near.map(|(i, found)| (i % wide + left, rows.start + i / wide + top, (found.0 as f32).sqrt())).collect::<Vec<_>>()
+    });
+    let near = near.concat();
 
     let band = near.iter().filter_map(|&(x, y, far)| {
         let [c, m, ye, k, opacity] = sheet.pixels[y * width + x];
@@ -71,9 +68,9 @@ pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [us
     });
     let band: Vec<_> = band.collect();
     if band.is_empty() {
-        return;
+        return Vec::new();
     }
-    let field = Field::new(&band, reach as f32, ALONG);
+    let field = Field::new(&band, reach as f32, ALONG, ALIKE);
 
     let difference = |pixel: &Pixel, wanted: [u8; 4]| -> f32 {
         (0..4).map(|i| f32::from(pixel[i].abs_diff(wanted[i]))).sum()
@@ -83,12 +80,13 @@ pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [us
         .map(|&(x, y)| (x + corner[0] as u32, y + corner[1] as u32, sheet.pixels[y as usize * width + x as usize]))
         .collect();
     let outer: Vec<_> = outermost.iter().map(|&(x, y, [c, m, ye, k, _])| (x, y, [c, m, ye, k])).collect();
-    let outer = Field::new(&outer, reach as f32, FAR_ALONG);
+    let outer = Field::new(&outer, reach as f32, FAR_ALONG, ALIKE);
     let is_thin = outermost.par_iter().map(|&(x, y, pixel)| {
-        let off = |from: &Field| difference(&pixel, from.at(x as usize, y as usize));
-        (x, y, [if off(&field) > off(&outer) + BETTER { 255 } else { 0 }, 0, 0, 0])
+        let [outer, field] = [&outer, &field].map(|from| difference(&pixel, from.at(x as usize, y as usize)));
+        // Where the outermost pixels agree, both may fit, and those can be a thin outline.
+        (x, y, [if field > outer + BETTER || outer < FINE { 255 } else { 0 }, 0, 0, 0])
     });
-    let is_thin = Field::new(&is_thin.collect::<Vec<_>>(), reach as f32, ALONG);
+    let is_thin = Field::new(&is_thin.collect::<Vec<_>>(), reach as f32, ALONG, f32::MAX);
     let wanted_at = |x: usize, y: usize| {
         let (x, y) = (x + corner[0], y + corner[1]);
         if is_thin.at(x, y)[0] > 127 { outer.at(x, y) } else { field.at(x, y) }
@@ -98,15 +96,16 @@ pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [us
     let is_line = |(x, y, _): &&(usize, usize, f32)| {
         difference(&sheet.pixels[y * width + x], wanted_at(*x, *y)) < (FINE + ODD) / 2.0
     };
-    let mut line = vec![-1.0_f32; far.len()];
+    // One more than that, as memory with only zeros costs nothing.
+    let mut line = vec![0.0_f32; wide * (bottom - top)];
     for &(x, y, far) in in_shape.filter(is_line).collect::<Vec<_>>() {
-        line[(y - top) * wide + x - left] = far;
+        line[(y - top) * wide + x - left] = far + 1.0;
     }
     let line_behind = |x: usize, y: usize, far: f32| {
         (y.saturating_sub(BEHIND).max(top)..(y + BEHIND + 1).min(bottom)).any(|row| {
             let row = (row - top) * wide;
             let (from, to) = (x.saturating_sub(BEHIND).max(left), (x + BEHIND + 1).min(right));
-            line[row + from - left..row + to - left].iter().any(|&depth| depth > far + 0.5)
+            line[row + from - left..row + to - left].iter().any(|&depth| depth > far + 1.5)
         })
     };
 
@@ -128,10 +127,7 @@ pub fn clean(sheet: &mut Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [us
         }
         (part > 0.0).then_some((at, pixel))
     };
-    let changed: Vec<(usize, Pixel)> = near.into_par_iter().filter_map(change).collect();
-    for (at, pixel) in changed {
-        sheet.pixels[at] = pixel;
-    }
+    near.into_par_iter().filter_map(change).collect()
 }
 
 #[cfg(test)]

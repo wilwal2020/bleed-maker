@@ -19,8 +19,10 @@ use rayon::prelude::*;
 use crate::{
     clean::clean,
     even::Field,
+    inset::start_further_in,
     judge::{self, Bad},
     logos::Logos,
+    near::{BAND, nearest},
     outline::{self, Solid},
     sheet::{Pixel, Sheet},
 };
@@ -38,8 +40,8 @@ const WEAK: u8 = 200;
 const ALONG: isize = 8;
 /// Colour difference (all four inks added up) from which colours count as
 /// unrelated, and up to which they are blended into one edge colour.
-const UNRELATED: i32 = 100;
-const ALIKE: i32 = 60;
+const UNRELATED: u32 = 100;
+const ALIKE: u32 = 60;
 
 /// The ring is skipped when, over a longer stretch of edge, less than this share
 /// of it keeps its colour while a ring further in keeps it at least this much.
@@ -51,60 +53,135 @@ const INWARDS: usize = 3;
 
 pub type Ink = [u8; 4];
 
-struct RingPixel {
-    x: u32,
-    y: u32,
+#[derive(Clone, Copy)]
+pub struct RingPixel {
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Ring pixels that follow each other on a row, and how far below another one they are.
+#[derive(Clone, Copy)]
+struct Near {
+    from: usize,
+    to: usize,
+    down: isize,
 }
 
 /// Ring pixels in reading order, with the start of each row.
 pub struct Ring {
-    pixels: Vec<RingPixel>,
+    pub pixels: Vec<RingPixel>,
     rows: Vec<usize>,
 }
 
 impl Ring {
+    /// From these pixels, which are in reading order, on a sheet with this many rows.
+    pub fn new(pixels: Vec<RingPixel>, high: usize) -> Self {
+        let rows = (0..=high).map(|y| pixels.partition_point(|p| (p.y as usize) < y)).collect();
+        Self { pixels, rows }
+    }
+
     pub fn places(&self) -> impl Iterator<Item = (u32, u32)> {
         self.pixels.iter().map(|p| (p.x, p.y))
     }
 
-    fn row(&self, y: isize) -> std::ops::Range<usize> {
+    /// The number of the ring pixel at a place.
+    pub fn number_at(&self, x: isize, y: isize) -> Option<usize> {
+        let row = self.row(y);
+        let at = row.start + self.pixels[row.clone()].partition_point(|p| (p.x as isize) < x);
+        (at < row.end && self.pixels[at].x as isize == x).then_some(at)
+    }
+
+    /// The numbers of those on a row.
+    pub fn row(&self, y: isize) -> std::ops::Range<usize> {
         if y < 0 || y as usize + 1 >= self.rows.len() {
             return 0..0;
         }
         self.rows[y as usize]..self.rows[y as usize + 1]
     }
 
-    /// Calls `found` with the number and squared distance of every ring pixel nearby.
-    fn near(&self, me: &RingPixel, reach: isize, mut found: impl FnMut(usize, isize)) {
-        let (x, y) = (me.x as isize, me.y as isize);
-        for dy in -reach..=reach {
-            let row = self.row(y + dy);
-            let skip = self.pixels[row.clone()].partition_point(|p| (p.x as isize) < x - reach);
-            for i in row.start + skip..row.end {
-                let dx = self.pixels[i].x as isize - x;
-                if dx > reach {
-                    break;
+    /// Calls `make` for every ring pixel, in order, with those that are up to `reach` pixels
+    /// away from it. The last thing it gets is room to use again and again. Where that isn't
+    /// wanted there is `other`.
+    fn map_near<T: Send, R: Default>(
+        &self,
+        reach: isize,
+        is_wanted: impl Fn(usize) -> bool + Sync,
+        other: impl Fn(usize) -> T + Sync,
+        make: impl Fn(usize, &[Near], &mut R) -> T + Sync,
+    ) -> Vec<T> {
+        struct Row {
+            near: Near,
+            end: usize,
+            span: i32,
+        }
+        let spans: Vec<(isize, i32)> =
+            (-reach..=reach).map(|dy| (dy, ((reach * reach - dy * dy) as f32).sqrt().floor() as i32)).collect();
+        let rows: Vec<usize> = (0..self.rows.len().saturating_sub(1)).filter(|&y| self.rows[y] < self.rows[y + 1]).collect();
+        let parts = rows.par_chunks(32).map_init(R::default, |room, rows| {
+            let mut made = Vec::with_capacity(self.rows[rows[rows.len() - 1] + 1] - self.rows[rows[0]]);
+            let (mut near, mut found) = (Vec::with_capacity(spans.len()), Vec::with_capacity(spans.len()));
+            for &y in rows {
+                near.clear();
+                for &(down, span) in &spans {
+                    let row = self.row(y as isize + down);
+                    if !row.is_empty() {
+                        near.push(Row { near: Near { from: row.start, to: row.start, down }, end: row.end, span });
+                    }
                 }
-                let far = dx * dx + dy * dy;
-                if far <= reach * reach {
-                    found(i, far);
+                for me in self.row(y as isize) {
+                    if !is_wanted(me) {
+                        made.push(other(me));
+                        continue;
+                    }
+                    let x = self.pixels[me].x as i32;
+                    found.clear();
+                    // Along a row, what is near only moves to the right.
+                    for Row { near, end, span } in &mut near {
+                        let Near { mut from, mut to, down } = *near;
+                        while from < *end && (self.pixels[from].x as i32) < x - *span {
+                            from += 1;
+                        }
+                        to = to.max(from);
+                        while to < *end && self.pixels[to].x as i32 <= x + *span {
+                            to += 1;
+                        }
+                        *near = Near { from, to, down };
+                        if from < to {
+                            found.push(*near);
+                        }
+                    }
+                    made.push(make(me, &found, room));
                 }
             }
-        }
+            made
+        });
+        parts.collect::<Vec<Vec<T>>>().into_iter().flatten().collect()
     }
 
-    /// Runs `agree` for the whole ring.
-    fn settle(&self, inks: &[Ink]) -> Vec<Ink> {
-        self.pixels.par_iter().enumerate().map(|(i, me)| agree(self, inks, me, inks[i])).collect()
+    /// The colour that most of the edge around each ring pixel agrees on, where that is wanted.
+    fn settle(&self, inks: &[Ink], is_wanted: impl Fn(usize) -> bool + Sync) -> Vec<Ink> {
+        let weights = weights();
+        self.map_near(ALONG, is_wanted, |me| inks[me], |me, near, colours: &mut Colourful| {
+            let mine = inks[me];
+            if near.iter().all(|near| inks[near.from..near.to].iter().all(|ink| *ink == mine)) {
+                return mine;
+            }
+            let x = self.pixels[me].x as isize;
+            colours.start(mine);
+            for near in near {
+                for i in near.from..near.to {
+                    let dx = self.pixels[i].x as isize - x;
+                    colours.add(inks[i], weights[(dx * dx + near.down * near.down) as usize]);
+                }
+            }
+            colours.most_agreed()
+        })
     }
 
     /// How much of the edge around a ring pixel has the same colour as it.
-    fn share(&self, inks: &[Ink], me: usize) -> f32 {
-        let (mut same, mut all) = (0, 0);
-        self.near(&self.pixels[me], STRETCH, |i, _| {
-            all += 1;
-            same += usize::from(difference(inks[i], inks[me]) <= ALIKE);
-        });
+    fn share(inks: &[Ink], me: usize, near: &[Near]) -> f32 {
+        let all: usize = near.iter().map(|near| near.to - near.from).sum();
+        let same: usize = near.iter().map(|near| count_alike(&inks[near.from..near.to], inks[me])).sum();
         same as f32 / all as f32
     }
 }
@@ -115,6 +192,8 @@ pub struct Fix {
     pub logo: usize,
     /// How many pixels, from the edge inwards, to clean of odd colours.
     pub clean: usize,
+    /// How many pixels further in than the edge the bleed starts.
+    pub skip: usize,
     /// Evens out the bleed, from 0, a little, to 1, one colour.
     pub even: Option<f32>,
     /// An outline of one colour. The other two do nothing as long as it has that.
@@ -123,7 +202,7 @@ pub struct Fix {
 
 impl Fix {
     pub fn nothing(logo: usize) -> Self {
-        Self { logo, clean: 0, even: None, solid: None }
+        Self { logo, clean: 0, skip: 0, even: None, solid: None }
     }
 }
 
@@ -223,9 +302,9 @@ pub fn cut(sheet: &Sheet, corner: [usize; 2], area: [usize; 4], room: usize) -> 
     let (left, right) = (start(0) - corner[0], end(0, sheet.width) - corner[0]);
     let (top, bottom) = (start(1) - corner[1], end(1, sheet.height) - corner[1]);
     let mut part = sheet.part(right - left, bottom - top);
-    for (y, row) in part.pixels.chunks_mut(right - left).enumerate() {
+    part.pixels.par_chunks_mut(right - left).with_min_len(64).enumerate().for_each(|(y, row)| {
         row.copy_from_slice(&sheet.pixels[(top + y) * sheet.width + left..][..right - left]);
-    }
+    });
     for (&(at, mark), &under) in sheet.marks.iter().zip(&sheet.under_marks) {
         let (x, y) = (at % sheet.width, at / sheet.width);
         if (left..right).contains(&x) && (top..bottom).contains(&y) {
@@ -303,10 +382,16 @@ fn extend(
     for fix in fixes.iter().filter(|fix| fix.clean > 0 && fix.solid.is_none()) {
         let own = ring.pixels.iter().filter(|p| logo_of(p) == Some(fix.logo));
         let edge: Vec<(u32, u32)> = own.map(|p| (p.x, p.y)).collect();
-        clean(sheet, &shape, &edge, corner, fix.clean);
+        let changed = clean(sheet, &shape, &edge, corner, fix.clean);
+        changed.into_iter().for_each(|(at, pixel)| sheet.pixels[at] = pixel);
     }
 
     let mut inks = edge_colours(sheet, &shape, &ring);
+    for fix in fixes.iter().filter(|fix| fix.skip > 0 && fix.solid.is_none()) {
+        let own: Vec<usize> = (0..inks.len()).filter(|&i| logo_of(&ring.pixels[i]) == Some(fix.logo)).collect();
+        let changed = start_further_in(sheet, &shape, &ring, &own, &mut inks, fix.skip, (logos, fix.logo, corner));
+        changed.into_iter().for_each(|(at, pixel)| sheet.pixels[at] = pixel);
+    }
     for (logo, solid) in fixes.iter().filter_map(|fix| Some((fix.logo, fix.solid?))) {
         let own: Vec<usize> = (0..inks.len()).filter(|&i| logo_of(&ring.pixels[i]) == Some(logo)).collect();
         let ink = match solid.colour {
@@ -344,22 +429,29 @@ fn extend(
 
 /// The colour to carry outwards from each ring pixel.
 pub fn edge_colours(sheet: &Sheet, shape: &[bool], ring: &Ring) -> Vec<Ink> {
-    let layers: Vec<Vec<Ink>> =
-        ring_layers(sheet, shape, ring).iter().map(|inks| ring.settle(inks)).collect();
-    let chosen: Vec<Ink> = (0..ring.pixels.len())
-        .into_par_iter()
-        .map(|i| {
-            let outer = layers[0][i];
-            if ring.share(&layers[0], i) >= DISAGREE {
-                return outer;
-            }
-            layers[1..].iter().find(|layer| ring.share(layer, i) >= AGREE).map_or(outer, |layer| layer[i])
-        })
-        .collect();
-    let settled = ring.settle(&chosen);
+    colours_of(|at| sheet.pixels[at], shape, [sheet.width, sheet.height], ring)
+}
+
+/// The same for a sheet of this size with these pixels.
+pub fn colours_of(pixel: impl Fn(usize) -> Pixel + Sync, shape: &[bool], size: [usize; 2], ring: &Ring) -> Vec<Ink> {
+    let layers = layers_of::<{ INWARDS + 1 }>(&pixel, shape, size, ring);
+    let outer = ring.settle(&layers[0], |_| true);
+    // Where the outermost pixels keep changing colour, and where the others are needed for
+    // that: all around there.
+    let differs = ring.map_near(STRETCH, |_| true, |_| false, |i, near, _: &mut ()| Ring::share(&outer, i, near) < DISAGREE);
+    let is_wanted = around(ring, &differs, size);
+    let inner: Vec<Vec<Ink>> = if differs.contains(&true) {
+        layers[1..].iter().map(|layer| ring.settle(layer, |i| is_wanted[i])).collect()
+    } else {
+        Vec::new()
+    };
+    let chosen: Vec<Ink> = ring.map_near(STRETCH, |i| differs[i], |i| outer[i], |i, near, _: &mut ()| {
+        inner.iter().find(|layer| Ring::share(layer, i, near) >= AGREE).map_or(outer[i], |layer| layer[i])
+    });
+    let settled = ring.settle(&chosen, |_| true);
     let strong: Vec<Ink> =
-        ring.pixels.par_iter().zip(settled).map(|(p, ink)| strengthen(sheet, p, ink)).collect();
-    ring.settle(&strong)
+        ring.pixels.par_iter().zip(settled).map(|(p, ink)| strengthen(&pixel, size, p, ink)).collect();
+    ring.settle(&strong, |_| true)
 }
 
 pub fn find_shape(sheet: &Sheet) -> Vec<bool> {
@@ -385,21 +477,42 @@ pub fn find_shape(sheet: &Sheet) -> Vec<bool> {
 }
 
 pub fn find_ring(sheet: &Sheet, shape: &[bool]) -> Ring {
-    let (w, h) = (sheet.width, sheet.height);
+    ring_of(shape, sheet.width)
+}
+
+/// The outermost pixels of a shape with rows of this many.
+pub fn ring_of(shape: &[bool], w: usize) -> Ring {
+    let h = shape.len() / w;
+    let row = |y: usize| &shape[y * w..][..w];
     let rows: Vec<Vec<RingPixel>> = (0..h)
         .into_par_iter()
         .map(|y| {
-            let at = y * w;
-            (0..w)
-                .filter(|&x| {
-                    shape[at + x]
-                        && ((x > 0 && !shape[at + x - 1])
-                            || (x + 1 < w && !shape[at + x + 1])
-                            || (y > 0 && !shape[at + x - w])
-                            || (y + 1 < h && !shape[at + x + w]))
-                })
-                .map(|x| RingPixel { x: x as u32, y: y as u32 })
-                .collect()
+            // What is off the sheet doesn't count as empty.
+            let (own, up, down) = (row(y), row(y.saturating_sub(1)), row((y + 1).min(h - 1)));
+            let mut found = Vec::new();
+            let mut look = |x: usize| {
+                let beside = own[x.saturating_sub(1)] & own[(x + 1).min(w - 1)] & (y == 0 || up[x]) & (y + 1 == h || down[x]);
+                if own[x] && !beside {
+                    found.push(RingPixel { x: x as u32, y: y as u32 });
+                }
+            };
+            // Mostly there is nothing, so that many are done at once.
+            const MANY: usize = 32;
+            let mut from = 0;
+            while from < w {
+                let to = (from + MANY).min(w);
+                let is_plain = from > 0 && to < w && to - from == MANY && {
+                    let part = |row: &[bool], from: usize| <[bool; MANY]>::try_from(&row[from..from + MANY]).expect("that many");
+                    let (me, left, right) = (part(own, from), part(own, from - 1), part(own, from + 1));
+                    let (up, down) = (part(up, from), part(down, from));
+                    !(0..MANY).fold(false, |any, i| any | (me[i] & !(left[i] & right[i] & up[i] & down[i])))
+                };
+                if !is_plain {
+                    (from..to).for_each(&mut look);
+                }
+                from = to;
+            }
+            found
         })
         .collect();
     let mut starts = vec![0];
@@ -409,17 +522,21 @@ pub fn find_ring(sheet: &Sheet, shape: &[bool]) -> Ring {
     Ring { pixels: rows.into_iter().flatten().collect(), rows: starts }
 }
 
-/// The colours at each ring pixel, and those 1, 2 and 3 pixels further in.
-fn ring_layers(sheet: &Sheet, shape: &[bool], ring: &Ring) -> [Vec<Ink>; INWARDS + 1] {
-    let (w, h) = (sheet.width as isize, sheet.height as isize);
+/// The colours at each ring pixel, and those 1, 2, 3 and so on pixels further in.
+pub fn ring_layers<const N: usize>(sheet: &Sheet, shape: &[bool], ring: &Ring) -> [Vec<Ink>; N] {
+    layers_of(&|at| sheet.pixels[at], shape, [sheet.width, sheet.height], ring)
+}
+
+fn layers_of<const N: usize>(pixel: &(impl Fn(usize) -> Pixel + Sync), shape: &[bool], size: [usize; 2], ring: &Ring) -> [Vec<Ink>; N] {
+    let [w, h] = size.map(|v| v as isize);
     let index = |x: isize, y: isize| {
         (x >= 0 && y >= 0 && x < w && y < h).then_some((y * w + x) as usize)
     };
     let ink = |at: usize| {
-        let [c, m, y, k, _] = sheet.pixels[at];
+        let [c, m, y, k, _] = pixel(at);
         [c, m, y, k]
     };
-    let found: Vec<[Ink; INWARDS + 1]> = ring
+    let found: Vec<[Ink; N]> = ring
         .pixels
         .par_iter()
         .map(|me| {
@@ -430,8 +547,8 @@ fn ring_layers(sheet: &Sheet, shape: &[bool], ring: &Ring) -> [Vec<Ink>; INWARDS
             let outside = [(1, 0), (-1, 0), (0, 1), (0, -1)]
                 .into_iter()
                 .filter_map(|(dx, dy)| index(x + dx, y + dy))
-                .filter(|&i| !shape[i] && sheet.pixels[i][4] >= FAINT)
-                .max_by_key(|&i| sheet.pixels[i][4]);
+                .filter(|&i| !shape[i] && pixel(i)[4] >= FAINT)
+                .max_by_key(|&i| pixel(i)[4]);
 
             // Inwards is where most of the artwork around this pixel is.
             let (mut inward_x, mut inward_y) = (0, 0);
@@ -459,50 +576,151 @@ fn ring_layers(sheet: &Sheet, shape: &[bool], ring: &Ring) -> [Vec<Ink>; INWARDS
     std::array::from_fn(|depth| found.iter().map(|layers| layers[depth]).collect())
 }
 
-fn difference(a: Ink, b: Ink) -> i32 {
-    (0..4).map(|i| (i32::from(a[i]) - i32::from(b[i])).abs()).sum()
+fn difference(a: Ink, b: Ink) -> u32 {
+    (0..4).map(|i| u32::from(a[i].abs_diff(b[i]))).sum()
 }
 
-/// The colour most of the neighbouring edge agrees on.
-fn agree(ring: &Ring, inks: &[Ink], me: &RingPixel, mine: Ink) -> Ink {
-    let mut near: Vec<(Ink, f32)> = Vec::with_capacity(64);
-    ring.near(me, ALONG, |i, far| near.push((inks[i], (-(far as f32) / 30.0).exp())));
-
-    // The colour closest to all the others. Unrelated colours all count the
-    // same, so a few wild ones can't drag the result towards them.
-    let cost = |ink: Ink| -> f32 {
-        near.iter().map(|&(other, weight)| weight * difference(ink, other).min(UNRELATED) as f32).sum()
-    };
-    let mut best = (cost(mine), mine);
-    for &(ink, _) in &near {
-        if ink == best.1 {
-            continue;
-        }
-        let cost = cost(ink);
-        if cost < best.0 {
-            best = (cost, ink);
-        }
+/// Which ring pixels are up to `STRETCH` pixels away from these, and some more.
+fn around(ring: &Ring, these: &[bool], size: [usize; 2]) -> Vec<bool> {
+    // In squares of that size, with room around them.
+    let [wide, high] = size.map(|v| v / STRETCH as usize + 3);
+    let square = |p: &RingPixel| (p.y as usize / STRETCH as usize + 1) * wide + p.x as usize / STRETCH as usize + 1;
+    let mut squares = vec![false; wide * high];
+    for (p, _) in ring.pixels.iter().zip(these).filter(|(_, is_one)| **is_one) {
+        let at = square(p);
+        [at - wide, at, at + wide].into_iter().for_each(|at| squares[at - 1..at + 2].fill(true));
     }
-    let best = best.1;
+    ring.pixels.iter().map(|p| squares[square(p)]).collect()
+}
 
-    // Averaging only the colours like it keeps gradients along the edge smooth
-    // without ever mixing two different colours.
-    let (mut sum, mut total) = ([0.0_f32; 4], 0.0);
-    for &(ink, weight) in &near {
-        if difference(ink, best) <= ALIKE {
-            total += weight;
-            for (s, i) in sum.iter_mut().zip(ink) {
-                *s += weight * f32::from(i);
+/// How far four colours are off another one.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn four_off(four: &[Ink; 4], ink: Ink) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    // SAFETY: every 64-bit processor has SSE2, and this reads the 16 bytes of the four.
+    unsafe {
+        let (own, other) = (_mm_set1_epi32(i32::from_ne_bytes(ink)), _mm_loadu_si128(four.as_ptr().cast()));
+        let off = _mm_or_si128(_mm_subs_epu8(own, other), _mm_subs_epu8(other, own));
+        let pairs = _mm_add_epi16(_mm_and_si128(off, _mm_set1_epi16(0xff)), _mm_srli_epi16::<8>(off));
+        _mm_madd_epi16(pairs, _mm_set1_epi16(1))
+    }
+}
+
+/// How many of these have about the same colour.
+fn count_alike(inks: &[Ink], ink: Ink) -> usize {
+    let is_alike = |other: &&Ink| difference(**other, ink) <= ALIKE;
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        let (some, rest) = inks.as_chunks::<4>();
+        let mut counts = [0_i32; 4];
+        // SAFETY: every 64-bit processor has SSE2.
+        unsafe {
+            let (mut more, most) = (_mm_setzero_si128(), _mm_set1_epi32(ALIKE as i32));
+            some.iter().for_each(|four| more = _mm_sub_epi32(more, _mm_cmpgt_epi32(four_off(four, ink), most)));
+            _mm_storeu_si128(counts.as_mut_ptr().cast(), more);
+        }
+        some.len() * 4 - counts.iter().sum::<i32>() as usize + rest.iter().filter(is_alike).count()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    inks.iter().filter(is_alike).count()
+}
+
+/// How far these are off a colour, all added up, if that is less than `least`.
+fn all_off(colours: &[Ink], weights: &[u32], ink: Ink, least: u64) -> Option<u64> {
+    let mut cost = 0;
+    #[cfg(target_arch = "x86_64")]
+    let (colours, weights) = {
+        use std::arch::x86_64::*;
+        let ((some, rest), (some_weights, rest_weights)) = (colours.as_chunks::<4>(), weights.as_chunks::<4>());
+        for (four, weights) in some.iter().zip(some_weights) {
+            let mut sums = [0_u64; 2];
+            // SAFETY: every 64-bit processor has SSE2, and this reads the 16 bytes of the weights.
+            unsafe {
+                let off = _mm_min_epi16(four_off(four, ink), _mm_set1_epi32(UNRELATED as i32));
+                let weights = _mm_loadu_si128(weights.as_ptr().cast());
+                let others = _mm_mul_epu32(_mm_srli_epi64::<32>(off), _mm_srli_epi64::<32>(weights));
+                _mm_storeu_si128(sums.as_mut_ptr().cast(), _mm_add_epi64(_mm_mul_epu32(off, weights), others));
+            }
+            cost += sums[0] + sums[1];
+            if cost >= least {
+                return None;
             }
         }
+        (rest, rest_weights)
+    };
+    for (&other, weight) in colours.iter().zip(weights) {
+        cost += u64::from(weight * difference(other, ink).min(UNRELATED));
     }
-    if total == 0.0 { best } else { sum.map(|s| (s / total + 0.5) as u8) }
+    (cost < least).then_some(cost)
+}
+
+/// How much a ring pixel counts, by its squared distance. Whole numbers, so that it makes no
+/// difference in which order they are added up.
+fn weights() -> [u32; (ALONG * ALONG) as usize + 1] {
+    std::array::from_fn(|far| ((-(far as f32) / 30.0).exp() * 32768.0).round() as u32)
+}
+
+/// The different colours near a ring pixel, and how much each counts. The first is its own.
+#[derive(Default)]
+struct Colourful {
+    inks: Vec<Ink>,
+    weights: Vec<u32>,
+    last: usize,
+}
+
+impl Colourful {
+    fn start(&mut self, mine: Ink) {
+        self.inks.clear();
+        self.weights.clear();
+        self.inks.push(mine);
+        self.weights.push(0);
+        self.last = 0;
+    }
+
+    fn add(&mut self, ink: Ink, weight: u32) {
+        // Mostly it is the same as the one before.
+        if self.inks[self.last] != ink {
+            self.last = self.inks.iter().position(|other| *other == ink).unwrap_or(self.inks.len());
+            if self.last == self.inks.len() {
+                self.inks.push(ink);
+                self.weights.push(0);
+            }
+        }
+        self.weights[self.last] += weight;
+    }
+
+    /// The colour most of them agree on.
+    fn most_agreed(&self) -> Ink {
+        // The colour closest to all the others. Unrelated colours all count the
+        // same, so a few wild ones can't drag the result towards them.
+        let (mut least, mut best) = (u64::MAX, self.inks[0]);
+        for &ink in &self.inks {
+            if let Some(cost) = all_off(&self.inks, &self.weights, ink, least) {
+                (least, best) = (cost, ink);
+            }
+        }
+
+        // Averaging only the colours like it keeps gradients along the edge smooth
+        // without ever mixing two different colours.
+        let (mut sum, mut total) = ([0_u64; 4], 0);
+        for (&ink, &weight) in self.inks.iter().zip(&self.weights) {
+            if difference(ink, best) <= ALIKE {
+                total += u64::from(weight);
+                for (s, i) in sum.iter_mut().zip(ink) {
+                    *s += u64::from(weight) * u64::from(i);
+                }
+            }
+        }
+        if total == 0 { best } else { sum.map(|s| ((2 * s + total) / (2 * total)) as u8) }
+    }
 }
 
 /// Artwork that was once cut out from a white background has edge pixels with
 /// white mixed in. If a solid pixel right beside this one has the same inks in
 /// the same proportions, only stronger, that is the real colour.
-fn strengthen(sheet: &Sheet, me: &RingPixel, ink: Ink) -> Ink {
+fn strengthen(pixel: &impl Fn(usize) -> Pixel, [w, h]: [usize; 2], me: &RingPixel, ink: Ink) -> Ink {
     let mine = ink.map(f32::from);
     if mine.iter().sum::<f32>() < 30.0 {
         return ink; // a white outline is meant to be white
@@ -511,10 +729,10 @@ fn strengthen(sheet: &Sheet, me: &RingPixel, ink: Ink) -> Ink {
     for dy in -2..=2_isize {
         for dx in -2..=2_isize {
             let (x, y) = (me.x as isize + dx, me.y as isize + dy);
-            if x < 0 || y < 0 || x >= sheet.width as isize || y >= sheet.height as isize {
+            if x < 0 || y < 0 || x >= w as isize || y >= h as isize {
                 continue;
             }
-            let [c, m, ye, k, opacity] = sheet.pixels[y as usize * sheet.width + x as usize];
+            let [c, m, ye, k, opacity] = pixel(y as usize * w + x as usize);
             if opacity < 250 {
                 continue;
             }
@@ -555,42 +773,20 @@ impl Colours<'_> {
 }
 
 fn spread(sheet: &mut Sheet, shape: &[bool], ring: &Ring, colours: &Colours, bleed: f32) -> Vec<bool> {
-    const BAND: usize = 64;
     let w = sheet.width;
-    let reach = bleed.ceil() as isize + 1;
+    let reach = bleed.ceil() as usize + 1;
     let mut own = vec![false; sheet.pixels.len()];
     let bands = sheet.pixels.par_chunks_mut(BAND * w).zip(own.par_chunks_mut(BAND * w));
-    bands.enumerate().for_each(|(band, (pixels, own))| {
-        let top = (band * BAND) as isize;
-        let rows = (pixels.len() / w) as isize;
-        // Squared distance to the nearest ring pixel so far, and its number.
-        let mut nearest = vec![(i32::MAX, 0_u32); pixels.len()];
-        for y in top - reach..top + rows + reach {
-            for i in ring.row(y) {
-                let p = &ring.pixels[i];
-                let left = (p.x as isize - reach).max(0);
-                let right = (p.x as isize + reach).min(w as isize - 1);
-                for row in (y - reach).max(top)..=(y + reach).min(top + rows - 1) {
-                    let dy = row - y;
-                    let at = ((row - top) * w as isize) as usize;
-                    for x in left..=right {
-                        let dx = x - p.x as isize;
-                        let far = (dx * dx + dy * dy) as i32;
-                        let slot = &mut nearest[at + x as usize];
-                        if far < slot.0 {
-                            *slot = (far, i as u32);
-                        }
-                    }
-                }
-            }
-        }
-        for (i, (pixel, (far, number))) in pixels.iter_mut().zip(nearest).enumerate() {
+    bands.enumerate().for_each_init(Vec::new, |near, (band, (pixels, own))| {
+        let top = band * BAND;
+        nearest(near, ring, w, top..top + pixels.len() / w, reach);
+        for (i, (pixel, &(far, number))) in pixels.iter_mut().zip(&*near).enumerate() {
             let inside = shape[band * BAND * w + i];
             if inside && far > 0 {
                 pixel[4] = 255;
                 continue;
             }
-            if far == i32::MAX {
+            if far == u32::MAX {
                 *pixel = [0; 5];
                 continue;
             }

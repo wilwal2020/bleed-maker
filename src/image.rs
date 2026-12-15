@@ -1,6 +1,6 @@
 //! Pictures placed in the PDF.
 
-use std::io::Read;
+use std::{io::Read, ops::Range};
 
 use lopdf::{Document, Object, Stream};
 use rayon::prelude::*;
@@ -43,6 +43,50 @@ impl Picture {
         }
         (total > 0.002).then(|| (sum.map(|s| (s / total).clamp(0.0, 255.0)), total.min(1.0)))
     }
+
+    /// Mixes some of the rows to one, between these columns, once for each of `downs`. Adds the
+    /// inks times the opacity, and that.
+    pub fn rows(&self, downs: &[Weights], columns: Range<usize>, sums: &mut [([f32; 4], f32)]) {
+        for (down, line) in downs.iter().zip(sums.chunks_mut(columns.len().max(1))) {
+            for (j, weight) in down.amounts.iter().enumerate() {
+                let row = (down.first + j) * self.width;
+                let row = row + columns.start..row + columns.end;
+                let inks = &self.inks[row.clone()];
+                match &self.opacity {
+                    Some(opacity) => {
+                        for ((sum, ink), &opacity) in line.iter_mut().zip(inks).zip(&opacity[row]) {
+                            if opacity > 0 {
+                                add(sum, ink, weight / 255.0 * f32::from(opacity));
+                            }
+                        }
+                    }
+                    None => line.iter_mut().zip(inks).for_each(|(sum, ink)| add(sum, ink, *weight)),
+                }
+            }
+        }
+    }
+
+    /// The same with some of the columns, between these rows.
+    pub fn columns(&self, acrosses: &[Weights], rows: Range<usize>, sums: &mut [([f32; 4], f32)]) {
+        let count = rows.len();
+        for (to, row) in rows.enumerate() {
+            for (line, across) in acrosses.iter().enumerate() {
+                let sum = &mut sums[line * count + to];
+                let from = row * self.width + across.first;
+                for ((at, ink), weight) in (from..).zip(&self.inks[from..]).zip(&across.amounts) {
+                    let opacity = self.opacity.as_ref().map_or(255, |opacity| opacity[at]);
+                    if opacity > 0 {
+                        add(sum, ink, weight / 255.0 * f32::from(opacity));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn add((sum, opacity): &mut ([f32; 4], f32), ink: &[u8; 4], weight: f32) {
+    (0..4).for_each(|i| sum[i] += weight * f32::from(ink[i]));
+    *opacity += weight;
 }
 
 /// With inks, or for an RGB sheet. The inks of a picture don't fit on one of those.
@@ -54,13 +98,12 @@ pub fn load_picture(doc: &Document, stream: &Stream, rgb: bool) -> Result<Pictur
     if get(doc, dict, b"Mask").is_some() {
         return Err(unsupported("a picture with a hard mask"));
     }
-    let mut raw = load_channels(doc, stream)?;
-    if rgb && raw.channels == 4 {
-        return Err(HAS_INKS.into());
-    }
+    let mask = get(doc, dict, b"SMask").and_then(|m| m.as_stream().ok());
+    let (raw, own) = rayon::join(|| load_channels(doc, stream, rgb), || mask.map(|mask| load_channels(doc, mask, false)));
+    let mut raw = raw?;
     let mut opacity = None;
-    if let Some(mask) = get(doc, dict, b"SMask").and_then(|m| m.as_stream().ok()) {
-        let own = load_channels(doc, mask)?;
+    if let (Some(mask), Some(own)) = (mask, own) {
+        let own = own?;
         if (own.width, own.height, own.channels) != (raw.width, raw.height, 1) {
             return Err(unsupported("a picture mask of a different size than the picture"));
         }
@@ -117,7 +160,7 @@ struct Raw {
     profile: Option<Vec<u8>>,
 }
 
-fn load_channels(doc: &Document, stream: &Stream) -> Result<Raw> {
+fn load_channels(doc: &Document, stream: &Stream, rgb: bool) -> Result<Raw> {
     let dict = &stream.dict;
     let damaged = |why: &str| format!("Can't read a picture in this PDF ({why})");
     let int = |key: &[u8]| get(doc, dict, key).and_then(number).map(|n| n as usize);
@@ -144,6 +187,10 @@ fn load_channels(doc: &Document, stream: &Stream) -> Result<Raw> {
     };
     if ![1, 3, 4].contains(&channels) {
         return Err(unsupported("a picture that isn't CMYK or RGB"));
+    }
+
+    if rgb && channels == 4 {
+        return Err(HAS_INKS.into());
     }
 
     let filters = stream.filters().unwrap_or_default();
@@ -206,28 +253,42 @@ fn undo_predictor(mut data: Vec<u8>, predictor: u8, row: usize, pixel: usize) ->
             data
         }
         10..=15 => {
-            let mut out: Vec<u8> = Vec::with_capacity(data.len());
-            let mut above = vec![0_u8; row];
-            for line in data.chunks_exact(row + 1) {
-                let (kind, mut now) = (line[0], line[1..].to_vec());
-                for i in 0..row {
-                    let left = if i >= pixel { now[i - pixel] } else { 0 };
-                    let corner = if i >= pixel { above[i - pixel] } else { 0 };
-                    let guess = match kind {
-                        1 => left,
-                        2 => above[i],
-                        3 => ((u16::from(left) + u16::from(above[i])) / 2) as u8,
-                        4 => paeth(left, above[i], corner),
-                        _ => 0,
-                    };
-                    now[i] = now[i].wrapping_add(guess);
-                }
-                out.extend_from_slice(&now);
-                above = now;
+            // Every row moves back over the bytes that tell how it was stored.
+            let rows = data.len() / (row + 1);
+            let nothing = vec![0; row];
+            for y in 0..rows {
+                let (from, to) = (y * (row + 1), y * row);
+                let kind = data[from];
+                data.copy_within(from + 1..from + 1 + row, to);
+                let (before, now) = data[..to + row].split_at_mut(to);
+                let above = if y > 0 { &before[to - row..] } else { &nothing[..] };
+                undo_row(kind, now, above, pixel);
             }
-            out
+            data.truncate(rows * row);
+            data
         }
         _ => data,
+    }
+}
+
+fn undo_row(kind: u8, now: &mut [u8], above: &[u8], pixel: usize) {
+    match kind {
+        1 => (pixel..now.len()).for_each(|i| now[i] = now[i].wrapping_add(now[i - pixel])),
+        2 => now.iter_mut().zip(above).for_each(|(now, above)| *now = now.wrapping_add(*above)),
+        3 => {
+            for i in 0..now.len() {
+                let left = if i >= pixel { now[i - pixel] } else { 0 };
+                now[i] = now[i].wrapping_add(((u16::from(left) + u16::from(above[i])) / 2) as u8);
+            }
+        }
+        4 => {
+            let (first, _) = now.split_at_mut(pixel.min(above.len()));
+            first.iter_mut().zip(above).for_each(|(now, above)| *now = now.wrapping_add(*above));
+            for i in pixel..now.len() {
+                now[i] = now[i].wrapping_add(paeth(now[i - pixel], above[i], above[i - pixel]));
+            }
+        }
+        _ => {}
     }
 }
 
@@ -240,5 +301,33 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
         b
     } else {
         c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_differences_are_undone() {
+        let (row, pixel) = (12, 3);
+        let real: Vec<u8> = (0..row * 6).map(|i| (i * i * 7 % 251) as u8).collect();
+        let mut stored = Vec::new();
+        for (y, kind) in [0, 1, 2, 3, 4, 4].into_iter().enumerate() {
+            stored.push(kind);
+            for x in 0..row {
+                let at = |dx: usize, dy: usize| if x >= dx && y >= dy { real[(y - dy) * row + x - dx] } else { 0 };
+                let (left, above, corner) = (at(pixel, 0), at(0, 1), if x >= pixel { at(pixel, 1) } else { 0 });
+                let guess = match kind {
+                    1 => left,
+                    2 => above,
+                    3 => ((u16::from(left) + u16::from(above)) / 2) as u8,
+                    4 => paeth(left, above, corner),
+                    _ => 0,
+                };
+                stored.push(real[y * row + x].wrapping_sub(guess));
+            }
+        }
+        assert_eq!(undo_predictor(stored, 15, row, pixel), real);
     }
 }

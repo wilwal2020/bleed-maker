@@ -49,26 +49,33 @@ const FIT: [[f32; 3]; 35] = [
 ];
 
 pub fn screen(ink: [u8; 4]) -> [f32; 3] {
-    let x = ink.map(|v| f32::from(v) / 255.0);
-    let mut out = FIT[0];
+    screens([ink])[0]
+}
+
+/// The same for several at once, which is faster.
+pub fn screens<const N: usize>(inks: [[u8; 4]; N]) -> [[f32; 3]; N] {
+    let x: [[f32; N]; 4] = std::array::from_fn(|i| inks.map(|ink| f32::from(ink[i]) / 255.0));
+    let mut out = FIT[0].map(|v| [v; N]);
     let (mut pairs, mut triples) = (5, 15);
-    let mut add = |row: usize, amount: f32| {
-        for (o, f) in out.iter_mut().zip(FIT[row]) {
-            *o += f * amount;
+    let mut add = |row: usize, amount: &[f32; N]| {
+        for (out, f) in out.iter_mut().zip(FIT[row]) {
+            out.iter_mut().zip(amount).for_each(|(o, amount)| *o += f * amount);
         }
     };
+    let times = |a: &[f32; N], b: &[f32; N]| -> [f32; N] { std::array::from_fn(|i| a[i] * b[i]) };
     for i in 0..4 {
-        add(1 + i, x[i]);
+        add(1 + i, &x[i]);
         for j in i..4 {
-            add(pairs, x[i] * x[j]);
+            let pair = times(&x[i], &x[j]);
+            add(pairs, &pair);
             pairs += 1;
             for k in j..4 {
-                add(triples, x[i] * x[j] * x[k]);
+                add(triples, &times(&pair, &x[k]));
                 triples += 1;
             }
         }
     }
-    out.map(|v| v.clamp(0.0, 255.0))
+    std::array::from_fn(|n| out.map(|v| v[n].clamp(0.0, 255.0)))
 }
 
 /// Something that can be shown on screen at any zoom level.
@@ -109,8 +116,8 @@ impl Preview {
         let (mut w, mut h) = (sheet.width / 2, sheet.height / 2);
         while w > 100 && h > 1 {
             let half = match smaller.last() {
-                None => halve(w, h, sheet.width, |at| sheet.visible(at)),
-                Some((wide, pixels)) => halve(w, h, *wide, |at| pixels[at]),
+                None => halve(w, h, sheet.width, &|from, row| sheet.visible_row(from, row)),
+                Some((wide, pixels)) => halve(w, h, *wide, &copy(pixels)),
             };
             smaller.push((w, half));
             (w, h) = (w / 2, h / 2);
@@ -142,8 +149,8 @@ impl Preview {
             (right, bottom) = (right.div_ceil(2).min(*w), bottom.div_ceil(2).min(half.len() / *w));
             let area = [left, top, right, bottom];
             match larger.last() {
-                None => halve_part(half, *w, area, wide, |at| self.sheet.visible(at)),
-                Some((wide, pixels)) => halve_part(half, *w, area, *wide, |at| pixels[at]),
+                None => halve_part(half, *w, area, wide, &|from, row| self.sheet.visible_row(from, row)),
+                Some((wide, pixels)) => halve_part(half, *w, area, *wide, &copy(pixels)),
             }
         }
     }
@@ -167,14 +174,15 @@ impl Look for Preview {
 
     fn part(&self, level: usize, [left, top]: [usize; 2], size: [usize; 2]) -> Vec<u8> {
         let [wide, _] = self.level_size(level);
-        let mut out = Vec::with_capacity(size[0] * size[1] * 4);
-        for y in top..top + size[1] {
-            let line = y * wide + left..y * wide + left + size[0];
+        let mut out = vec![0; size[0] * size[1] * 4];
+        out.par_chunks_mut((size[0] * 4).max(1)).zip(top..top + size[1]).for_each(|(row, y)| {
+            let from = y * wide + left;
+            let row = row.as_chunks_mut().0;
             match level {
-                0 => out.extend(line.flat_map(|at| self.sheet.visible(at))),
-                n => out.extend_from_slice(self.smaller[n - 1].1[line].as_flattened()),
+                0 => self.sheet.visible_row(from, row),
+                n => row.copy_from_slice(&self.smaller[n - 1].1[from..from + size[0]]),
             }
-        }
+        });
         out
     }
 }
@@ -197,7 +205,7 @@ impl Photo {
             if w <= 100 || h <= 1 {
                 return Self { levels };
             }
-            let half = halve(w, h, *wide, |at| last[at]);
+            let half = halve(w, h, *wide, &copy(last));
             levels.push((w, half));
         }
     }
@@ -224,31 +232,39 @@ impl Look for Photo {
     }
 }
 
-fn halve(w: usize, h: usize, wide: usize, pixel: impl Fn(usize) -> [u8; 4] + Sync) -> Vec<[u8; 4]> {
+/// One row of a picture: where to start, and what to fill.
+type Row<'a> = &'a (dyn Fn(usize, &mut [[u8; 4]]) + Sync);
+
+fn copy(pixels: &[[u8; 4]]) -> impl Fn(usize, &mut [[u8; 4]]) + Sync {
+    |from, row| row.copy_from_slice(&pixels[from..from + row.len()])
+}
+
+fn halve(w: usize, h: usize, wide: usize, row: Row) -> Vec<[u8; 4]> {
     let mut out = vec![[0; 4]; w * h];
-    halve_part(&mut out, w, [0, 0, w, h], wide, pixel);
+    halve_part(&mut out, w, [0, 0, w, h], wide, row);
     out
 }
 
 /// Fills the part between left, top, right and bottom of a picture that is `w`
 /// wide from one twice as large.
-fn halve_part(
-    out: &mut [[u8; 4]],
-    w: usize,
-    [left, top, right, bottom]: [usize; 4],
-    wide: usize,
-    pixel: impl Fn(usize) -> [u8; 4] + Sync,
-) {
+fn halve_part(out: &mut [[u8; 4]], w: usize, [left, top, right, bottom]: [usize; 4], wide: usize, row: Row) {
+    let count = right.saturating_sub(left);
     let rows = out.par_chunks_mut(w).enumerate().skip(top).take(bottom.saturating_sub(top));
-    rows.for_each(|(y, row)| {
-        for (x, out) in row.iter_mut().enumerate().take(right).skip(left) {
-            let at = y * 2 * wide + x * 2;
-            let four = [at, at + 1, at + wide, at + wide + 1].map(&pixel);
-            *out = std::array::from_fn(|i| {
-                ((four.iter().map(|p| u16::from(p[i])).sum::<u16>() + 2) / 4) as u8
-            });
-        }
-    });
+    rows.for_each_init(
+        || vec![[0; 4]; count * 4],
+        |two, (y, out)| {
+            let (first, second) = two.split_at_mut(count * 2);
+            row(y * 2 * wide + left * 2, first);
+            row((y * 2 + 1) * wide + left * 2, second);
+            let four = first.as_chunks::<2>().0.iter().zip(second.as_chunks::<2>().0);
+            for (out, (a, b)) in out[left..right].iter_mut().zip(four) {
+                *out = std::array::from_fn(|i| {
+                    let sum = u16::from(a[0][i]) + u16::from(a[1][i]) + u16::from(b[0][i]) + u16::from(b[1][i]);
+                    ((sum + 2) / 4) as u8
+                });
+            }
+        },
+    );
 }
 
 #[cfg(test)]
