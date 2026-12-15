@@ -26,8 +26,6 @@ use crate::{
 
 /// The longest side that is sent to be changed. Larger pictures are made smaller first.
 const LONGEST_SENT: u32 = 3072;
-/// Upscaling a picture that is larger than this gains nothing.
-const LARGEST_TO_UPSCALE: u32 = 4096;
 /// How long to wait before trying again, and how often.
 const WAITS: [u64; 2] = [2, 8];
 /// Changed this much, the result is shown with a warning.
@@ -192,17 +190,20 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
         Some(key) => key.clone(),
         None => ai_key::saved().ok_or_else(|| failed("Add your API key first".into()))?,
     };
+    if ask.task == Task::Own && ask.extra.trim().is_empty() {
+        return Err(failed("Write what the AI should do first".into()));
+    }
     let original = unless_it_breaks(|| pixels(file)).map_err(failed)?;
     let (w, h) = original.dimensions();
     let longest = w.max(h);
-    if ask.task == Task::Upscale && longest > LARGEST_TO_UPSCALE {
-        return Err(failed(format!("This image is already large ({w} × {h}). Upscaling it gains nothing")));
+    if ask.task == Task::Upscale && longest >= ask.size.pixels() {
+        let size = ask.size.name();
+        return Err(failed(format!("This image is already {w} × {h}, as large as {size}. Choose a larger size to upscale it")));
     }
     let ask = Ask { see_through: original.pixels().any(|pixel| pixel.0[3] < 250), ..ask.clone() };
     // Made smaller if it is very large, then padded out to a shape the model can make.
-    let limit = if ask.task == Task::Upscale { LARGEST_TO_UPSCALE } else { LONGEST_SENT };
-    let sent = if longest > limit {
-        let scale = f64::from(limit) / f64::from(longest);
+    let sent = if longest > LONGEST_SENT {
+        let scale = f64::from(LONGEST_SENT) / f64::from(longest);
         let size = [w, h].map(|v| ((f64::from(v) * scale).round() as u32).max(1));
         image::imageops::resize(&original, size[0], size[1], FilterType::Lanczos3)
     } else {
@@ -210,7 +211,7 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
     };
     let (sw, sh) = sent.dimensions();
     let shape = gemini::ratio(sw, sh);
-    let (pw, ph, left, top) = if ask.task == Task::Upscale { (sw, sh, 0, 0) } else { gemini::padded(sw, sh, shape) };
+    let (pw, ph, left, top) = gemini::padded(sw, sh, shape);
     let mut canvas = RgbaImage::from_pixel(pw, ph, image::Rgba(if ask.see_through { [0; 4] } else { edge_colour(&sent) }));
     image::imageops::overlay(&mut canvas, &sent, i64::from(left), i64::from(top));
     let body = gemini::body(&ask, &png(&canvas).map_err(failed)?, shape);
@@ -425,7 +426,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::Two, text: String::new(), see_through: false };
+        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new() };
         commands.send(Command::Run { file: file.clone(), ask, round: stop.round() }).unwrap();
         let seen = until_done(&events);
         assert!(seen.iter().any(|e| matches!(e, Event::Waiting(_, why, 2) if why.contains("503"))));
@@ -465,7 +466,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Background, size: gemini::Size::One, text: String::new(), see_through: false };
+        let ask = Ask { task: gemini::Task::Background, size: gemini::Size::One, text: String::new(), see_through: false, extra: String::new() };
         for _ in 0..2 {
             commands.send(Command::Run { file: file.clone(), ask: ask.clone(), round: stop.round() }).unwrap();
         }
@@ -487,7 +488,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Upscale, size: gemini::Size::Two, text: String::new(), see_through: false };
+        let ask = Ask { task: gemini::Task::Upscale, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new() };
         let round = stop.round();
         commands.send(Command::Run { file: file.clone(), ask: ask.clone(), round }).unwrap();
         commands.send(Command::Run { file: file.clone(), ask, round }).unwrap();
@@ -505,16 +506,18 @@ pub mod tests {
 
     #[test]
     fn the_shape_check_sees_what_changed() {
-        let logo = RgbaImage::from_fn(200, 100, |x, _| image::Rgba(if x < 100 { [200, 0, 0, 255] } else { [255; 4] }));
+        // More white than red on the edge, so white is what it is seen on.
+        let logo = RgbaImage::from_fn(200, 100, |x, _| image::Rgba(if x < 80 { [200, 0, 0, 255] } else { [255; 4] }));
         assert!(changed(&logo, &logo) < 0.5);
         // The same, larger: nothing changed.
         let larger = image::imageops::resize(&logo, 800, 400, FilterType::Nearest);
         assert!(changed(&logo, &larger) < 2.0);
         // With the white made see-through, it looks the same on the white edge.
-        let clear = RgbaImage::from_fn(200, 100, |x, _| image::Rgba(if x < 100 { [200, 0, 0, 255] } else { [0; 4] }));
+        let clear = RgbaImage::from_fn(200, 100, |x, _| image::Rgba(if x < 80 { [200, 0, 0, 255] } else { [0; 4] }));
         assert!(changed(&logo, &clear) < 2.0);
-        // Half of it drawn in another colour.
-        let other = RgbaImage::from_fn(200, 100, |x, _| image::Rgba(if x < 100 { [0, 0, 200, 255] } else { [255; 4] }));
-        assert!(changed(&logo, &other) > 40.0);
+        // Its red part, 40 % of it, drawn in another colour.
+        let other = RgbaImage::from_fn(200, 100, |x, _| image::Rgba(if x < 80 { [0, 0, 200, 255] } else { [255; 4] }));
+        assert!(changed(&logo, &other) > 35.0);
     }
 }
+

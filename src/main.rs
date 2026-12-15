@@ -1851,6 +1851,14 @@ impl eframe::App for App {
         self.single.work(&self.settings);
         self.vectors.work();
         self.ai.work();
+        let for_vector = self.ai.take_for_vector();
+        if !for_vector.is_empty() {
+            // Only taken there from the AI tab, not from what is being done meanwhile.
+            self.add_to(Mode::Vector, for_vector);
+            if self.mode == Mode::Ai {
+                self.go_to(Mode::Vector);
+            }
+        }
         self.take_pages();
         self.close_saved(saving);
         self.use_tools(ui);

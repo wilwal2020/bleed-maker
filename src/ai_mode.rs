@@ -25,14 +25,14 @@ use crate::{
     ai_worker::{self, CHANGED_A_LOT, Command, Event, Setup},
     gemini::{self, Ask, Size, Task},
     image_file::{is_image, is_pdf},
-    look::{self, bold, choices as choose_one, look, number, tick},
+    look::{self, bold, look, number, tick},
     parts::{
         Canvas, Checkers, PASTE_HINT, View, WHOLE_SHEET, Wishes, add_buttons, file_name, good_colour, primary,
         scroll_controls, show_in_folder, status_line, view_buttons, warning_colour,
     },
     picture::Picture,
     preview::Photo,
-    settings::{Backdrop, Settings},
+    settings::{Backdrop, Hold, Settings},
     thumb::Thumb,
 };
 
@@ -72,6 +72,8 @@ struct Item {
     task: Option<Task>,
     cost: Option<f64>,
     changed: Option<f32>,
+    /// What it is being sent for.
+    sent_as: Option<Task>,
     opening: bool,
     used: u64,
 }
@@ -93,6 +95,7 @@ impl Item {
             task: None,
             cost: None,
             changed: None,
+            sent_as: None,
             opening: false,
             used: 0,
         }
@@ -102,18 +105,10 @@ impl Item {
         matches!(self.state, State::Queued | State::Sending(_) | State::Waiting(..))
     }
 
-    /// Can be sent now.
-    fn to_send(&self) -> bool {
-        self.of.is_none() && matches!(self.state, State::Ready | State::Failed(_) | State::Stopped)
+    /// Can be sent now, if asked to.
+    fn can_send(&self) -> bool {
+        matches!(self.state, State::Ready | State::Done | State::Failed(_) | State::Stopped)
     }
-}
-
-/// What is shown: the original, the new file, or both with a line between them.
-#[derive(Clone, Copy, PartialEq)]
-enum Shown {
-    Before,
-    Both,
-    After,
 }
 
 /// What is chosen here, kept in its own file next to the other settings. Never the key.
@@ -130,6 +125,9 @@ struct Prefs {
     /// Kroner for a dollar, and the day that was found out.
     rate: f64,
     rate_day: String,
+    /// Added to what each task asks for, and the whole instruction for Own instructions.
+    extra: String,
+    own: String,
 }
 
 impl Default for Prefs {
@@ -143,6 +141,8 @@ impl Default for Prefs {
             spent: 0.0,
             rate: RATE,
             rate_day: String::new(),
+            extra: String::new(),
+            own: String::new(),
         }
     }
 }
@@ -167,6 +167,8 @@ impl Prefs {
                 "spent" => me.spent = number().unwrap_or(0.0),
                 "rate" => me.rate = number().filter(|v| (2.0..50.0).contains(v)).unwrap_or(me.rate),
                 "rate day" => me.rate_day = value.into(),
+                "extra" => me.extra = value.into(),
+                "own" => me.own = value.into(),
                 _ => {}
             }
         }
@@ -185,6 +187,9 @@ impl Prefs {
             ("spent", self.spent.to_string()),
             ("rate", self.rate.to_string()),
             ("rate day", self.rate_day.clone()),
+            // On one line each.
+            ("extra", one_line(&self.extra)),
+            ("own", one_line(&self.own)),
         ];
         for (key, value) in lines {
             let _ = writeln!(text, "{key}={value}");
@@ -221,6 +226,11 @@ impl Prefs {
 }
 
 /// Today's date here, as 2026-12-15.
+/// Written text on one line, as the settings file has one line for each setting.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn today() -> String {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     // SAFETY: Windows fills in the whole struct.
@@ -273,9 +283,12 @@ pub struct AiMode {
     guide_open: bool,
     /// Files waiting for a yes before they are sent.
     asking: Vec<PathBuf>,
-    shown: Shown,
-    /// Where the line between before and after is, across the picture.
-    split: f32,
+    /// Made for Image to vector, and not handed over yet.
+    for_vector: Vec<PathBuf>,
+    /// The key or mouse button that shows the original while it is held, from the settings.
+    before_key: Hold,
+    /// Whether the button for that is held down.
+    before_held: bool,
     view: View,
     clearing: bool,
     rate_asked: bool,
@@ -310,8 +323,9 @@ impl AiMode {
             guide: Guide::default(),
             guide_open: false,
             asking: Vec::new(),
-            shown: Shown::Both,
-            split: 0.5,
+            for_vector: Vec::new(),
+            before_key: Settings::default().before,
+            before_held: false,
             view: WHOLE_SHEET,
             clearing: false,
             rate_asked: false,
@@ -383,6 +397,20 @@ impl AiMode {
         self.items.iter().any(|item| item.path == other).then_some(other)
     }
 
+    /// What was made for Image to vector since this was last asked, to be handed over there.
+    pub fn take_for_vector(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.for_vector)
+    }
+
+    /// The originals that the Send button sends: those that don't have a file made with the
+    /// chosen task yet.
+    fn to_send(&self) -> Vec<PathBuf> {
+        let task = self.prefs.task;
+        let has_it = |item: &Item| self.items.iter().any(|made| made.of.as_ref() == Some(&item.path) && made.task == Some(task));
+        let waiting = self.items.iter().filter(|item| item.of.is_none() && item.can_send() && !has_it(item));
+        waiting.map(|item| item.path.clone()).collect()
+    }
+
     fn find(&mut self, path: &Path) -> Option<&mut Item> {
         self.items.iter_mut().find(|item| item.path == path)
     }
@@ -392,8 +420,9 @@ impl AiMode {
     }
 
     fn ask(&self) -> Ask {
-        let text = if self.prefs.task == Task::Upscale { String::new() } else { self.text.trim().to_string() };
-        Ask { task: self.prefs.task, size: self.prefs.size, text, see_through: false }
+        let extra = if self.prefs.task == Task::Own { &self.prefs.own } else { &self.prefs.extra };
+        let (task, size, text) = (self.prefs.task, self.prefs.size, self.text.trim().to_string());
+        Ask { task, size, text, see_through: false, extra: one_line(extra) }
     }
 
     // ---------------------------------------------------------------- work
@@ -459,10 +488,10 @@ impl AiMode {
                 self.prefs.pay(made.cost);
                 self.prefs.save_to(&self.prefs_at);
                 let kr = made.cost * self.prefs.rate;
-                let task = self.prefs.task;
                 self.items.retain(|item| item.path != made.file);
                 let Some(at) = self.items.iter().position(|item| item.path == path) else { return };
                 let original = &mut self.items[at];
+                let task = original.sent_as.take().unwrap_or(self.prefs.task);
                 (original.state, original.made) = (State::Done, Some(made.file.clone()));
                 let mut new = Item::new(made.file.clone());
                 new.of = Some(path);
@@ -471,6 +500,9 @@ impl AiMode {
                 new.picture = Some(Picture::new(made.opened.photo));
                 new.size = Some(made.opened.size);
                 (new.task, new.cost, new.changed) = (Some(task), Some(kr), Some(made.changed));
+                if task == Task::Flat {
+                    self.for_vector.push(made.file.clone());
+                }
                 // Below its original, after those made of it before.
                 let after = self.items.iter().rposition(|item| item.of.as_ref() == new.of.as_ref()).unwrap_or(at);
                 self.items.insert((after + 1).min(self.items.len()), new);
@@ -480,7 +512,6 @@ impl AiMode {
                 // Shown at once, if nothing else was looked at meanwhile.
                 if self.selected.as_ref() == self.items.get(at).map(|item| &item.path) {
                     self.select(made.file);
-                    self.shown = Shown::Both;
                 }
             }
             Event::Failed(path, why, cost) => {
@@ -507,7 +538,7 @@ impl AiMode {
 
     /// Sends these, after asking if that was chosen.
     fn send(&mut self, paths: Vec<PathBuf>) {
-        let paths: Vec<PathBuf> = paths.into_iter().filter(|path| self.items.iter().any(|i| i.path == *path && i.to_send())).collect();
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|path| self.items.iter().any(|i| i.path == *path && i.can_send())).collect();
         if self.prefs.ask_each {
             self.asking.extend(paths);
         } else {
@@ -527,7 +558,7 @@ impl AiMode {
         let ask = self.ask();
         let round = self.stop.round();
         if let Some(item) = self.find(&path) {
-            item.state = State::Queued;
+            (item.state, item.sent_as) = (State::Queued, Some(ask.task));
             let _ = self.commands.send(Command::Run { file: path, ask, round });
         }
     }
@@ -579,13 +610,15 @@ impl AiMode {
             (self.guide_open, self.guide) = (true, Guide::default());
         }
         let both = self.selected.as_ref().and_then(|s| self.pair_of(s)).is_some();
-        if both {
-            let all = [
-                (Shown::Before, "Before", "The original. Or hold B".to_string()),
-                (Shown::Both, "Side by side", "Drag the line to compare".to_string()),
-                (Shown::After, "After", "What the AI made".to_string()),
-            ];
-            choose_one(whole, &mut self.shown, &all);
+        let space = whole.max_rect();
+        let place = Rect::from_center_size(space.center(), vec2(240.0, space.height()));
+        let middle = &mut whole.new_child(UiBuilder::new().max_rect(place).layout(Layout::left_to_right(Align::Center)));
+        let hint = format!("Shows the original for as long as you hold this. Or hold {} on the picture", self.before_key.name());
+        let button = middle.add_enabled_ui(both, |ui| look::choice(ui, "Hold for before", self.before_held)).inner;
+        let button = button.on_hover_text(hint).on_disabled_hover_text("For when the AI has made something of this file");
+        self.before_held = both && button.is_pointer_button_down_on();
+        if matches!(self.before_key, Hold::Key(_)) {
+            middle.label(RichText::new(self.before_key.name()).weak());
         }
     }
 
@@ -847,7 +880,7 @@ impl AiMode {
         let busy = self.busy();
         let before = self.prefs.clone();
         let rate = self.prefs.rate;
-        let bottom = 176.0;
+        let bottom = 206.0;
         let top = ui.available_rect_before_wrap();
         let upper = Rect::from_min_max(top.min, egui::pos2(top.max.x, (top.max.y - bottom).max(top.min.y + 60.0)));
         ui.scope_builder(UiBuilder::new().max_rect(upper), |ui| {
@@ -872,12 +905,25 @@ impl AiMode {
                             }
                         }
                     });
-                    if self.prefs.task != Task::Upscale {
-                        ui.add_space(8.0);
-                        ui.label(RichText::new("The text should read (optional)").small().weak());
-                        let field = TextEdit::singleline(&mut self.text).hint_text("Leave empty if there is no text").desired_width(f32::INFINITY);
-                        ui.add(field).on_hover_text("Helps the AI spell blurry letters right");
-                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("The text should read (optional)").small().weak());
+                    let field = TextEdit::singleline(&mut self.text).hint_text("Leave empty if there is no text").desired_width(f32::INFINITY);
+                    ui.add(field).on_hover_text("Helps the AI spell blurry letters right");
+                    ui.add_space(8.0);
+                    let own = self.prefs.task == Task::Own;
+                    let (name, words, hint, rows) = match own {
+                        true => (
+                            "What should the AI do?",
+                            &mut self.prefs.own,
+                            "For example: Make the black outline smooth and the same thickness all the way round. Keep everything else the same.",
+                            5,
+                        ),
+                        false => ("Anything else? (optional)", &mut self.prefs.extra, "For example: Make the outline smooth and even", 2),
+                    };
+                    ui.label(RichText::new(name).small().weak());
+                    let field = TextEdit::multiline(words).hint_text(hint).desired_rows(rows).desired_width(f32::INFINITY);
+                    let about = "In English works best. Sent to Google with the picture";
+                    ui.add(field).on_hover_text(about);
                     ui.add_space(8.0);
                     tick(ui, &mut self.prefs.ask_each, "Ask before each file is sent");
                     ui.horizontal(|ui| {
@@ -887,7 +933,8 @@ impl AiMode {
                     });
                     if self.prefs.task == Task::Flat {
                         ui.add_space(4.0);
-                        let text = "Best for simple, flat logos. Painted artwork with glows gets restyled";
+                        let text = "Best for simple, flat logos. Painted artwork with glows gets restyled. \
+                                    The result goes on to Image to vector by itself";
                         ui.add(Label::new(RichText::new(text).small().color(warning_colour(ui))).wrap());
                     }
                 });
@@ -899,7 +946,8 @@ impl AiMode {
         ui.scope_builder(UiBuilder::new().max_rect(lower), |ui| {
             look::divider(ui);
             ui.add_space(6.0);
-            let count = self.items.iter().filter(|item| item.to_send()).count();
+            let waiting = self.to_send();
+            let count = waiting.len();
             let each = self.prefs.estimate();
             let line = |ui: &mut Ui, name: &str, value: String, strong: bool| {
                 ui.horizontal(|ui| {
@@ -909,8 +957,6 @@ impl AiMode {
             };
             line(ui, "Per image", format!("about {}", gemini::kroner(each)), false);
             line(ui, "Today", format!("{} of {}", gemini::kroner(self.prefs.today()), gemini::kroner(self.prefs.limit)), false);
-            let images = if count == 1 { "1 image".to_string() } else { format!("{count} images") };
-            line(ui, &images, format!("about {}", gemini::kroner(each * count as f64)), true);
             ui.add_space(4.0);
             let size = vec2(ui.available_width(), 34.0);
             if busy {
@@ -920,19 +966,36 @@ impl AiMode {
                     self.stop_all();
                 }
             } else {
+                // The file on screen, and only that one.
+                let written = self.prefs.task != Task::Own || !self.prefs.own.trim().is_empty();
+                let current = self.selected.clone().filter(|path| self.items.iter().any(|item| &item.path == path && item.can_send()));
+                let current = current.filter(|_| written);
+                let about = format!("Sends only the file you are looking at. About {}", gemini::kroner(each));
+                let button = ui.add_enabled(current.is_some(), primary(ui, "Send this file to Google").min_size(size));
+                let why = if written { "Choose a file on the left" } else { "Write what the AI should do first" };
+                if button.on_hover_text(about).on_disabled_hover_text(why).clicked()
+                    && let Some(path) = current
+                {
+                    self.send(vec![path]);
+                }
+                ui.add_space(2.0);
                 let text = match count {
-                    0 => "Nothing to send".to_string(),
-                    1 => "Send 1 to Google".to_string(),
-                    n => format!("Send {n} to Google"),
+                    0 => "All are done".to_string(),
+                    n => format!("Send all {n} · about {}", gemini::kroner(each * n as f64)),
                 };
-                let button = ui.add_enabled(count > 0, primary(ui, &text).min_size(size));
-                let button = button.on_disabled_hover_text("Every image has been sent. Right-click one to send it again");
-                if button.clicked() {
-                    let paths = self.items.iter().filter(|item| item.to_send()).map(|item| item.path.clone()).collect();
-                    self.send(paths);
+                let all = ui.add_enabled(count > 1 && written, Button::new(text).min_size(vec2(size.x, 28.0)));
+                let task = self.prefs.task.name().to_lowercase();
+                let about = format!("Sends every file in the list that hasn't had {task} done yet");
+                let done = match count {
+                    0 => format!("Every file has had {task} done. Use the button above to send one again"),
+                    _ => "Only one file is waiting. Use the button above".to_string(),
+                };
+                if all.on_hover_text(about).on_disabled_hover_text(done).clicked() {
+                    self.send(waiting);
                 }
             }
-            ui.add(Label::new(RichText::new("Hold B to see the original. The original is never changed.").small().weak()).wrap());
+            let hint = format!("Hold {} to see the original. The original is never changed.", self.before_key.name());
+            ui.add(Label::new(RichText::new(hint).small().weak()).wrap());
         });
         if self.prefs != before {
             self.prefs.save_to(&self.prefs_at);
@@ -962,12 +1025,10 @@ impl AiMode {
             (None, Some(made)) => (Some(me), Some(made)),
             _ => (Some(me), None),
         };
-        let held = canvas.held(ui, settings.before);
-        let shown = match () {
-            () if after.is_none() || held => Shown::Before,
-            () => self.shown,
-        };
-        let say = self.status(ui, me, before, after, shown);
+        self.before_key = settings.before;
+        let held = self.before_held || canvas.held(ui, settings.before);
+        let original = after.is_none() || held;
+        let say = self.status(ui, me, before, after, original);
         status_line(ui, below, |ui| {
             for (text, colour) in say {
                 let text = RichText::new(text);
@@ -978,7 +1039,7 @@ impl AiMode {
             }
         });
 
-        let shown_item = if shown == Shown::Before { before } else { after };
+        let shown_item = if original { before } else { after };
         let sheet_item = after.or(before);
         let Some(sheet) = sheet_item.and_then(|i| self.items[i].size).map(|(w, h)| vec2(w as f32, h as f32)) else {
             return canvas.say(ui, if matches!(self.items[me].state, State::Unreadable(_)) { "This file can't be opened" } else { "Opening…" });
@@ -986,46 +1047,13 @@ impl AiMode {
         let spot = canvas.look(ui, &mut self.view, sheet, 64.0, true);
         canvas.marks(ui, spot, Rect::from_min_size(Pos2::ZERO, sheet), "");
         let painter = canvas.painter(ui, checkers, sheet, spot);
-        let scale = ui.ctx().pixels_per_point();
         // Each picture fills the whole sheet, at its own scale.
         let draw = |item: &mut Item, painter: &egui::Painter| {
             let (Some(picture), Some((w, _))) = (&mut item.picture, item.size) else { return };
             let times = sheet.x / w as f32;
             picture.draw(painter, spot.centre, spot.middle / times, spot.zoom * times);
         };
-        if shown == Shown::Both
-            && let (Some(b), Some(a)) = (before, after)
-        {
-            let line = spot.in_window(vec2(self.split * sheet.x, 0.0), scale).x;
-            let clip = painter.clip_rect();
-            let left = Rect::from_min_max(clip.min, egui::pos2(line.clamp(clip.min.x, clip.max.x), clip.max.y));
-            let right = Rect::from_min_max(egui::pos2(line.clamp(clip.min.x, clip.max.x), clip.min.y), clip.max);
-            draw(&mut self.items[b], &painter.with_clip_rect(left));
-            draw(&mut self.items[a], &painter.with_clip_rect(right));
-            // The line, with a handle to drag it by.
-            let look = look(ui);
-            let space = canvas.space;
-            let grip = Rect::from_center_size(egui::pos2(line, space.center().y), vec2(14.0, space.height()));
-            let handle = ui.interact(grip.intersect(space), ui.scope_id().with("ai split"), Sense::drag());
-            if handle.dragged()
-                && let Some(pointer) = handle.interact_pointer_pos()
-            {
-                self.split = (spot.on_sheet(pointer, scale).x / sheet.x).clamp(0.0, 1.0);
-            }
-            if line > space.left() && line < space.right() {
-                ui.painter().with_clip_rect(space).vline(line, space.y_range(), Stroke::new(2.0, look.accent));
-                let knob = Rect::from_center_size(egui::pos2(line, space.center().y), vec2(20.0, 26.0));
-                ui.painter().rect_filled(knob, 2.0, look.accent);
-                let ink = Stroke::new(1.6, look.on_accent);
-                let c = knob.center();
-                for side in [-1.0f32, 1.0] {
-                    let points = [c + vec2(side * 3.0, -5.0), c + vec2(side * 6.0, 0.0), c + vec2(side * 3.0, 5.0)];
-                    ui.painter().add(egui::Shape::line(points.to_vec(), ink));
-                }
-            }
-            handle.on_hover_cursor(CursorIcon::ResizeHorizontal);
-            canvas.show_cursor(CursorIcon::Grab);
-        } else if let Some(i) = shown_item {
+        if let Some(i) = shown_item {
             draw(&mut self.items[i], &painter);
             canvas.show_cursor(CursorIcon::Grab);
         }
@@ -1035,7 +1063,7 @@ impl AiMode {
     }
 
     /// The line below the picture: what is shown, and what the AI did.
-    fn status(&self, ui: &Ui, me: usize, before: Option<usize>, after: Option<usize>, shown: Shown) -> Vec<(String, Option<egui::Color32>)> {
+    fn status(&self, ui: &Ui, me: usize, before: Option<usize>, after: Option<usize>, original: bool) -> Vec<(String, Option<egui::Color32>)> {
         let size = |i: Option<usize>| i.and_then(|i| self.items[i].size).map(|(w, h)| format!("{w} × {h} px"));
         let mut say = Vec::new();
         let item = &self.items[me];
@@ -1043,12 +1071,9 @@ impl AiMode {
             say.push((why.clone(), Some(warning_colour(ui))));
             return say;
         }
-        match (shown, after) {
-            (Shown::Before, _) | (_, None) => say.push((format!("Before · {}", size(before).unwrap_or_default()), None)),
-            (Shown::After, Some(a)) => say.push((format!("After · {}", size(Some(a)).unwrap_or_default()), None)),
-            (Shown::Both, Some(a)) => {
-                say.push((format!("Before {} · After {}", size(before).unwrap_or_default(), size(Some(a)).unwrap_or_default()), None));
-            }
+        match after {
+            Some(a) if !original => say.push((format!("After · {}", size(Some(a)).unwrap_or_default()), None)),
+            _ => say.push((format!("Before · {}", size(before).unwrap_or_default()), None)),
         }
         if let Some(a) = after {
             let made = &self.items[a];
@@ -1286,7 +1311,7 @@ mod tests {
 
     #[test]
     fn prefs_survive_a_round_trip() {
-        let prefs = Prefs { task: Task::Upscale, size: Size::Four, ask_each: false, limit: 35.0, spent: 1.23, ..Prefs::default() };
+        let prefs = Prefs { task: Task::Own, size: Size::Four, ask_each: false, limit: 35.0, spent: 1.23, own: "Make it = even".into(), ..Prefs::default() };
         assert_eq!(Prefs::parse(&prefs.to_text()), prefs);
         assert!(!prefs.to_text().to_lowercase().contains("key="));
         assert_eq!(Prefs::parse("rate=nonsense\nlimit=-3"), Prefs::default());
@@ -1328,8 +1353,11 @@ mod tests {
         // The new one is shown, next to its original.
         assert_eq!(mode.selected.as_ref(), Some(&new.path));
         assert_eq!(mode.pair_of(&new.path).as_ref(), Some(&file));
-        // Nothing is left to send.
-        assert!(!mode.items.iter().any(Item::to_send));
+        // Nothing is left to send for that task, but it can be sent again, and for another task.
+        assert!(mode.to_send().is_empty());
+        assert!(mode.items[0].can_send());
+        mode.prefs.task = Task::Upscale;
+        assert_eq!(mode.to_send(), vec![file.clone()]);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

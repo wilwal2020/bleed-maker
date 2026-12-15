@@ -110,11 +110,18 @@ until you have added a key and pressed **Send**.
 | Task | What you get | Saved as |
 |---|---|---|
 | **Remove background** | The logo on a see-through background, with soft glows kept. | `Logo (AI no background).png` |
-| **Upscale** | The same picture, larger and sharper, up to 8K. | `Logo (AI upscaled).png` |
+| **Clean up, no background** | Both at once: a poor logo redrawn cleanly, on a see-through background. | `Logo (AI clean, no background).png` |
+| **Upscale** | The same picture drawn again larger, with sharp detail, up to 8K. | `Logo (AI upscaled).png` |
 | **Clean up** | A blurry or blocky logo redrawn cleanly, with the same shapes and text. | `Logo (AI clean-up).png` |
-| **Flat colours** | Plain, flat colours, ready for **Image to vector**. | `Logo (AI flat colours).png` |
+| **Ready for vector** | Drawn again larger and sharp, in flat colours, with no background. It goes on to **Image to vector** by itself. | `Logo (AI for vector).png` |
+| **Own instructions** | Whatever you write, such as "make the black outline smooth and the same thickness all the way round". | `Logo (AI edit).png` |
 
-Compare before and after side by side with a line you can drag, or hold B for the original. The AI
+Every task also has a box for **anything else** you want, added to what it asks for. Clean up already
+asks for smooth, even outlines, as a messy outline makes messy bleed.
+
+**Send this file** sends only the one you are looking at, and **Send all** the ones that haven't had
+that task done yet. The result is shown when it comes back: hold B, or the **Hold for before** button, to
+see the original. The AI
 sometimes changes more than it should, such as a letter or a shape. Bleed Maker compares the result
 with the original and warns you when too much of it is different. The original is never changed.
 
@@ -136,8 +143,8 @@ Manager on your PC, not in a file, and you can forget it again from the **API ke
 Google charges for each image, and Bleed Maker shows the price in kroner before you send. The price comes
 from what Google really charged, with the day's dollar rate from Norges Bank.
 
-- Removing a background, cleaning up or flat colours at 2K: about **0,60 kr** an image.
-- Upscaling to 4K: about **1,15 kr** an image.
+- Any task at 2K: about **0,60 kr** an image.
+- Any task at 4K, such as upscaling: about **1,25 kr** an image.
 
 It stops for the day at a limit you choose (20 kr to start with).
 

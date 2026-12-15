@@ -12,29 +12,37 @@ pub const GOOGLE: &str = "https://generativelanguage.googleapis.com";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Task {
     Background,
+    /// Clean-up and no background, in one go.
+    CleanCutout,
     Upscale,
     Clean,
     Flat,
+    /// What the user writes.
+    Own,
 }
 
 impl Task {
-    pub const ALL: [Self; 4] = [Self::Background, Self::Upscale, Self::Clean, Self::Flat];
+    pub const ALL: [Self; 6] = [Self::Background, Self::CleanCutout, Self::Clean, Self::Upscale, Self::Flat, Self::Own];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Background => "Remove background",
+            Self::CleanCutout => "Clean up, no background",
             Self::Upscale => "Upscale",
             Self::Clean => "Clean up a bad logo",
             Self::Flat => "Ready for vector",
+            Self::Own => "Own instructions",
         }
     }
 
     pub fn about(self) -> &'static str {
         match self {
             Self::Background => "A see-through PNG. Keeps glows and soft edges",
-            Self::Upscale => "More pixels. Nothing is redrawn",
+            Self::CleanCutout => "A bad logo made sharp, on a see-through background",
+            Self::Upscale => "Redrawn larger, with sharp new detail",
             Self::Clean => "Sharper edges, flat colours, no JPEG noise",
-            Self::Flat => "Flat colours for Image to vector. For simple logos",
+            Self::Flat => "Sharp, larger, flat colours and no background, then on to Image to vector",
+            Self::Own => "You write what the AI should do",
         }
     }
 
@@ -42,9 +50,11 @@ impl Task {
     pub fn ending(self) -> &'static str {
         match self {
             Self::Background => "AI no background",
+            Self::CleanCutout => "AI clean, no background",
             Self::Upscale => "AI upscaled",
             Self::Clean => "AI clean-up",
-            Self::Flat => "AI flat colours",
+            Self::Flat => "AI for vector",
+            Self::Own => "AI edit",
         }
     }
 
@@ -52,9 +62,11 @@ impl Task {
     pub fn key(self) -> &'static str {
         match self {
             Self::Background => "background",
+            Self::CleanCutout => "clean cutout",
             Self::Upscale => "upscale",
             Self::Clean => "clean",
             Self::Flat => "flat",
+            Self::Own => "own",
         }
     }
 
@@ -119,9 +131,9 @@ const INPUT_TOKENS: f64 = 1190.0;
 const THINKING_TOKENS: f64 = 1200.0;
 
 /// What one request is expected to cost, in US dollars.
-pub fn estimate(task: Task, size: Size) -> f64 {
-    let thinking = if task == Task::Upscale { 0.0 } else { THINKING_TOKENS };
-    (INPUT_TOKENS * INPUT_PER_M + size.tokens() * IMAGE_OUT_PER_M + thinking * TEXT_OUT_PER_M) / 1e6
+/// The same for every task, as each one draws the picture again.
+pub fn estimate(_task: Task, size: Size) -> f64 {
+    (INPUT_TOKENS * INPUT_PER_M + size.tokens() * IMAGE_OUT_PER_M + THINKING_TOKENS * TEXT_OUT_PER_M) / 1e6
 }
 
 /// What an answer cost, in US dollars, from the tokens it says it used. Without those, the
@@ -183,40 +195,60 @@ pub struct Ask {
     pub text: String,
     /// The picture has see-through parts already.
     pub see_through: bool,
+    /// What the user wrote: the whole instruction for `Own`, else added at the end.
+    pub extra: String,
 }
 
 const KEEP: &str = "Keep the exact design: the same shapes, outlines, colours, composition and lettering. \
                     Do not add, remove, move or restyle anything.";
 
-/// The words that go with the picture. Upscaling takes none.
+/// Messy outlines make bad bleed, as the bleed carries the colour of the edge outwards.
+const OUTLINES: &str = "Outlines and borders must be smooth and clean, the same thickness all the way round, \
+                        with no gaps, wobbles or stray pixels.";
+
+/// The words that go with the picture.
 pub fn prompt(ask: &Ask) -> Option<String> {
     let reads = match ask.text.trim() {
         "" => String::new(),
         text => format!(" The text in it reads exactly: \"{text}\". Spell it exactly like that."),
     };
     let around = if ask.see_through { " Keep it isolated on a transparent background." } else { "" };
+    let extra = ask.extra.trim();
+    let also = if extra.is_empty() || ask.task == Task::Own { String::new() } else { format!(" Also: {extra}") };
     let words = match ask.task {
-        Task::Upscale => return None,
+        // Google's own upscaling only adds pixels, so the picture is drawn again at the new size.
+        Task::Upscale => format!(
+            "Upscale this image to a much higher resolution. Redraw it as if it had been made at this size: \
+             crisp sharp edges and fine clean detail, with no blur, no pixelation, no JPEG blocks and no noise. \
+             Keep any texture, shading and gradients the artwork has.{around} {KEEP}{reads}"
+        ),
         Task::Background => format!(
             "Remove only the background. Keep everything else exactly as it is, including glows, sparkles, \
              soft edges, outlines and any signature, isolated on a transparent background. {KEEP}{reads}"
         ),
+        Task::CleanCutout => format!(
+            "Improve the quality of this logo for printing and remove its background: sharp, clean edges and \
+             lines, smooth even colours, no compression noise, no blur and no pixelation, isolated on a \
+             transparent background. Keep glows and soft edges that belong to the logo. {OUTLINES} {KEEP}{reads}"
+        ),
         Task::Clean => format!(
             "Improve the quality of this logo for printing: sharp, clean edges and lines, smooth even colours, \
-             no compression noise, no blur and no pixelation.{around} {KEEP}{reads}"
+             no compression noise, no blur and no pixelation. {OUTLINES}{around} {KEEP}{reads}"
         ),
+        Task::Own => format!("{extra}{around}{reads}"),
         Task::Flat => format!(
-            "Redraw this logo as flat-colour artwork that is ready to be traced into a vector: a few solid \
-             colours, crisp hard edges, no gradients, no glows and no noise.{around} Keep the same shapes, \
-             outlines, composition and lettering, and keep the colours as close to the original as possible.{reads}"
+            "Redraw this logo at this higher resolution as flat-colour artwork that is ready to be traced into a \
+             vector: a few solid colours, crisp hard edges, no gradients, no glows, no blur and no noise, isolated on \
+             a transparent background. {OUTLINES} Keep the same shapes, outlines, composition and lettering, and \
+             keep the colours as close to the original as possible.{reads}"
         ),
     };
-    Some(words)
+    Some(words + &also)
 }
 
 /// Whether the answer should have see-through parts.
 pub fn wants_see_through(ask: &Ask) -> bool {
-    ask.task == Task::Background || ask.see_through && ask.task != Task::Upscale
+    matches!(ask.task, Task::Background | Task::CleanCutout | Task::Flat) || ask.see_through
 }
 
 /// The request for this PNG. `shape` is the ratio it was padded out to.
@@ -226,12 +258,8 @@ pub fn body(ask: &Ask, png: &[u8], shape: (u32, u32)) -> String {
     input.extend(prompt(ask).map(|text| json!({"type": "text", "text": text})));
     let mut format = json!({"type": "image", "image_size": ask.size.name(), "mime_type": "image/png"});
     let mut request = json!({"model": MODEL, "store": false, "input": input});
-    if ask.task == Task::Upscale {
-        request["generation_config"] = json!({"image_config": {"task": "upscale"}});
-    } else {
-        format["aspect_ratio"] = json!(format!("{}:{}", shape.0, shape.1));
-        format["background"] = json!(if wants_see_through(ask) { "transparent" } else { "opaque" });
-    }
+    format["aspect_ratio"] = json!(format!("{}:{}", shape.0, shape.1));
+    format["background"] = json!(if wants_see_through(ask) { "transparent" } else { "opaque" });
     request["response_format"] = format;
     request.to_string()
 }
@@ -331,7 +359,7 @@ mod tests {
 
     #[test]
     fn requests_ask_for_what_was_chosen() {
-        let ask = Ask { task: Task::Background, size: Size::Two, text: String::new(), see_through: false };
+        let ask = Ask { task: Task::Background, size: Size::Two, text: String::new(), see_through: false, extra: String::new() };
         let sent: Value = serde_json::from_str(&body(&ask, b"png", (5, 4))).unwrap();
         assert_eq!(sent["model"], MODEL);
         assert_eq!(sent["store"], false);
@@ -345,10 +373,27 @@ mod tests {
 
         let upscale = Ask { task: Task::Upscale, size: Size::Four, ..ask.clone() };
         let sent: Value = serde_json::from_str(&body(&upscale, b"png", (5, 4))).unwrap();
-        assert_eq!(sent["generation_config"]["image_config"]["task"], "upscale");
-        assert_eq!(sent["input"].as_array().unwrap().len(), 1);
-        assert!(sent["response_format"].get("aspect_ratio").is_none());
+        // Drawn again, not only made larger.
+        assert!(sent.get("generation_config").is_none());
+        assert!(sent["input"][1]["text"].as_str().unwrap().contains("Redraw"));
+        assert_eq!(sent["response_format"]["aspect_ratio"], "5:4");
         assert_eq!(sent["response_format"]["image_size"], "4K");
+
+        let both = Ask { task: Task::CleanCutout, ..ask.clone() };
+        let sent: Value = serde_json::from_str(&body(&both, b"png", (1, 1))).unwrap();
+        assert_eq!(sent["response_format"]["background"], "transparent");
+        assert!(sent["input"][1]["text"].as_str().unwrap().contains("remove its background"));
+        assert_eq!(Task::from_key(Task::CleanCutout.key()), Some(Task::CleanCutout));
+        // Made for vector: sharp, flat and on nothing.
+        let vector = Ask { task: Task::Flat, ..ask.clone() };
+        assert!(wants_see_through(&vector) && prompt(&vector).unwrap().contains("higher resolution"));
+
+        let own = Ask { task: Task::Own, extra: "Make the outline even.".into(), ..ask.clone() };
+        let sent: Value = serde_json::from_str(&body(&own, b"png", (1, 1))).unwrap();
+        assert_eq!(sent["input"][1]["text"], "Make the outline even.");
+        let more = Ask { task: Task::Clean, extra: "Keep the shine.".into(), ..ask.clone() };
+        assert!(prompt(&more).unwrap().ends_with(" Also: Keep the shine."));
+        assert!(prompt(&more).unwrap().contains("same thickness all the way round"));
 
         let clean = Ask { task: Task::Clean, text: "TEST SHOP".into(), ..ask };
         let sent: Value = serde_json::from_str(&body(&clean, b"png", (1, 1))).unwrap();
@@ -363,7 +408,7 @@ mod tests {
             "output_tokens_by_modality": [{"modality": "image", "tokens": 1680}], "total_thought_tokens": 1215}});
         assert!((cost(&answer, Size::Two) - 0.0613).abs() < 0.0001);
         assert!((estimate(Task::Background, Size::Two) - 0.0612).abs() < 0.001);
-        assert!((estimate(Task::Upscale, Size::Four) - 0.1152).abs() < 0.001);
+        assert!((estimate(Task::Upscale, Size::Four) - 0.1243).abs() < 0.002);
         assert_eq!(cost(&json!({}), Size::Two), 0.0);
         assert_eq!(kroner(0.6134), "0,61 kr");
     }
