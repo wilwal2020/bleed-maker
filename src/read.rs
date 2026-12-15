@@ -1095,10 +1095,15 @@ impl<'a> Painter<'a, '_> {
                 if self.depth > 20 {
                     return Err("Can't read this PDF (too many nested groups)".into());
                 }
-                if now.fill.opacity < 1.0 && stream.dict.has(b"Group") {
-                    return Err(unsupported("a see-through group"));
-                }
+                // A group that is see-through or blended as a whole is drawn by itself first.
+                let (opacity, blend) = (now.fill.opacity, now.fill.blend);
+                let alone = stream.dict.has(b"Group") && (opacity < 1.0 || blend != Blend::Normal);
                 let mut inner = now.clone();
+                if alone {
+                    // What is in it starts afresh.
+                    (inner.fill.opacity, inner.line.opacity) = (1.0, 1.0);
+                    (inner.fill.blend, inner.line.blend) = (Blend::Normal, Blend::Normal);
+                }
                 let matrix = get(self.doc, &stream.dict, b"Matrix").map(|m| numbers(self.doc, m));
                 if let Some(Ok(matrix)) = matrix.map(<[f64; 6]>::try_from) {
                     inner.matrix = Matrix(matrix).then(inner.matrix);
@@ -1114,9 +1119,19 @@ impl<'a> Painter<'a, '_> {
                 let resources =
                     get(self.doc, &stream.dict, b"Resources").and_then(|r| r.as_dict().ok()).or(parent);
                 let bytes = stream.get_plain_content().map_err(bad)?;
+                // Untouched memory costs nothing, so a layer as large as the sheet is fine.
+                let size = self.sheet.pixels.len();
+                let under = alone.then(|| std::mem::replace(&mut self.sheet.pixels, vec![[0; 5]; size]));
                 self.depth += 1;
                 let result = self.run(&bytes, resources, inner);
                 self.depth -= 1;
+                if let Some(under) = under {
+                    let layer = std::mem::replace(&mut self.sheet.pixels, under);
+                    self.sheet.pixels.par_iter_mut().zip(layer).filter(|(_, over)| over[4] > 0).for_each(|(pixel, over)| {
+                        let [c, m, y, k, a] = over;
+                        blend_over(pixel, [c, m, y, k].map(f32::from), f32::from(a) / 255.0 * opacity, blend);
+                    });
+                }
                 result
             }
             _ => Err(unsupported("an unknown kind of object")),
@@ -1432,6 +1447,23 @@ mod tests {
         // Yellow mixed with half magenta on the left, black on half magenta on the right.
         assert_eq!(at(25, 60), [0, 128, 255, 0, 255]);
         assert_eq!(at(75, 60), [0, 128, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_see_through_group_is_laid_on_as_a_whole() {
+        let mut doc = Document::with_version("1.4");
+        // Two black boxes that overlap, in a group that is half see-through.
+        let group = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 100.into(), 80.into()], "Group" => dictionary! { "S" => "Transparency" } },
+            b"0 0 0 1 k 0 0 60 80 re f 40 0 60 80 re f".to_vec(),
+        ));
+        let resources = dictionary! { "XObject" => dictionary! { "G" => group }, "ExtGState" => dictionary! { "H" => dictionary! { "ca" => 0.5 } } };
+        page_with(resources, "/H gs /G Do", &mut doc);
+        let drawn = draw_page(&doc, None, false, 72.0, &Edits::default(), false).unwrap();
+        let at = |x: usize| drawn.sheet.pixels[10 * drawn.sheet.width + x];
+        // Where they overlap it is as see-through as elsewhere.
+        assert_eq!(at(20), [0, 0, 0, 255, 128]);
+        assert_eq!(at(50), [0, 0, 0, 255, 128]);
     }
 
     /// A page with one picture of 40 by 30 pixels, partly see-through.
