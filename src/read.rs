@@ -5,7 +5,7 @@
 //! being left out of the print without anyone noticing.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     path::Path,
     sync::{
@@ -24,7 +24,9 @@ use crate::{
     font::Font,
     image::{Picture, grey_ink, load_picture},
     pdf,
-    sheet::{DPI, Pixel, Sheet, paint_over},
+    shade::Shade,
+    sheet::{Blend, DPI, Pixel, Sheet, blend_over},
+    space::{Base, ColourSpace},
     vector::ink_from_rgb,
 };
 
@@ -189,6 +191,10 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
             parts,
             coming: VecDeque::new(),
             meanwhile,
+            spaces: Vec::new(),
+            known_spaces: HashMap::new(),
+            shades: Vec::new(),
+            known_shades: HashMap::new(),
         };
         painter.find_pictures(&bytes, resources, 0);
         let (fill, line) = (Paint::new(rgb), Paint::new(rgb));
@@ -339,6 +345,10 @@ enum Space {
     Rgb,
     /// A spot colour, given as the CMYK mix for none and for full ink.
     Spot([f32; 4], [f32; 4]),
+    /// One of the others, kept by the painter, and what it ends up as.
+    Custom(usize, Base),
+    /// Gradients.
+    Pattern,
     Other,
 }
 
@@ -349,11 +359,14 @@ struct Paint {
     opacity: f32,
     /// For an RGB sheet.
     rgb: bool,
+    blend: Blend,
+    /// A gradient kept by the painter, painted instead of the ink.
+    shade: Option<usize>,
 }
 
 impl Paint {
     fn new(rgb: bool) -> Self {
-        Self { space: Space::Gray, ink: grey_ink(0, rgb).map(f32::from), opacity: 1.0, rgb }
+        Self { space: Space::Gray, ink: grey_ink(0, rgb).map(f32::from), opacity: 1.0, rgb, blend: Blend::Normal, shade: None }
     }
 
     fn set(&mut self, values: &[f64]) -> Result<()> {
@@ -378,6 +391,18 @@ impl Paint {
         };
         Ok(())
     }
+}
+
+/// The ink of grey, red, green and blue, or CMYK values from 0 to 1.
+fn plain_ink(base: Base, values: [f64; 4], rgb: bool) -> Result<[f32; 4]> {
+    let mut paint = Paint::new(rgb);
+    paint.space = match base {
+        Base::Gray => Space::Gray,
+        Base::Rgb => Space::Rgb,
+        Base::Cmyk => Space::Cmyk,
+    };
+    paint.set(&values[..base.channels()])?;
+    Ok(paint.ink)
 }
 
 #[derive(Clone)]
@@ -454,6 +479,11 @@ struct Painter<'a, 's> {
     coming: VecDeque<(&'a Stream, Option<Receiver<Result<Picture>>>)>,
     /// For work to do meanwhile.
     meanwhile: &'s Scope<'a>,
+    /// Kinds of colour and gradients that were used, and where they are in the file.
+    spaces: Vec<ColourSpace>,
+    known_spaces: HashMap<usize, Space>,
+    shades: Vec<Shade>,
+    known_shades: HashMap<(usize, [u64; 6]), usize>,
 }
 
 /// How many pixels of pictures are unpacked ahead at most.
@@ -544,6 +574,8 @@ impl<'a> Painter<'a, '_> {
 
     fn run(&mut self, bytes: &[u8], resources: Option<&'a Dictionary>, mut now: State) -> Result<()> {
         let content = Content::decode(bytes).map_err(bad)?;
+        // Patterns are placed from where this starts.
+        let base = now.matrix;
         let mut saved: Vec<State> = Vec::new();
         let mut path = PathBuilder::new();
         let mut here = (0.0, 0.0);
@@ -639,10 +671,10 @@ impl<'a> Painter<'a, '_> {
 
                 // Colours.
                 "k" | "g" | "rg" | "cs" | "sc" | "scn" => {
-                    self.colour(&mut now.fill, &op.operator, name(0), &values(), resources)?;
+                    self.colour(&mut now.fill, &op.operator, name(0), &values(), resources, base)?;
                 }
                 "K" | "G" | "RG" | "CS" | "SC" | "SCN" => {
-                    self.colour(&mut now.line, &op.operator.to_lowercase(), name(0), &values(), resources)?;
+                    self.colour(&mut now.line, &op.operator.to_lowercase(), name(0), &values(), resources, base)?;
                 }
 
                 // Text.
@@ -700,7 +732,22 @@ impl<'a> Painter<'a, '_> {
                         .ok_or("Can't read this PDF (missing picture)")?;
                     self.object(object, resources, &now)?;
                 }
-                "sh" if visible && self.next_part(false) => return Err(unsupported("a gradient")),
+                "sh" if visible => {
+                    let on = self.next_part(false);
+                    if on || self.is_hole {
+                        let object = resource(self.doc, resources, b"Shading", name(0)).ok_or("Can't read this PDF (missing gradient)")?;
+                        let shade = self.shade_of(object, now.matrix)?;
+                        let mut path = PathBuilder::new();
+                        match self.shades[shade].bounds {
+                            Some(bounds) => add_box(&mut path, now.matrix, bounds),
+                            None => add_box(&mut path, IDENTITY, [0.0, 0.0, self.sheet.width as f64, self.sheet.height as f64]),
+                        }
+                        let paint = Paint { shade: Some(shade), ..now.fill };
+                        if let Some(shape) = path.finish() {
+                            self.paint_shape(&shape, FillRule::Winding, paint, &now.clip, !on)?;
+                        }
+                    }
+                }
                 "BI" | "ID" | "EI" if visible => return Err(unsupported("an inline picture")),
                 _ => {}
             }
@@ -737,8 +784,9 @@ impl<'a> Painter<'a, '_> {
             Object::Array(list) => list.first().and_then(|o| o.as_name().ok()).unwrap_or(b"Normal"),
             o => o.as_name().unwrap_or(b"Normal"),
         });
-        if blend.is_some_and(|b| b != b"Normal" && b != b"Compatible") {
-            return Err(unsupported("a blend mode"));
+        if let Some(blend) = blend {
+            let blend = Blend::from_name(blend).ok_or_else(|| unsupported("a blend mode"))?;
+            (now.fill.blend, now.line.blend) = (blend, blend);
         }
         if get(self.doc, dict, b"SMask").is_some_and(|m| m.as_dict().is_ok()) {
             return Err(unsupported("an opacity mask"));
@@ -746,14 +794,17 @@ impl<'a> Painter<'a, '_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn colour(
-        &self,
+        &mut self,
         paint: &mut Paint,
         operator: &str,
         name: &[u8],
         values: &[f64],
-        resources: Option<&Dictionary>,
+        resources: Option<&'a Dictionary>,
+        base: Matrix,
     ) -> Result<()> {
+        let doc = self.doc;
         match operator {
             "k" => paint.space = Space::Cmyk,
             "g" => paint.space = Space::Gray,
@@ -763,18 +814,78 @@ impl<'a> Painter<'a, '_> {
                     b"DeviceCMYK" => Space::Cmyk,
                     b"DeviceGray" => Space::Gray,
                     b"DeviceRGB" => Space::Rgb,
-                    _ => resource(self.doc, resources, b"ColorSpace", name)
-                        .map_or(Space::Other, |s| self.space(resolve(self.doc, s))),
+                    b"Pattern" => Space::Pattern,
+                    _ => resource(doc, resources, b"ColorSpace", name).map_or(Space::Other, |s| self.space(resolve(doc, s))),
                 };
-                paint.ink = Paint::new(paint.rgb).ink;
+                (paint.ink, paint.shade) = (Paint::new(paint.rgb).ink, None);
                 return Ok(());
             }
             _ => {}
         }
-        paint.set(values)
+        paint.shade = None;
+        match paint.space {
+            Space::Custom(at, base) => {
+                if self.spaces[at].is_nothing() {
+                    // An ink that isn't printed. Nothing is left of what is painted with it.
+                    paint.opacity = 0.0;
+                }
+                paint.ink = plain_ink(base, self.spaces[at].to_base(values), paint.rgb)?;
+                Ok(())
+            }
+            Space::Pattern => {
+                let pattern = resource(doc, resources, b"Pattern", name).map(|p| resolve(doc, p));
+                let dict = match pattern {
+                    Some(Object::Dictionary(dict)) => dict,
+                    Some(Object::Stream(stream)) => &stream.dict,
+                    _ => return Err("Can't read this PDF (missing pattern)".into()),
+                };
+                if get(doc, dict, b"PatternType").and_then(number) != Some(2.0) {
+                    return Err(unsupported("a repeating pattern"));
+                }
+                let shading = get(doc, dict, b"Shading").ok_or("Can't read this PDF (missing gradient)")?;
+                let own = get(doc, dict, b"Matrix").map(|m| numbers(doc, m)).and_then(|m| <[f64; 6]>::try_from(m).ok());
+                let matrix = own.map_or(IDENTITY, Matrix).then(base);
+                paint.shade = Some(self.shade_of(shading, matrix)?);
+                Ok(())
+            }
+            _ => paint.set(values),
+        }
     }
 
-    fn space(&self, object: &Object) -> Space {
+    /// A gradient placed on the sheet this way, read once.
+    fn shade_of(&mut self, object: &'a Object, matrix: Matrix) -> Result<usize> {
+        let key = (std::ptr::from_ref(resolve(self.doc, object)) as usize, matrix.0.map(f64::to_bits));
+        if let Some(&at) = self.known_shades.get(&key) {
+            return Ok(at);
+        }
+        let rgb = self.sheet.rgb;
+        let shade = Shade::new(self.doc, object, matrix, &|base, values| plain_ink(base, values, rgb))?;
+        self.shades.push(shade);
+        self.known_shades.insert(key, self.shades.len() - 1);
+        Ok(self.shades.len() - 1)
+    }
+
+    fn space(&mut self, object: &Object) -> Space {
+        let key = std::ptr::from_ref(object) as usize;
+        if let Some(&known) = self.known_spaces.get(&key) {
+            return known;
+        }
+        let found = self.simple_space(object).unwrap_or_else(|| match ColourSpace::parse(self.doc, object) {
+            Some(space) => {
+                let base = space.base();
+                self.spaces.push(space);
+                Space::Custom(self.spaces.len() - 1, base)
+            }
+            None if object.as_array().is_ok_and(|list| list.first().is_some_and(|o| o.as_name().is_ok_and(|n| n == b"Pattern"))) => {
+                Space::Pattern
+            }
+            None => Space::Other,
+        });
+        self.known_spaces.insert(key, found);
+        found
+    }
+
+    fn simple_space(&self, object: &Object) -> Option<Space> {
         let find = || -> Option<Space> {
             let list = object.as_array().ok()?;
             let at = |i: usize| list.get(i).map(|o| resolve(self.doc, o));
@@ -803,7 +914,7 @@ impl<'a> Painter<'a, '_> {
                 _ => None,
             }
         };
-        find().unwrap_or(Space::Other)
+        find()
     }
 
     // ---------------------------------------------------------------- shapes
@@ -848,7 +959,8 @@ impl<'a> Painter<'a, '_> {
         clip: &Option<Arc<Mask>>,
         is_hole: bool,
     ) -> Result<()> {
-        self.was_rgb |= matches!(paint.space, Space::Rgb) && !is_hole;
+        let shade_rgb = paint.shade.is_some_and(|at| self.shades[at].base == Base::Rgb);
+        self.was_rgb |= (matches!(paint.space, Space::Rgb | Space::Custom(_, Base::Rgb)) || shade_rgb) && !is_hole;
         let b = shape.bounds();
         let (w, h) = (self.sheet.width as f32, self.sheet.height as f32);
         let (left, top) = (b.left().floor().clamp(0.0, w), b.top().floor().clamp(0.0, h));
@@ -863,8 +975,10 @@ impl<'a> Painter<'a, '_> {
 
         let max = MARK_MAX_POINTS * (self.dpi / 72.0) as f32;
         let [c, m, y, k] = paint.ink;
-        let is_mark = b.width() <= max && b.height() <= max && k > 250.0 && c.min(m).min(y) > 100.0;
+        let is_mark = paint.shade.is_none() && b.width() <= max && b.height() <= max && k > 250.0 && c.min(m).min(y) > 100.0;
         self.shapes |= !is_mark && !is_hole;
+        let area = [left as usize, top as usize, right as usize, bottom as usize];
+        let field = paint.shade.map(|at| self.shades[at].field(area));
 
         for row in 0..high {
             let at = (top as usize + row) * self.sheet.width + left as usize;
@@ -876,6 +990,13 @@ impl<'a> Painter<'a, '_> {
                 if opacity <= 0.0 {
                     continue;
                 }
+                let ink = match &field {
+                    None => paint.ink,
+                    Some(field) => match field.at(left as usize + x, top as usize + row) {
+                        Some(ink) => ink,
+                        None => continue,
+                    },
+                };
                 if is_hole {
                     let pixel = &mut self.sheet.pixels[at + x];
                     pixel[4] = ((1.0 - opacity) * f32::from(pixel[4]) + 0.5) as u8;
@@ -892,7 +1013,7 @@ impl<'a> Painter<'a, '_> {
                     let mark: Pixel = [c, m, y, k, (opacity * 255.0 + 0.5) as u8];
                     self.sheet.marks.push((at + x, mark));
                 } else {
-                    paint_over(&mut self.sheet.pixels[at + x], paint.ink, opacity);
+                    blend_over(&mut self.sheet.pixels[at + x], ink, opacity, paint.blend);
                 }
                 if opacity > 0.5
                     && let Some(Parts { list, at: owners }) = &mut self.parts
@@ -1082,7 +1203,7 @@ impl<'a> Painter<'a, '_> {
                 let mut put = |x: usize, ink: [f32; 4], opacity: f32| {
                     let clip = clip.map_or(255, |clip| clip[x]);
                     let opacity = opacity * f32::from(clip) / 255.0 * now.fill.opacity;
-                    paint_over(&mut pixels[x], ink, opacity);
+                    blend_over(&mut pixels[x], ink, opacity, now.fill.blend);
                     if opacity > 0.5 && counting {
                         if let Some(owners) = owners {
                             owners[x] = number;
@@ -1257,6 +1378,61 @@ fn cubic(x: f64) -> f64 {
 mod tests {
     use super::*;
     use lopdf::dictionary;
+
+    /// A page of 100 by 80 points with these resources and this content.
+    fn page_with(resources: Dictionary, content: &str, doc: &mut Document) {
+        let content = doc.add_object(Stream::new(Dictionary::new(), content.as_bytes().to_vec()));
+        let pages = doc.new_object_id();
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 80.into()],
+            "Resources" => resources,
+        });
+        let all = dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
+        doc.objects.insert(pages, all.into());
+        let root = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+        doc.trailer.set("Root", root);
+    }
+
+    #[test]
+    fn gradients_spot_colours_and_blending_are_drawn() {
+        let mut doc = Document::with_version("1.4");
+        let numbers = |v: &[f64]| Object::Array(v.iter().map(|&v| Object::Real(v)).collect());
+        // From no cyan on the left to full cyan on the right.
+        let to_cyan = dictionary! { "FunctionType" => 2, "Domain" => numbers(&[0.0, 1.0]), "C0" => numbers(&[0.0, 0.0, 0.0, 0.0]), "C1" => numbers(&[1.0, 0.0, 0.0, 0.0]), "N" => 1 };
+        let shading = dictionary! { "ShadingType" => 2, "ColorSpace" => "DeviceCMYK", "Coords" => numbers(&[0.0, 0.0, 100.0, 0.0]), "Function" => to_cyan.clone(), "Extend" => vec![true.into(), true.into()] };
+        // A spot colour that is half magenta, worked out by a little program.
+        let program = doc.add_object(Stream::new(
+            dictionary! { "FunctionType" => 4, "Domain" => numbers(&[0.0, 1.0]), "Range" => numbers(&[0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]) },
+            b"{ 0.5 mul 0 exch 0 0 }".to_vec(),
+        ));
+        let spot = Object::Array(vec!["Separation".into(), "Pink".into(), "DeviceCMYK".into(), program.into()]);
+        // A list of two colours: yellow and black.
+        let palette = Object::Array(vec!["Indexed".into(), "DeviceCMYK".into(), 1.into(), Object::string_literal(vec![0, 0, 255, 0, 0, 0, 0, 255])]);
+        let picture = doc.add_object(Stream::new(
+            dictionary! { "Subtype" => "Image", "Width" => 2, "Height" => 1, "BitsPerComponent" => 1, "ColorSpace" => palette },
+            vec![0b0100_0000],
+        ));
+        let multiply = dictionary! { "BM" => "Multiply" };
+        let resources = dictionary! {
+            "Shading" => dictionary! { "S" => shading },
+            "ColorSpace" => dictionary! { "P" => spot },
+            "XObject" => dictionary! { "I" => picture },
+            "ExtGState" => dictionary! { "M" => multiply },
+        };
+        // The gradient fills the top half, the spot colour a box below it, and the picture
+        // goes over that box on the left, mixed with it.
+        let content = "q 0 40 100 40 re W n /S sh Q /P cs 1 scn 0 0 100 40 re f q /M gs 100 0 0 40 0 0 cm /I Do Q";
+        page_with(resources, content, &mut doc);
+        let drawn = draw_page(&doc, None, false, 72.0, &Edits::default(), false).unwrap();
+        let at = |x: usize, y: usize| drawn.sheet.pixels[y * drawn.sheet.width + x];
+        // Cyan goes up from left to right.
+        let (left, right) = (at(5, 10), at(95, 10));
+        assert!(left[0] < 20 && right[0] > 235 && left[4] == 255, "{left:?} {right:?}");
+        // Yellow mixed with half magenta on the left, black on half magenta on the right.
+        assert_eq!(at(25, 60), [0, 128, 255, 0, 255]);
+        assert_eq!(at(75, 60), [0, 128, 0, 255, 255]);
+    }
 
     /// A page with one picture of 40 by 30 pixels, partly see-through.
     fn page(place: [f64; 6]) -> Document {

@@ -17,14 +17,50 @@ use crate::{
 };
 
 /// Endings of the files that can be opened.
-pub const KINDS: [&str; 8] = ["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp"];
+pub const KINDS: [&str; 9] = ["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp", "svg"];
 
 pub fn is_image(file: &Path) -> bool {
     file.extension().is_some_and(|kind| KINDS.iter().any(|known| kind.eq_ignore_ascii_case(known)))
 }
 
+/// PDFs, and Illustrator files, which have a PDF inside.
 pub fn is_pdf(file: &Path) -> bool {
-    file.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("pdf"))
+    file.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("pdf") || kind.eq_ignore_ascii_case("ai"))
+}
+
+fn is_svg(file: &Path) -> bool {
+    file.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("svg"))
+}
+
+/// Draws an SVG drawing at the usual pixels per inch, on nothing.
+fn open_svg(file: &Path, bytes: &[u8]) -> Result<Opened, String> {
+    let failed = |why: String| format!("Can't open this SVG ({why})");
+    let mut options = resvg::usvg::Options { resources_dir: file.parent().map(Path::to_path_buf), ..Default::default() };
+    options.fontdb_mut().load_system_fonts();
+    let tree = resvg::usvg::Tree::from_data(bytes, &options).map_err(|e| failed(e.to_string()))?;
+    let size = tree.size();
+    // Its own units are 96 to the inch.
+    let mut scale = DPI as f32 / 96.0;
+    let pixels = f64::from(size.width() * scale) * f64::from(size.height() * scale);
+    if pixels > MOST as f64 {
+        scale *= (MOST as f64 / pixels).sqrt() as f32;
+    }
+    let (w, h) = (((size.width() * scale).ceil() as u32).max(1), ((size.height() * scale).ceil() as u32).max(1));
+    let mut canvas = tiny_skia::Pixmap::new(w, h).ok_or_else(|| failed("it has no size".into()))?;
+    resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut canvas.as_mut());
+    // The drawing has its colours mixed with how much there is of them.
+    let mut pixels = canvas.take();
+    pixels.par_chunks_mut(4).for_each(|p| {
+        let a = u16::from(p[3]);
+        if a > 0 && a < 255 {
+            for v in &mut p[..3] {
+                *v = ((u16::from(*v) * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+    });
+    let pixels = RgbaImage::from_raw(w, h, pixels).ok_or_else(|| failed("bad size".into()))?;
+    let dpi = f64::from(scale) * 96.0;
+    Ok(Opened { pixels, inks: false, opacity: None, dpi, profile: None })
 }
 
 /// Most pixels an image can have.
@@ -57,6 +93,9 @@ pub fn open(file: &Path) -> Result<Opened, String> {
 pub fn open_plain(file: &Path) -> Result<Opened, String> {
     let failed = |why: String| format!("Can't open this image ({why})");
     let bytes = std::fs::read(file).map_err(|e| failed(e.to_string()))?;
+    if is_svg(file) {
+        return open_svg(file, &bytes);
+    }
     let reader = || ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|e| failed(e.to_string()));
     let (w, h) = reader()?.into_dimensions().map_err(|e| failed(e.to_string()))?;
     if u64::from(w) * u64::from(h) > MOST {

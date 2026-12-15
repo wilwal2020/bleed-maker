@@ -169,8 +169,10 @@ under **Settings**.
 
 ## Good to know
 
-- Opens PDF, PNG, JPG, TIFF, WebP, BMP and GIF. Paste an image with Ctrl+V. What comes from the
-  clipboard or a mail is saved in the folder Bleed Maker in your Pictures.
+- Opens PDF, Illustrator (AI), SVG, PNG, JPG, TIFF, WebP, BMP and GIF. Paste an image with Ctrl+V.
+  What comes from the clipboard or a mail is saved in the folder Bleed Maker in your Pictures.
+- Gradients, spot colours and other kinds of colour, and blend modes such as Multiply are drawn the
+  way they print. An Illustrator file needs to be saved with **Create PDF Compatible File** ticked.
 - Sheets are worked on at 300 pixels per inch. RGB artwork is converted to FOGRA39 inks, or keeps its
   own colours if you choose **Keep as RGB** under **Settings**.
 - The mask can get tiny dots in two corners, an empty frame, or both, so that it is as large as the

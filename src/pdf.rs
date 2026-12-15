@@ -26,10 +26,27 @@ const DEEPEST: usize = 60;
 
 /// The document with everything that its pages need.
 pub fn open(file: &Path) -> Result<Document, String> {
+    is_readable(file)?;
     if let Some(doc) = Source::open(file).and_then(|mut source| source.document()) {
         return Ok(doc);
     }
     Document::load(file).map_err(|e| format!("Can't read this PDF ({e})"))
+}
+
+/// Older Illustrator files, and those saved without a PDF inside, can't be read.
+fn is_readable(file: &Path) -> Result<(), String> {
+    let is_ai = file.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("ai"));
+    if !is_ai {
+        return Ok(());
+    }
+    let mut start = [0; 1024];
+    let read = std::fs::File::open(file).and_then(|mut f| std::io::Read::read(&mut f, &mut start)).unwrap_or(0);
+    if !start[..read].windows(5).any(|part| part == b"%PDF-") {
+        return Err("This Illustrator file is too old to read. Save it again in Illustrator, \
+                    with Create PDF Compatible File ticked"
+            .into());
+    }
+    Ok(())
 }
 
 /// How many pages there are, if it can be read.

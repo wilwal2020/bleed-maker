@@ -91,8 +91,8 @@ pub struct Wishes {
 
 /// Asks for images and PDFs.
 pub fn choose_files(title: &str) -> Option<Vec<PathBuf>> {
-    let kinds: Vec<&str> = KINDS.into_iter().chain(["pdf"]).collect();
-    rfd::FileDialog::new().set_title(title).add_filter("Images and PDFs", &kinds).pick_files()
+    let kinds: Vec<&str> = KINDS.into_iter().chain(["pdf", "ai"]).collect();
+    rfd::FileDialog::new().set_title(title).add_filter("Images, PDFs and Illustrator files", &kinds).pick_files()
 }
 
 /// What was done with the list.
