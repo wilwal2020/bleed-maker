@@ -44,6 +44,8 @@ pub struct Settings {
     pub new_logos: NewLogos,
     /// How wide the list of files on the left is.
     pub files_width: f32,
+    /// The newest version that was started, to tell what is new.
+    pub seen_version: String,
     /// How files are merged: millimetres between them, and how they are laid out.
     pub merge_gap: f64,
     pub merge_way: crate::merge::Arrange,
@@ -300,6 +302,7 @@ impl Default for Settings {
             divided: false,
             every_size: false,
             files_width: crate::SIDE,
+            seen_version: String::new(),
             merge_gap: 10.0,
             merge_way: crate::merge::Arrange::Row,
             new_logos: NewLogos::default(),
@@ -451,6 +454,11 @@ fn file() -> PathBuf {
 }
 
 impl Settings {
+    /// Whether settings were kept before, by this version or an older one.
+    pub fn were_kept() -> bool {
+        file().exists()
+    }
+
     pub fn load() -> Self {
         Self::parse(&fs::read_to_string(file()).unwrap_or_default())
     }
@@ -478,6 +486,7 @@ impl Settings {
                     me.merge_gap = gap.unwrap_or(me.merge_gap).clamp(0.0, 200.0);
                 }
                 "merge way" => me.merge_way = crate::merge::Arrange::from_name(value).unwrap_or(me.merge_way),
+                "version seen" => me.seen_version = value.trim().to_owned(),
                 "files width" => {
                     let width = value.parse().ok().filter(|width: &f32| width.is_finite());
                     me.files_width = width.unwrap_or(me.files_width).clamp(crate::SIDE, crate::WIDEST_SIDE);
@@ -602,6 +611,7 @@ impl Settings {
             ("sizes divided", yes_no(self.divided)),
             ("bleed for every size", yes_no(self.every_size)),
             ("files width", &self.files_width.to_string()),
+            ("version seen", &self.seen_version),
             ("merge spacing", &self.merge_gap.to_string()),
             ("merge way", self.merge_way.name()),
             ("new logo sizes", &self.new_logos.count.to_string()),
@@ -674,6 +684,7 @@ mod tests {
             divided: true,
             every_size: true,
             files_width: 300.0,
+            seen_version: "1.9.1".into(),
             merge_gap: 2.5,
             merge_way: crate::merge::Arrange::Tallest,
             new_logos: NewLogos {

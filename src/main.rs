@@ -15,6 +15,7 @@ mod editor;
 mod even;
 mod follow;
 mod colour_panel;
+mod changelog;
 mod func;
 mod merge;
 mod heic;
@@ -148,7 +149,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             icon::show_on(cc);
+            // Whether this is a new version, before it is noted.
+            let kept = Settings::were_kept();
             let mut app = App::new(&cc.egui_ctx);
+            app.note_version(kept);
             app.incoming = Some(incoming::listen(cc, &cc.egui_ctx));
             app.drop_files(files);
             Ok(Box::new(app))
@@ -491,6 +495,8 @@ struct App {
     /// Those that are over it now.
     held: Option<Vec<PathBuf>>,
     colours: colour_panel::ColourPanel,
+    /// The list of what is new, if it is open, with how many versions of it are new.
+    changelog: Option<usize>,
     /// Files that are being merged, and the mode the new one goes to.
     merging: Option<(Mode, std::thread::JoinHandle<Result<PathBuf, String>>)>,
     /// Where what is held is, in the window.
@@ -592,6 +598,7 @@ impl App {
             incoming: None,
             held: None,
             colours: colour_panel::ColourPanel::default(),
+            changelog: None,
             merging: None,
             held_at: None,
             drop_over: None,
@@ -1428,6 +1435,19 @@ impl App {
         });
     }
 
+    /// Shows what is new once after an update, but not the first time the app is used.
+    fn note_version(&mut self, kept: bool) {
+        let version = env!("CARGO_PKG_VERSION");
+        if self.settings.seen_version == version {
+            return;
+        }
+        if kept {
+            self.changelog = Some(changelog::new_since(&self.settings.seen_version));
+        }
+        self.settings.seen_version = version.into();
+        self.keep_settings();
+    }
+
     fn open_settings(&mut self) {
         self.page = Some(Page::new(self.settings.clone()));
     }
@@ -1444,6 +1464,9 @@ impl App {
         };
         let artwork = on_screen.unwrap_or(example).to_owned();
         let close = page.show(ui, &mut self.settings, &artwork, self.problem.as_deref());
+        if std::mem::take(&mut page.wants_changelog) {
+            self.changelog = Some(1);
+        }
         page.unsaved |= self.settings != before;
         if self.settings.saving.keep_rgb != before.saving.keep_rgb {
             self.open_again(ui.ctx());
@@ -2063,6 +2086,13 @@ impl eframe::App for App {
         self.show_message(ui);
         self.checkers.backdrop = self.settings.backdrop;
         self.pages.show(ui, self.settings.backdrop);
+        if let Some(new) = self.changelog
+            && changelog::show(ui, new)
+        {
+            self.changelog = None;
+            // Escape closes only this, not the settings below it.
+            ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        }
 
         let look = look(ui);
         let board = Frame::new().fill(look.board);

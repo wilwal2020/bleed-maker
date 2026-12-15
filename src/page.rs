@@ -38,6 +38,8 @@ pub struct Page {
     pub unsaved: bool,
     /// What is being typed for a colour of a theme.
     typed: Option<(usize, String)>,
+    /// The version number was clicked, to see what is new.
+    pub wants_changelog: bool,
     /// Whether to ask if the theme should really go.
     deleting: bool,
     /// For how many frames to scroll to the colours of a theme that was just chosen.
@@ -87,7 +89,17 @@ impl Action {
 
 impl Page {
     pub fn new(before: Settings) -> Self {
-        Self { tab: Tab::General, before, waiting: None, waited: None, unsaved: false, typed: None, deleting: false, scroll: 0 }
+        Self {
+            tab: Tab::General,
+            before,
+            waiting: None,
+            waited: None,
+            unsaved: false,
+            typed: None,
+            deleting: false,
+            scroll: 0,
+            wants_changelog: false,
+        }
     }
 
     /// Shows the page and changes the settings. Gives true when it should close.
@@ -112,7 +124,13 @@ impl Page {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 close |= ui.add(crate::parts::primary(ui, "Done")).clicked();
                 ui.add_space(12.0);
-                ui.label(RichText::new(concat!("Bleed Maker ", env!("CARGO_PKG_VERSION"))).weak());
+                let version = eframe::egui::Button::new(RichText::new(concat!("Bleed Maker ", env!("CARGO_PKG_VERSION"))).weak()).frame(false);
+                let version = ui.add(version).on_hover_cursor(eframe::egui::CursorIcon::PointingHand).on_hover_text("See what's new");
+                if version.hovered() {
+                    let line = version.rect.shrink2(vec2(4.0, 2.0));
+                    ui.painter().hline(line.x_range(), line.bottom(), eframe::egui::Stroke::new(1.0, look::look(ui).soft));
+                }
+                self.wants_changelog |= version.clicked();
             });
         });
         if let Some(problem) = problem {
