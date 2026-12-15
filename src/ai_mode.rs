@@ -22,7 +22,7 @@ use crate::{
     Mode,
     ai_http::Stop,
     ai_key,
-    ai_worker::{self, CHANGED_A_LOT, Command, Event, Setup},
+    ai_worker::{self, CHANGED_A_LOT, Command, Event, Setup, is_svg},
     gemini::{self, Ask, Size, Task},
     image_file::{is_image, is_pdf},
     look::{self, bold, look, number, tick},
@@ -105,9 +105,9 @@ impl Item {
         matches!(self.state, State::Queued | State::Sending(_) | State::Waiting(..))
     }
 
-    /// Can be sent now, if asked to.
+    /// Can be sent now, if asked to. A vector made here can't, but the picture beside it can.
     fn can_send(&self) -> bool {
-        matches!(self.state, State::Ready | State::Done | State::Failed(_) | State::Stopped)
+        !is_svg(&self.path) && matches!(self.state, State::Ready | State::Done | State::Failed(_) | State::Stopped)
     }
 }
 
@@ -283,8 +283,6 @@ pub struct AiMode {
     guide_open: bool,
     /// Files waiting for a yes before they are sent.
     asking: Vec<PathBuf>,
-    /// Made for Image to vector, and not handed over yet.
-    for_vector: Vec<PathBuf>,
     /// The key or mouse button that shows the original while it is held, from the settings.
     before_key: Hold,
     /// Whether the button for that is held down.
@@ -323,7 +321,6 @@ impl AiMode {
             guide: Guide::default(),
             guide_open: false,
             asking: Vec::new(),
-            for_vector: Vec::new(),
             before_key: Settings::default().before,
             before_held: false,
             view: WHOLE_SHEET,
@@ -341,9 +338,10 @@ impl AiMode {
         self.selected.as_deref()
     }
 
+    /// The file on screen, for the tool bar. Not a vector, which the tools can't open.
     pub fn usable(&self) -> Option<&Path> {
         let item = self.items.iter().find(|item| Some(&item.path) == self.selected.as_ref())?;
-        (!matches!(item.state, State::Unreadable(_))).then_some(&*item.path)
+        (!matches!(item.state, State::Unreadable(_)) && !is_svg(&item.path)).then_some(&*item.path)
     }
 
     pub fn add(&mut self, files: Vec<PathBuf>) {
@@ -395,11 +393,6 @@ impl AiMode {
         let item = self.items.iter().find(|item| item.path == path)?;
         let other = item.of.clone().or_else(|| item.made.clone())?;
         self.items.iter().any(|item| item.path == other).then_some(other)
-    }
-
-    /// What was made for Image to vector since this was last asked, to be handed over there.
-    pub fn take_for_vector(&mut self) -> Vec<PathBuf> {
-        std::mem::take(&mut self.for_vector)
     }
 
     /// The originals that the Send button sends: those that don't have a file made with the
@@ -500,9 +493,6 @@ impl AiMode {
                 new.picture = Some(Picture::new(made.opened.photo));
                 new.size = Some(made.opened.size);
                 (new.task, new.cost, new.changed) = (Some(task), Some(kr), Some(made.changed));
-                if task == Task::Flat {
-                    self.for_vector.push(made.file.clone());
-                }
                 // Below its original, after those made of it before.
                 let after = self.items.iter().rposition(|item| item.of.as_ref() == new.of.as_ref()).unwrap_or(at);
                 self.items.insert((after + 1).min(self.items.len()), new);
@@ -575,27 +565,27 @@ impl AiMode {
 
     // ---------------------------------------------------------------- screens
 
-    /// Everything below the header. Gives what the rest of the program should do.
-    pub fn show(&mut self, ui: &mut Ui, settings: &Settings, checkers: &mut Checkers, side: f32) -> Wishes {
-        let look = look(ui);
-        let board = Frame::new().fill(look.board);
+    /// The screens that fill everything below the header on their own: how to get a key, and
+    /// the one to add files on. Nothing if the list, the tools and the picture are shown instead,
+    /// as in the other modes.
+    pub fn alone(&mut self, ui: &mut Ui) -> Option<Wishes> {
+        let board = Frame::new().fill(look(ui).board);
         let mut wishes = Wishes::default();
         if !self.has_key || self.guide_open {
             egui::CentralPanel::default().frame(board).show(ui, |ui| self.guide(ui));
-            return wishes;
+            return Some(wishes);
         }
         if self.items.is_empty() {
             egui::CentralPanel::default().frame(board).show(ui, |ui| self.welcome(ui, &mut wishes));
-            return wishes;
+            return Some(wishes);
         }
-        let panel = Frame::new().fill(look.panel).inner_margin(Margin::symmetric(16, 14));
-        egui::Panel::left("ai files").resizable(false).exact_size(side).frame(panel).show(ui, |ui| {
-            wishes = self.side(ui, settings.backdrop);
-        });
-        egui::Panel::right("ai controls").resizable(false).exact_size(290.0).frame(panel).show(ui, |ui| self.controls(ui));
-        egui::CentralPanel::default().frame(board).show(ui, |ui| self.preview(ui, settings, checkers));
+        None
+    }
+
+    /// The picture, and the question before a file is sent.
+    pub fn preview_and_ask(&mut self, ui: &mut Ui, settings: &Settings, checkers: &mut Checkers) {
+        self.preview(ui, settings, checkers);
         self.ask_to_send(ui);
-        wishes
     }
 
     /// For the right of the header, from right to left, and its middle.
@@ -813,7 +803,7 @@ impl AiMode {
     }
 
     /// The files, with what is happening to each.
-    fn side(&mut self, ui: &mut Ui, backdrop: Backdrop) -> Wishes {
+    pub fn side(&mut self, ui: &mut Ui, backdrop: Backdrop) -> Wishes {
         let [choose, paste] = add_buttons(ui);
         let mut wishes = Wishes { choose, paste, ..Wishes::default() };
         let done = self.items.iter().filter(|item| item.of.is_some()).count();
@@ -876,7 +866,7 @@ impl AiMode {
     }
 
     /// What to do, how large, and what it costs.
-    fn controls(&mut self, ui: &mut Ui) {
+    pub fn controls(&mut self, ui: &mut Ui) {
         let busy = self.busy();
         let before = self.prefs.clone();
         let rate = self.prefs.rate;
@@ -934,7 +924,7 @@ impl AiMode {
                     if self.prefs.task == Task::Flat {
                         ui.add_space(4.0);
                         let text = "Best for simple, flat logos. Painted artwork with glows gets restyled. \
-                                    The result goes on to Image to vector by itself";
+                                    The result is traced and saved as an SVG, with the picture beside it";
                         ui.add(Label::new(RichText::new(text).small().color(warning_colour(ui))).wrap());
                     }
                 });
@@ -1071,7 +1061,11 @@ impl AiMode {
             say.push((why.clone(), Some(warning_colour(ui))));
             return say;
         }
+        let on_paper = |i: usize| self.items[i].size.map(|(w, h)| format!("{:.0} × {:.0} mm", f64::from(w) / 300.0 * 25.4, f64::from(h) / 300.0 * 25.4));
         match after {
+            Some(a) if !original && is_svg(&self.items[a].path) => {
+                say.push((format!("Vector, saved as SVG · {}", on_paper(a).unwrap_or_default()), None));
+            }
             Some(a) if !original => say.push((format!("After · {}", size(Some(a)).unwrap_or_default()), None)),
             _ => say.push((format!("Before · {}", size(before).unwrap_or_default()), None)),
         }
@@ -1174,7 +1168,9 @@ fn file_menu(ui: &mut Ui, item: &Item, busy: bool) -> Option<Menu> {
     ui.separator();
     for (mode, name) in Mode::ALL.into_iter().filter(|(mode, _)| *mode != Mode::Ai) {
         if ui.add_enabled(usable, Button::new(format!("Use in {name}"))).clicked() {
-            picked = Some(Menu::Move(item.path.clone(), mode));
+            // The other modes take the picture a vector was traced from, and trace it themselves.
+            let file = if is_svg(&item.path) { item.path.with_extension("png") } else { item.path.clone() };
+            picked = Some(Menu::Move(file, mode));
         }
     }
     ui.separator();

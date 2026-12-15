@@ -113,7 +113,7 @@ until you have added a key and pressed **Send**.
 | **Clean up, no background** | Both at once: a poor logo redrawn cleanly, on a see-through background. | `Logo (AI clean, no background).png` |
 | **Upscale** | The same picture drawn again larger, with sharp detail, up to 8K. | `Logo (AI upscaled).png` |
 | **Clean up** | A blurry or blocky logo redrawn cleanly, with the same shapes and text. | `Logo (AI clean-up).png` |
-| **Ready for vector** | Drawn again larger and sharp, in flat colours, with no background. It goes on to **Image to vector** by itself. | `Logo (AI for vector).png` |
+| **Ready for vector** | Drawn again larger and sharp, in flat colours, with no background, then traced into shapes by Bleed Maker itself and shown. The picture it was traced from is kept beside it. | `Logo (AI for vector).svg` |
 | **Own instructions** | Whatever you write, such as "make the black outline smooth and the same thickness all the way round". | `Logo (AI edit).png` |
 
 Every task also has a box for **anything else** you want, added to what it asks for. Clean up already
@@ -124,6 +124,9 @@ that task done yet. The result is shown when it comes back: hold B, or the **Hol
 see the original. The AI
 sometimes changes more than it should, such as a letter or a shape. Bleed Maker compares the result
 with the original and warns you when too much of it is different. The original is never changed.
+
+The tool bar is here too. Remove a part the AI shouldn't touch, take away a background, or separate a
+logo into its own file before you send it. What goes to Google is the picture as it is after that.
 
 ### Getting a key
 

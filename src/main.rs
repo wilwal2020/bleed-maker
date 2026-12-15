@@ -1851,14 +1851,6 @@ impl eframe::App for App {
         self.single.work(&self.settings);
         self.vectors.work();
         self.ai.work();
-        let for_vector = self.ai.take_for_vector();
-        if !for_vector.is_empty() {
-            // Only taken there from the AI tab, not from what is being done meanwhile.
-            self.add_to(Mode::Vector, for_vector);
-            if self.mode == Mode::Ai {
-                self.go_to(Mode::Vector);
-            }
-        }
         self.take_pages();
         self.close_saved(saving);
         self.use_tools(ui);
@@ -1882,10 +1874,11 @@ impl eframe::App for App {
         }
         let empty = self.items.is_empty() && self.single.is_empty() && self.vectors.is_empty() && self.ai.is_empty();
         self.header(ui, empty);
-        if self.mode == Mode::Ai {
-            // It has its own panels, and the key screen.
+        // The key screen, or nothing added yet. Otherwise it has the same panels and tools as the others.
+        if self.mode == Mode::Ai
+            && let Some(wishes) = self.ai.alone(ui)
+        {
             self.editor.kind = Kind::Move;
-            let wishes = self.ai.show(ui, &self.settings, &mut self.checkers, SIDE);
             self.grant(wishes);
             return;
         }
@@ -1905,7 +1898,10 @@ impl eframe::App for App {
                 let wishes = self.vectors.side(ui, &mut self.settings);
                 self.grant(wishes);
             }
-            Mode::Ai => {}
+            Mode::Ai => {
+                let wishes = self.ai.side(ui, self.settings.backdrop);
+                self.grant(wishes);
+            }
         });
         let tools = Frame::new().fill(look.panel).inner_margin(Margin::symmetric(6, 10));
         egui::Panel::left("tools").resizable(false).exact_size(TOOLS).frame(tools).show(ui, |ui| {
@@ -1930,7 +1926,9 @@ impl eframe::App for App {
             Mode::Vector => {
                 controls.show(ui, |ui| self.vectors.controls(ui));
             }
-            Mode::Ai => {}
+            Mode::Ai => {
+                controls.show(ui, |ui| self.ai.controls(ui));
+            }
         }
         egui::CentralPanel::default().frame(board).show(ui, |ui| {
             let space = ui.available_rect_before_wrap();
@@ -1944,7 +1942,7 @@ impl eframe::App for App {
                     }
                 }
                 Mode::Vector => self.vectors.preview(ui, &self.settings, &mut self.checkers),
-                Mode::Ai => {}
+                Mode::Ai => self.ai.preview_and_ask(ui, &self.settings, &mut self.checkers),
             }
             self.background_button(ui, space);
         });

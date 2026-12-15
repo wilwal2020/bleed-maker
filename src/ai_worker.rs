@@ -2,6 +2,7 @@
 //! comes back. The original is never changed.
 
 use std::{
+    fmt::Write as _,
     io::Cursor,
     path::{Path, PathBuf},
     sync::{
@@ -20,7 +21,10 @@ use crate::{
     ai_key,
     gemini::{self, Ask, Task},
     image_file,
-    preview::Photo,
+    preview::{Photo, screen},
+    sheet::DPI,
+    trace::Segment,
+    vector::{Choices, Drawing, open_image},
     worker::{load, unless_it_breaks},
 };
 
@@ -143,7 +147,72 @@ fn opened(picture: &RgbaImage) -> Opened {
 }
 
 fn open(file: &Path) -> Result<Opened, String> {
+    if is_svg(file) {
+        // Drawn again from the picture it was traced from, which is kept beside it.
+        let picture = file.with_extension("png");
+        if !picture.exists() {
+            return Err("The PNG this vector was made from is gone".into());
+        }
+        return Ok(opened(&vector_of(&picture)?.1));
+    }
     Ok(opened(&pixels(file)?))
+}
+
+pub fn is_svg(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+}
+
+/// Traces a picture into shapes, as Image to vector does with what it starts with: the SVG,
+/// and how it looks.
+fn vector_of(picture: &Path) -> Result<(String, RgbaImage), String> {
+    let source = open_image(picture)?;
+    let drawing = source.draw(&Choices::new(&source, 0.0));
+    if drawing.mask.is_empty() {
+        return Err("Everything in this picture is see-through".into());
+    }
+    let sheet = drawing.to_sheet();
+    // Without the opacity multiplied in, as pictures are kept.
+    let pixels = (0..sheet.width * sheet.height).flat_map(|at| {
+        let [r, g, b, a] = sheet.visible(at);
+        let plain = |v: u8| if a == 0 { 0 } else { (u16::from(v) * 255 / u16::from(a)).min(255) as u8 };
+        [plain(r), plain(g), plain(b), a]
+    });
+    let look = RgbaImage::from_raw(sheet.width as u32, sheet.height as u32, pixels.collect()).ok_or("Can't draw the vector")?;
+    Ok((svg_of(&drawing), look))
+}
+
+/// The shapes as an SVG file, one path for each colour, from the bottom up, at their size on paper.
+pub fn svg_of(drawing: &Drawing) -> String {
+    let mm = |px: usize| px as f64 / DPI * 25.4;
+    let (w, h) = (drawing.width, drawing.height);
+    let mut svg = String::new();
+    let _ = write!(
+        svg,
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<svg xmlns=\"http://www.w3.org/2000/svg\" \
+         width=\"{:.2}mm\" height=\"{:.2}mm\" viewBox=\"0 0 {w} {h}\">\n",
+        mm(w),
+        mm(h)
+    );
+    for layer in &drawing.layers {
+        let [r, g, b] = screen(layer.ink).map(|v| v.round().clamp(0.0, 255.0) as u8);
+        let _ = write!(svg, "<path fill=\"#{r:02x}{g:02x}{b:02x}\" fill-rule=\"evenodd\" d=\"");
+        for shape in &layer.shapes {
+            let [x, y] = shape.start;
+            let _ = write!(svg, "M{x:.2} {y:.2}");
+            for segment in &shape.segments {
+                let _ = match *segment {
+                    Segment::Line([x, y]) => write!(svg, "L{x:.2} {y:.2}"),
+                    Segment::Curve([ax, ay], [bx, by], [x, y]) => {
+                        write!(svg, "C{ax:.2} {ay:.2} {bx:.2} {by:.2} {x:.2} {y:.2}")
+                    }
+                };
+            }
+            svg.push('Z');
+        }
+        svg.push_str("\"/>\n");
+    }
+    svg.push_str("</svg>\n");
+    svg
 }
 
 enum Ended {
@@ -265,6 +334,14 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
     let target = new_name(file, ask.task);
     let bytes = png(&result).map_err(paid)?;
     let target = write(&target, &bytes).map_err(paid)?;
+    // Made for vector: traced at once, and the vector is what comes back. If that can't be
+    // done, the picture still can be.
+    if ask.task == Task::Flat
+        && let Ok((svg, look)) = unless_it_breaks(|| vector_of(&target))
+        && let Ok(file) = write(&target.with_extension("svg"), svg.as_bytes())
+    {
+        return Ok(Made { file, opened: opened(&look), cost, changed });
+    }
     Ok(Made { file: target, opened: opened(&result), cost, changed })
 }
 
@@ -296,7 +373,9 @@ pub fn new_name(file: &Path, task: Task) -> PathBuf {
         1 => folder.join(format!("{stem} ({}).png", task.ending())),
         n => folder.join(format!("{stem} ({} {n}).png", task.ending())),
     };
-    (1..1000).map(named).find(|path| !path.exists()).unwrap_or_else(|| named(1000))
+    // Also free for the vector made beside it.
+    let free = |path: &PathBuf| !path.exists() && !path.with_extension("svg").exists();
+    (1..1000).map(named).find(free).unwrap_or_else(|| named(1000))
 }
 
 /// Writes the file, or where files can always be written if its folder can't be.
@@ -414,6 +493,81 @@ pub mod tests {
     const KEY: &str = "made-up-key-for-tests-0000000000";
 
     #[test]
+    fn what_was_taken_out_with_the_tools_is_not_sent() {
+        let folder = folder("edited");
+        let file = folder.join("logo.png");
+        made_up_logo(&file, (300, 200));
+        // The left half deleted with a selection, as the tool bar does it.
+        let left = vec![[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]];
+        let edits = crate::edit::Edits { erased: vec![crate::edit::Erase { outline: left, outside: false }], ..Default::default() };
+        assert!(crate::edit::set(&file, edits));
+        let before = std::fs::read(&file).unwrap();
+        let back = RgbaImage::from_pixel(300, 200, image::Rgba([10, 200, 30, 255]));
+        let google = pretend(vec![(200, answer_with(&back))], Duration::ZERO);
+        let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
+        let stop = Arc::new(Stop::default());
+        let (commands, events) = start(setup, stop.clone(), || {});
+        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::One, text: String::new(), see_through: false, extra: String::new() };
+        commands.send(Command::Run { file: file.clone(), ask, round: stop.round() }).unwrap();
+        assert!(matches!(until_done(&events).pop(), Some(Event::Done(..))));
+        let asked = google.asked.lock().unwrap();
+        let body: Value = serde_json::from_str(&asked[0].1).unwrap();
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD.decode(body["input"][0]["data"].as_str().unwrap()).unwrap();
+        let sent = image::load_from_memory(&png).unwrap().into_rgba8();
+        // Nothing of the left half went, the right half did, and the file itself is as it was.
+        let (w, h) = sent.dimensions();
+        assert_eq!(sent.get_pixel(w / 2 - 30, h / 2).0[3], 0);
+        assert!(sent.get_pixel(w / 2 + 30, h / 2).0[3] > 200);
+        assert_eq!(body["response_format"]["background"], "transparent");
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        drop(asked);
+        crate::edit::set(&file, crate::edit::Edits::default());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_result_for_vector_is_traced_into_an_svg() {
+        let folder = folder("vector");
+        let file = folder.join("logo.png");
+        made_up_logo(&file, (300, 200));
+        // A red square on nothing, as Google sends it back.
+        let back = RgbaImage::from_fn(600, 400, |x, y| {
+            image::Rgba(if (200..400).contains(&x) && (100..300).contains(&y) { [220, 20, 30, 255] } else { [0; 4] })
+        });
+        let google = pretend(vec![(200, answer_with(&back))], Duration::ZERO);
+        let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
+        let stop = Arc::new(Stop::default());
+        let (commands, events) = start(setup, stop.clone(), || {});
+        let ask = Ask { task: gemini::Task::Flat, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new() };
+        commands.send(Command::Run { file: file.clone(), ask, round: stop.round() }).unwrap();
+        let Some(Event::Done(_, made)) = until_done(&events).pop() else { panic!("it failed") };
+        // The vector is the result, with the picture it was traced from beside it.
+        assert_eq!(made.file, folder.join("logo (AI for vector).svg"));
+        assert!(folder.join("logo (AI for vector).png").exists());
+        let svg = std::fs::read_to_string(&made.file).unwrap();
+        assert!(svg.starts_with("<?xml") && svg.trim_end().ends_with("</svg>"));
+        assert_eq!(svg.matches("<path ").count(), 1, "one colour, one path");
+        assert!(svg.contains("fill-rule=\"evenodd\"") && svg.contains(" d=\"M"));
+        // Shown as it looks: red in the middle, nothing at the corner.
+        let shown = open(&made.file).unwrap();
+        assert_eq!(shown.size, made.opened.size);
+        let photo = image::RgbaImage::from_raw(shown.size.0, shown.size.1, made_pixels(&made.file)).unwrap();
+        let middle = photo.get_pixel(shown.size.0 / 2, shown.size.1 / 2).0;
+        assert!(middle[0] > 150 && middle[1] < 100 && middle[3] == 255, "{middle:?}");
+        assert_eq!(photo.get_pixel(2, 2).0[3], 0);
+        // A next one gets a number, as the SVG has the name.
+        std::fs::remove_file(folder.join("logo (AI for vector).png")).unwrap();
+        assert_eq!(new_name(&file, gemini::Task::Flat), folder.join("logo (AI for vector 2).png"));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// How a vector made here looks, as pixels.
+    fn made_pixels(svg: &Path) -> Vec<u8> {
+        vector_of(&svg.with_extension("png")).unwrap().1.into_raw()
+    }
+
+    #[test]
     fn a_result_becomes_a_new_file_and_the_original_stays() {
         let folder = folder("new-file");
         let file = folder.join("logo.png");
@@ -520,4 +674,5 @@ pub mod tests {
         assert!(changed(&logo, &other) > 35.0);
     }
 }
+
 

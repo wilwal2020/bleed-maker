@@ -41,7 +41,7 @@ impl Task {
             Self::CleanCutout => "A bad logo made sharp, on a see-through background",
             Self::Upscale => "Redrawn larger, with sharp new detail",
             Self::Clean => "Sharper edges, flat colours, no JPEG noise",
-            Self::Flat => "Sharp, larger, flat colours and no background, then on to Image to vector",
+            Self::Flat => "Sharp, larger, flat colours and no background, then traced into an SVG",
             Self::Own => "You write what the AI should do",
         }
     }
