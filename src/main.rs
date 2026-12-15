@@ -14,7 +14,10 @@ mod edit;
 mod editor;
 mod even;
 mod follow;
+mod colour_panel;
 mod func;
+mod merge;
+mod heic;
 mod font;
 mod gemini;
 mod icon;
@@ -78,7 +81,7 @@ use outline::{MOST_CHOKE, Solid};
 use editor::{Editor, Kind};
 use page::Page;
 use pages::{Pages, Ready};
-use parts::{
+use parts::{MERGE_HEIGHT, merge_box, picked_several, 
     Canvas, Checkers, Footer, Clearing, ListOptions, Picked, Progress, Row, Status, View, WHOLE_SHEET, Wishes, add_buttons, bleed_field,
     choose_files, hint, list, list_header, put_last,
     PASTE_HINT, count_saved, message, primary, show_drop, show_in_folder, status_line, view_buttons,
@@ -116,14 +119,19 @@ const MOST_SKIP: usize = 10;
 const EVEN_NOTCH: f32 = 0.05;
 /// Width of the part on the left.
 const SIDE: f32 = 252.0;
+const WIDEST_SIDE: f32 = 560.0;
 /// The height of the bar at the top, and the width of the one with the tools.
 const HEADER: f32 = 48.0;
 const TOOLS: f32 = 46.0;
 
 fn main() -> eframe::Result {
     let window = Settings::load().window;
+    let mut viewport = egui::ViewportBuilder::default();
+    if let Some(place) = window.place {
+        viewport = viewport.with_position(place);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_inner_size(window.size)
             .with_maximized(window.maximised)
             .with_min_inner_size(SMALLEST_WINDOW)
@@ -136,7 +144,7 @@ fn main() -> eframe::Result {
     // Files can also be dropped on the program's icon.
     let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     eframe::run_native(
-        "Bleed Maker",
+        concat!("Bleed Maker ", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(|cc| {
             icon::show_on(cc);
@@ -407,6 +415,12 @@ struct App {
     patches: Patches,
     /// How often files were added.
     batch: u64,
+    /// The list of files was made wider or narrower, and that isn't kept yet.
+    files_moved: bool,
+    /// What the fixes of each file were, for Ctrl+Z: the latest last.
+    history: Vec<(PathBuf, Vec<Fix>)>,
+    /// The fixes as they were at the last look, to notice a change.
+    known_fixes: std::collections::BTreeMap<PathBuf, Vec<Fix>>,
     events: Receiver<Event>,
     items: Vec<Item>,
     selected: Option<PathBuf>,
@@ -476,6 +490,14 @@ struct App {
     incoming: Option<Receiver<News>>,
     /// Those that are over it now.
     held: Option<Vec<PathBuf>>,
+    colours: colour_panel::ColourPanel,
+    /// Files that are being merged, and the mode the new one goes to.
+    merging: Option<(Mode, std::thread::JoinHandle<Result<PathBuf, String>>)>,
+    /// Where what is held is, in the window.
+    held_at: Option<Pos2>,
+    /// The way of working what is held is over, and what it was over when it was let go.
+    drop_over: Option<Mode>,
+    dropped_in: Option<Mode>,
     /// How many times something was let go that is still on its way.
     fetching: usize,
     /// The logos that get a colour for their outline from where is clicked next, and
@@ -526,6 +548,9 @@ impl App {
             fixing: None,
             patches: Vec::new(),
             batch: 0,
+            files_moved: false,
+            history: Vec::new(),
+            known_fixes: std::collections::BTreeMap::new(),
             events,
             items: Vec::new(),
             selected: None,
@@ -566,6 +591,11 @@ impl App {
             message: None,
             incoming: None,
             held: None,
+            colours: colour_panel::ColourPanel::default(),
+            merging: None,
+            held_at: None,
+            drop_over: None,
+            dropped_in: None,
             fetching: 0,
             picking: None,
             closed: None,
@@ -612,7 +642,11 @@ impl App {
     /// the tool for that.
     fn background_button(&mut self, ui: &Ui, space: Rect) {
         let file = self.usable().filter(|_| self.mode != Mode::Vector).map(Path::to_owned);
-        let Some(file) = file.filter(|file| edit::background_of(file).is_some()) else { return };
+        let Some(file) = file else { return };
+        let (background, marks) = (edit::background_of(&file).is_some(), edit::has_marks(&file) && self.mode == Mode::Bleed);
+        if !background && !marks {
+            return;
+        }
         let away = !edit::is_without_background(&file);
         let (text, about) = match away {
             true => ("Remove background", "Takes away what is behind the artwork, also where it shows inside the logos"),
@@ -623,12 +657,64 @@ impl App {
         // Like Save, so that it is seen.
         let button = if away { parts::primary(ui, text) } else { Button::new(text) };
         let button = button.wrap_mode(egui::TextWrapMode::Extend).min_size(vec2(0.0, 34.0));
-        let clicked = place.show(ui.ctx(), |ui| ui.add(button).on_hover_text(about).clicked()).inner;
-        if clicked && edit::take_background(&file, away) {
-            self.reopen(ui.ctx(), &file);
-            self.single.reopen(ui.ctx(), &file, &self.settings);
-            self.vectors.reopen(ui.ctx(), &file);
-            self.ai.reopen(&file);
+        let no_marks = edit::of(&file).no_marks;
+        let (clicked, marks_clicked) = place
+            .show(ui.ctx(), |ui| {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    let clicked = background && ui.add(button).on_hover_text(about).clicked();
+                    // Below it, for the marks of the sheet template.
+                    let marks_clicked = marks && {
+                        let (text, about) = match no_marks {
+                            false => ("Remove alignment marks", "Leaves the registration marks out of what is saved"),
+                            true => ("Bring alignment marks back", "Puts the registration marks back"),
+                        };
+                        let button = Button::new(text).wrap_mode(egui::TextWrapMode::Extend).min_size(vec2(0.0, 30.0));
+                        ui.add(button).on_hover_text(about).clicked()
+                    };
+                    (clicked, marks_clicked)
+                })
+                .inner
+            })
+            .inner;
+        if (clicked && edit::take_background(&file, away)) || (marks_clicked && edit::take_marks(&file, !no_marks)) {
+            self.reopen_everywhere(ui.ctx(), &file);
+        }
+    }
+
+    /// Opens a file again in every way of working, after it was changed.
+    fn reopen_everywhere(&mut self, ctx: &egui::Context, file: &Path) {
+        self.reopen(ctx, file);
+        self.single.reopen(ctx, file, &self.settings);
+        self.vectors.reopen(ctx, file);
+        self.ai.reopen(file);
+    }
+
+    /// The PDF on the screen whose colours can be changed, if any.
+    fn with_colours(&self) -> Option<PathBuf> {
+        let file = self.usable().filter(|_| matches!(self.mode, Mode::Bleed | Mode::Single))?;
+        (is_pdf(file) && edit::colours_of(file).is_some()).then(|| file.to_owned())
+    }
+
+    /// The button in the tool bar that shows the colours of the file.
+    fn colours_button(&mut self, ui: &mut Ui) {
+        if self.with_colours().is_none() {
+            return;
+        }
+        ui.add_space(3.0);
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), egui::Sense::hover());
+        ui.painter().rect_filled(line.shrink2(vec2(5.0, 0.0)), 0.0, look(ui).line);
+        ui.add_space(3.0);
+        let about = "The colours of the shapes in this file, to change one into another";
+        // A palette: a ring with dots of colour.
+        let icon = |ui: &Ui, middle: Pos2, ink: egui::Color32| {
+            ui.painter().circle_stroke(middle, 8.0, Stroke::new(1.5, ink));
+            for (at, colour) in [(-2.4f32, [230, 70, 60]), (-1.3, [250, 200, 40]), (-0.2, [60, 160, 230])] {
+                let place = middle + vec2(at.cos(), at.sin()) * 4.5;
+                ui.painter().circle_filled(place, 1.8, egui::Color32::from_rgb(colour[0], colour[1], colour[2]));
+            }
+        };
+        if editor::bar_button(ui, self.colours.open, "Colours", about, icon).clicked() {
+            self.colours.open = !self.colours.open;
         }
     }
 
@@ -649,6 +735,33 @@ impl App {
         if wishes.background {
             self.editor.kind = Kind::Background;
         }
+        if let Some(files) = wishes.merge {
+            self.start_merging(files);
+        }
+    }
+
+    /// Merges files into one new file, which is added to the mode on the screen.
+    fn start_merging(&mut self, files: Vec<PathBuf>) {
+        if self.merging.is_some() {
+            return;
+        }
+        let (way, gap) = (self.settings.merge_way, self.settings.merge_gap);
+        let work = std::thread::spawn(move || worker::unless_it_breaks(|| merge::merge(&files, way, gap)));
+        self.merging = Some((self.mode, work));
+    }
+
+    /// Adds the merged file once it is there.
+    fn check_merging(&mut self, ctx: &egui::Context) {
+        let Some((_, work)) = &self.merging else { return };
+        if !work.is_finished() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
+        let Some((mode, work)) = self.merging.take() else { return };
+        match work.join().unwrap_or_else(|_| Err("Couldn't merge these files".into())) {
+            Ok(file) => self.add_to(mode, vec![file]),
+            Err(why) => self.problem = Some(why),
+        }
     }
 
     /// The file on the screen, if it can be used.
@@ -667,7 +780,7 @@ impl App {
         let saving = self.all_saving().contains(&true);
         // The list and the header work with the changed file.
         let pointer = ui.input(|i| i.pointer.latest_pos());
-        let done = pointer.is_some_and(|pointer| pointer.x < SIDE || pointer.y < HEADER);
+        let done = pointer.is_some_and(|pointer| pointer.x < self.settings.files_width || pointer.y < HEADER);
         self.editor.blocked = self.pages.is_asking() || self.page.is_some();
         // What the main window has open already need not be opened again.
         let ready = match self.mode {
@@ -759,8 +872,14 @@ impl App {
     fn take_dropped(&mut self, ui: &Ui) {
         while let Some(news) = self.incoming.as_ref().and_then(|incoming| incoming.try_recv().ok()) {
             match news {
-                News::Over(files) => self.held = Some(files),
-                News::Left => self.held = None,
+                News::Over(files) => (self.held, self.dropped_in) = (Some(files), None),
+                News::At([x, y]) => {
+                    let scale = ui.ctx().pixels_per_point();
+                    let window = ui.input(|i| i.viewport().inner_rect).map_or(Pos2::ZERO, |rect| rect.min);
+                    self.held_at = Some(egui::pos2(x as f32 / scale - window.x, y as f32 / scale - window.y));
+                }
+                // Also when it is dropped, before it comes.
+                News::Left => (self.held, self.held_at, self.dropped_in) = (None, None, self.drop_over.take()),
                 News::Fetching => self.fetching += 1,
                 News::Here(files) => {
                     self.fetching = self.fetching.saturating_sub(1);
@@ -771,6 +890,9 @@ impl App {
                     };
                     self.message = (!text.is_empty()).then(|| (text.into(), Instant::now()));
                     if !files.is_empty() {
+                        if let Some(mode) = self.dropped_in.take() {
+                            self.go_to(mode);
+                        }
                         self.drop_files(files);
                     }
                 }
@@ -780,7 +902,11 @@ impl App {
             self.message = Some(("Getting the file…".into(), Instant::now()));
         }
         if let Some(files) = &self.held {
-            show_drop(ui, files);
+            let modes: Vec<(&str, bool)> = Mode::ALL.iter().map(|&(mode, name)| (name, mode == self.mode)).collect();
+            let over = show_drop(ui, files, self.held_at, &modes);
+            self.drop_over = over.map(|at| Mode::ALL[at].0);
+        } else {
+            self.drop_over = None;
         }
     }
 
@@ -1126,7 +1252,8 @@ impl App {
                 };
                 Some((item, all[0].logo))
             }
-            None if self.opening.is_some() || self.cutting || self.settings.bad.auto == AutoFix::Pressed => None,
+            // Also while other files are still being checked, so that each logo is ready soon after it shows up.
+            None if self.cutting || self.settings.bad.auto == AutoFix::Pressed => None,
             // Fix all works even when the bar is out of sight.
             None if !self.settings.bad.shown && self.settings.bad.auto != AutoFix::All => None,
             None => {
@@ -1234,7 +1361,50 @@ impl App {
             });
         }
         self.saving = true;
-        let _ = self.commands.send(Command::Save { files, bleed, saving: self.settings.saving.clone() });
+        let _ = self.commands.send(Command::Save { files, bleed, saving: self.settings.saving.for_mode(0) });
+    }
+
+    /// Remembers how the logos were fixed before a change, and Ctrl+Z goes back to that.
+    fn undo_keys(&mut self, ui: &Ui) {
+        // Once a slider or a held key is let go, so that one move is one step.
+        let still = ui.input(|i| !i.pointer.any_down() && i.keys_down.is_empty());
+        if still {
+            for item in &self.items {
+                let known = self.known_fixes.entry(item.path.clone()).or_insert_with(|| item.fixes.clone());
+                if *known != item.fixes {
+                    let before = std::mem::replace(known, item.fixes.clone());
+                    self.history.push((item.path.clone(), before));
+                }
+            }
+            self.known_fixes.retain(|path, _| self.items.iter().any(|item| item.path == *path));
+            self.single.note_changes();
+            if self.history.len() > 200 {
+                self.history.drain(..50);
+            }
+        }
+        let editing = ui.ctx().memory(|m| m.focused().is_some()) || self.editor.is_on() || self.page.is_some();
+        if editing || !ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            return;
+        }
+        match self.mode {
+            Mode::Bleed => {
+                while let Some((path, fixes)) = self.history.pop() {
+                    if let Some(item) = self.items.iter_mut().find(|item| item.path == path)
+                        && item.fixes != fixes
+                    {
+                        item.fixes = fixes.clone();
+                        self.known_fixes.insert(path.clone(), fixes);
+                        if self.selected.as_ref() != Some(&path) {
+                            self.select(path);
+                        }
+                        break;
+                    }
+                }
+            }
+            Mode::Single => self.single.undo(),
+            Mode::Vector | Mode::Ai => {}
+        }
+        ui.ctx().request_repaint();
     }
 
     fn keep_settings(&mut self) {
@@ -1251,6 +1421,9 @@ impl App {
             window.maximised = now.maximized == Some(true);
             if let Some(inner) = now.inner_rect.filter(|_| !window.maximised) {
                 window.size = inner.size().max(SMALLEST_WINDOW.into()).into();
+            }
+            if let Some(outer) = now.outer_rect.filter(|_| !window.maximised) {
+                window.place = Some(outer.min.into());
             }
         });
     }
@@ -1492,14 +1665,18 @@ impl App {
             _ => None,
         });
         let saved = saved.or_else(|| self.closed.clone());
+        let this = self.current().is_some_and(|item| item.status.can_save());
         let footer = Footer {
             saving: self.saving,
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
             output: &mut self.settings.saving.bleed,
             as_image: None,
+            apart: Some(&mut self.settings.saving.apart),
             saved: saved.as_deref(),
+            this,
         };
-        let room = (ui.available_height() - footer.height()).max(60.0);
+        let merging = picked_several(ui, Mode::Bleed, &self.marked);
+        let room = (ui.available_height() - footer.height() - if merging { MERGE_HEIGHT } else { 0.0 }).max(60.0);
         let rows = self.items.iter().map(|item| Row {
             path: &item.path,
             status: &item.status,
@@ -1516,7 +1693,19 @@ impl App {
             can_save: footer.output.any(),
         };
         let picked = list(ui, &options, &mut self.marked, rows);
+        let (mut merge, mut merge_changed) = (false, false);
+        if picked_several(ui, Mode::Bleed, &self.marked) {
+            let busy = self.saving || self.merging.is_some();
+            let settings = (&mut self.settings.merge_gap, &mut self.settings.merge_way);
+            merge = merge_box(ui, self.marked.len(), settings, busy, &mut merge_changed);
+        }
         let pressed = footer.show(ui);
+        if merge {
+            self.start_merging(self.marked.clone());
+        }
+        if merge_changed {
+            self.keep_settings();
+        }
         match picked {
             Some(Picked::Select(path)) => self.select(path),
             Some(Picked::Save(paths)) => {
@@ -1541,6 +1730,11 @@ impl App {
         }
         if pressed.save {
             self.save(|item| item.status.can_save());
+        }
+        if pressed.save_this
+            && let Some(file) = self.selected.clone()
+        {
+            self.save(|item| item.path == file && item.status.can_save());
         }
     }
 
@@ -1862,6 +2056,8 @@ impl eframe::App for App {
         self.find_next();
         self.fix_all(ui.ctx());
         self.take_dropped(ui);
+        self.check_merging(ui.ctx());
+        self.undo_keys(ui);
 
         self.watch_paste_keys(ui);
         self.show_message(ui);
@@ -1891,7 +2087,8 @@ impl eframe::App for App {
             return;
         }
         let panel = Frame::new().fill(look.panel).inner_margin(Margin::symmetric(16, 14));
-        egui::Panel::left("files").resizable(false).exact_size(SIDE).frame(panel).show(ui, |ui| match self.mode {
+        let files = egui::Panel::left("files").resizable(true).default_size(self.settings.files_width);
+        let files = files.size_range(SIDE..=WIDEST_SIDE).frame(panel).show(ui, |ui| match self.mode {
             Mode::Bleed => self.side(ui),
             Mode::Single => {
                 let wishes = self.single.side(ui, &mut self.settings);
@@ -1906,10 +2103,21 @@ impl eframe::App for App {
                 self.grant(wishes);
             }
         });
+        let width = files.response.rect.width();
+        if (width - self.settings.files_width).abs() > 0.5 {
+            self.settings.files_width = width;
+            self.files_moved = true;
+        }
+        // Kept once it is let go.
+        if self.files_moved && !ui.input(|i| i.pointer.any_down()) {
+            self.files_moved = false;
+            self.keep_settings();
+        }
         let tools = Frame::new().fill(look.panel).inner_margin(Margin::symmetric(6, 10));
         egui::Panel::left("tools").resizable(false).exact_size(TOOLS).frame(tools).show(ui, |ui| {
             let file = self.usable().map(Path::to_owned);
             self.editor.bar(ui, file.as_deref());
+            self.colours_button(ui);
         });
         let controls = egui::Panel::right("controls").resizable(false).exact_size(290.0).frame(panel);
         if self.editor.is_on() {
@@ -1931,6 +2139,15 @@ impl eframe::App for App {
             }
             Mode::Ai => {
                 controls.show(ui, |ui| self.ai.controls(ui));
+            }
+        }
+        if self.colours.open
+            && let Some(file) = self.with_colours()
+        {
+            let panel = Frame::new().fill(look.panel).inner_margin(Margin::symmetric(14, 14));
+            let changed = egui::Panel::right("colour editor").resizable(false).exact_size(250.0).frame(panel).show(ui, |ui| self.colours.show(ui, &file)).inner;
+            if changed {
+                self.reopen_everywhere(ui.ctx(), &file);
             }
         }
         egui::CentralPanel::default().frame(board).show(ui, |ui| {

@@ -53,6 +53,10 @@ pub struct Drawn {
     pub picture_dpi: Option<f64>,
     /// What it was made of. Where each one is only if that was asked for.
     pub parts: Option<Parts>,
+    /// It has registration marks, also if they are left out.
+    pub found_marks: bool,
+    /// The colours of its shapes.
+    pub colours: edit::Colours,
 }
 
 /// Everything that was painted on a page, the lowest first.
@@ -113,6 +117,8 @@ fn join(a: [usize; 4], b: [usize; 4]) -> [usize; 4] {
 pub fn draw_sheet(file: &Path, keep_rgb: bool, dpi: f64) -> Result<Drawn> {
     let edits = edit::of(file);
     let mut drawn = draw_page(&pdf::open(file)?, None, keep_rgb, dpi, &edits, false)?;
+    edit::found_marks(file, drawn.found_marks);
+    edit::found_colours(file, drawn.colours.clone());
     if edits.hidden.is_empty()
         && edits.holes.is_empty()
         && let Some(parts) = &drawn.parts
@@ -195,18 +201,30 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
             known_spaces: HashMap::new(),
             shades: Vec::new(),
             known_shades: HashMap::new(),
+            recolour: edits.recolour.clone(),
+            tally: HashMap::new(),
         };
         painter.find_pictures(&bytes, resources, 0);
         let (fill, line) = (Paint::new(rgb), Paint::new(rgb));
         let state = State { matrix, clip: None, fill, line, line_width: 1.0, text: TextState::default() };
         painter.run(&bytes, resources, state)?;
         let picture_dpi = painter.largest.map(|(_, dpi)| dpi);
-        Ok((Drawn { sheet: painter.sheet, shapes: painter.shapes, picture_dpi, parts: painter.parts }, painter.was_rgb))
+        let mut colours: Vec<([u8; 4], usize)> = painter.tally.into_iter().filter(|(_, count)| *count > 0).collect();
+        colours.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let colours = edit::Colours { all: colours, rgb: painter.sheet.rgb };
+        let drawn = Drawn { sheet: painter.sheet, shapes: painter.shapes, picture_dpi, parts: painter.parts, found_marks: false, colours };
+        Ok((drawn, painter.was_rgb))
     };
     let draw = |rgb: bool| rayon::in_place_scope(|meanwhile| draw_with(rgb, meanwhile));
     if keep_rgb {
         match draw(true) {
-            Ok((drawn, true)) => return Ok(drawn),
+            Ok((mut drawn, true)) => {
+                drawn.found_marks = !drawn.sheet.marks.is_empty();
+                if edits.no_marks {
+                    drawn.sheet.marks.clear();
+                }
+                return Ok(drawn);
+            }
             Err(why) if why != HAS_INKS => return Err(why),
             _ => {}
         }
@@ -214,6 +232,10 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
     let (mut drawn, _) = draw(false)?;
     if drawn.sheet.marks.is_empty() && dpi == DPI {
         crate::marks::set_apart(&mut drawn.sheet);
+    }
+    drawn.found_marks = !drawn.sheet.marks.is_empty();
+    if edits.no_marks {
+        drawn.sheet.marks.clear();
     }
     Ok(drawn)
 }
@@ -252,7 +274,7 @@ pub fn numbers(doc: &Document, object: &Object) -> Vec<f64> {
     list.iter().filter_map(|o| number(resolve(doc, o))).collect()
 }
 
-fn inherited<'a>(doc: &'a Document, page: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
+pub fn inherited<'a>(doc: &'a Document, page: &'a Dictionary, key: &[u8]) -> Option<&'a Object> {
     let mut node = page;
     for _ in 0..32 {
         if let Some(found) = get(doc, node, key) {
@@ -484,6 +506,10 @@ struct Painter<'a, 's> {
     known_spaces: HashMap<usize, Space>,
     shades: Vec<Shade>,
     known_shades: HashMap<(usize, [u64; 6]), usize>,
+    /// Colours that are changed into others.
+    recolour: Vec<([u8; 4], [u8; 4])>,
+    /// How many pixels each colour of a shape covers, as it was in the file.
+    tally: HashMap<[u8; 4], usize>,
 }
 
 /// How many pixels of pictures are unpacked ahead at most.
@@ -979,6 +1005,14 @@ impl<'a> Painter<'a, '_> {
         self.shapes |= !is_mark && !is_hole;
         let area = [left as usize, top as usize, right as usize, bottom as usize];
         let field = paint.shade.map(|at| self.shades[at].field(area));
+        let mut paint = paint;
+        if !is_mark && !is_hole && field.is_none() {
+            let covered = cover.data().iter().filter(|&&v| v > 127).count();
+            *self.tally.entry(paint.ink.map(|v| v.round().clamp(0.0, 255.0) as u8)).or_default() += covered;
+            if let Some(ink) = edit::recoloured(&self.recolour, paint.ink) {
+                paint.ink = ink;
+            }
+        }
 
         for row in 0..high {
             let at = (top as usize + row) * self.sheet.width + left as usize;
@@ -1390,17 +1424,26 @@ fn cubic(x: f64) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use lopdf::dictionary;
 
     /// A page of 100 by 80 points with these resources and this content.
     fn page_with(resources: Dictionary, content: &str, doc: &mut Document) {
+        page_of(resources, content, [100, 80], doc);
+    }
+
+    /// A page of this size, with nothing else.
+    pub fn page_with_size(doc: &mut Document, size: [i64; 2], content: &str) {
+        page_of(Dictionary::new(), content, size, doc);
+    }
+
+    fn page_of(resources: Dictionary, content: &str, [w, h]: [i64; 2], doc: &mut Document) {
         let content = doc.add_object(Stream::new(Dictionary::new(), content.as_bytes().to_vec()));
         let pages = doc.new_object_id();
         let page = doc.add_object(dictionary! {
             "Type" => "Page", "Parent" => pages, "Contents" => content,
-            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 80.into()],
+            "MediaBox" => vec![0.into(), 0.into(), w.into(), h.into()],
             "Resources" => resources,
         });
         let all = dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 };
@@ -1447,6 +1490,38 @@ mod tests {
         // Yellow mixed with half magenta on the left, black on half magenta on the right.
         assert_eq!(at(25, 60), [0, 128, 255, 0, 255]);
         assert_eq!(at(75, 60), [0, 128, 0, 255, 255]);
+    }
+
+    #[test]
+    fn a_colour_can_be_changed_into_another() {
+        let mut doc = Document::with_version("1.4");
+        // Yellow letters on a black box, the way a white one is sent to be seen.
+        page_with(Dictionary::new(), "0 0 0 1 k 10 10 80 60 re f 0 0 1 0 k 30 30 20 20 re f", &mut doc);
+        let drawn = draw_page(&doc, None, false, 72.0, &Edits::default(), false).unwrap();
+        let inks: Vec<[u8; 4]> = drawn.colours.all.iter().map(|(ink, _)| *ink).collect();
+        assert_eq!(inks, [[0, 0, 0, 255], [0, 0, 255, 0]]);
+        let edits = Edits { recolour: vec![([0, 0, 255, 0], [0, 0, 0, 0])], ..Edits::default() };
+        let drawn = draw_page(&doc, None, false, 72.0, &edits, false).unwrap();
+        assert_eq!(drawn.sheet.pixels[40 * 100 + 40], [0, 0, 0, 0, 255]);
+        assert_eq!(drawn.sheet.pixels[20 * 100 + 20], [0, 0, 0, 255, 255]);
+        // The list stays as the file has it.
+        assert_eq!(drawn.colours.all[1].0, [0, 0, 255, 0]);
+    }
+
+    #[test]
+    fn registration_marks_can_be_left_out() {
+        let mut doc = Document::with_version("1.4");
+        // A logo, and a small box in the rich black of the sheet template.
+        page_with(Dictionary::new(), "1 0 0 0 k 30 20 40 40 re f 0.6 0.6 0.6 1 k 2 2 8 8 re f", &mut doc);
+        let drawn = draw_page(&doc, None, false, 72.0, &Edits::default(), false).unwrap();
+        assert!(drawn.found_marks && !drawn.sheet.marks.is_empty());
+        let edits = Edits { no_marks: true, ..Edits::default() };
+        let drawn = draw_page(&doc, None, false, 72.0, &edits, false).unwrap();
+        assert!(drawn.found_marks && drawn.sheet.marks.is_empty());
+        // The logo stays, and nothing is left where the mark was.
+        let at = |x: usize, y: usize| drawn.sheet.pixels[y * drawn.sheet.width + x];
+        assert_eq!(at(50, 40)[0], 255);
+        assert_eq!(at(5, 75)[4], 0);
     }
 
     #[test]

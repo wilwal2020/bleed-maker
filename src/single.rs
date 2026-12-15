@@ -503,6 +503,15 @@ mod tests {
     }
 
     #[test]
+    fn no_bleed_at_all_can_be_chosen() {
+        let source = logo();
+        let size = source.own_size(true, 0.0, true);
+        let made = make(&source, &Choices { size, fix: Fix::nothing(0), trim: true }).unwrap();
+        let sheet = made.after.sheet();
+        assert_eq!((sheet.width, sheet.height, made.logo), (400, 200, [0, 0, 400, 200]));
+    }
+
+    #[test]
     fn the_empty_space_can_stay() {
         let source = logo();
         let size = Size { bleed: 5.0, ..source.own_size(false, 0.0, false) };

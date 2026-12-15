@@ -230,9 +230,15 @@ pub fn find_bad(sheet: &Sheet, logos: &Logos) -> Vec<Bad> {
         }
     }
     let judged = streaks.into_par_iter().map(|(logo, streaks)| {
-        let [close, far] = streaks.map(|streaks| judge::worst(&streaks));
+        let [close, far] = streaks.each_ref().map(|streaks| judge::worst(streaks));
         let (score, spot) = if far.0 > close.0 { far } else { close };
-        Bad { logo, score, spot, area: logos.area(logo) }
+        let all: Vec<([f32; 2], f32)> = streaks.into_iter().flatten().collect();
+        let mut spots = judge::worst_few(&all, 6);
+        // The worst one first, as it was found.
+        spots.retain(|s| (s[0] - spot[0]).hypot(s[1] - spot[1]) >= 1.0);
+        spots.insert(0, spot);
+        spots.truncate(6);
+        Bad { logo, score, spot, area: logos.area(logo), spots }
     });
     let mut bad: Vec<Bad> = judged.collect();
     bad.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.logo.cmp(&b.logo)));

@@ -285,27 +285,6 @@ pub fn backdrop_controls(ui: &mut Ui, behind: &mut Backdrop) {
     on.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, behind.solid, "Solid background colour"));
 }
 
-/// A small button on top of a picture, to go to where it came from.
-pub fn open_button(ui: &Ui, place: Rect, about: &str) -> Response {
-    let response = ui.interact(place, ui.scope_id().with("open"), Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, about));
-    let look = look(ui);
-    let bright = response.hovered() || response.has_focus();
-    let edge = Stroke::new(1.0, if bright { look.accent } else { look.edge });
-    ui.painter().rect(place, 2.0, look.header, edge, egui::StrokeKind::Inside);
-    // A box with an arrow out of its corner.
-    let ink = Stroke::new(2.0, if bright { look.accent } else { look.ink });
-    let grow = place.width() / 26.0;
-    let at = |x: f32, y: f32| place.center() + vec2(x, y) * grow;
-    let lines = [
-        vec![at(-0.5, -4.5), at(-5.0, -4.5), at(-5.0, 5.0), at(4.5, 5.0), at(4.5, 0.5)],
-        vec![at(2.0, -5.5), at(5.5, -5.5), at(5.5, -2.0)],
-        vec![at(5.5, -5.5), at(-0.5, 0.5)],
-    ];
-    ui.painter().extend(lines.map(|line| Shape::line(line, ink)));
-    response.on_hover_text(about).on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 /// A field with a big number, without a border until it is pointed at.
 pub fn big_number(ui: &mut Ui, field: egui::DragValue) -> Response {
     ui.scope(|ui| {

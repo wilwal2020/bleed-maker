@@ -197,6 +197,8 @@ pub struct Ask {
     pub see_through: bool,
     /// What the user wrote: the whole instruction for `Own`, else added at the end.
     pub extra: String,
+    /// The result is made as large as the original again.
+    pub keep_size: bool,
 }
 
 const KEEP: &str = "Keep the exact design: the same shapes, outlines, colours, composition and lettering. \
@@ -359,7 +361,7 @@ mod tests {
 
     #[test]
     fn requests_ask_for_what_was_chosen() {
-        let ask = Ask { task: Task::Background, size: Size::Two, text: String::new(), see_through: false, extra: String::new() };
+        let ask = Ask { task: Task::Background, size: Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
         let sent: Value = serde_json::from_str(&body(&ask, b"png", (5, 4))).unwrap();
         assert_eq!(sent["model"], MODEL);
         assert_eq!(sent["store"], false);

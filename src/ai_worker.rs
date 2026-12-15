@@ -265,6 +265,15 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
     let original = unless_it_breaks(|| pixels(file)).map_err(failed)?;
     let (w, h) = original.dimensions();
     let longest = w.max(h);
+    if ask.keep_size && ask.task == Task::Upscale {
+        return Err(failed("Upscale makes it larger. Choose 2K, 4K or 8K for it".into()));
+    }
+    // As large as the original: the next size up, made smaller at the end.
+    let size = match ask.keep_size {
+        true => gemini::Size::ALL.into_iter().find(|size| size.pixels() >= longest).unwrap_or(gemini::Size::Eight),
+        false => ask.size,
+    };
+    let ask = &Ask { size, ..ask.clone() };
     if ask.task == Task::Upscale && longest >= ask.size.pixels() {
         let size = ask.size.name();
         return Err(failed(format!("This image is already {w} × {h}, as large as {size}. Choose a larger size to upscale it")));
@@ -330,6 +339,10 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
     let (x, y, width, height) = gemini::unpadded(got.dimensions(), (pw, ph), (sw, sh), (left, top));
     let result = image::imageops::crop_imm(&got, x, y, width, height).to_image();
     drop(got);
+    let result = match ask.keep_size && result.dimensions() != (w, h) {
+        true => image::imageops::resize(&result, w, h, FilterType::Lanczos3),
+        false => result,
+    };
     let changed = changed(&original, &result);
     let target = new_name(file, ask.task);
     let bytes = png(&result).map_err(paid)?;
@@ -507,7 +520,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::One, text: String::new(), see_through: false, extra: String::new() };
+        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::One, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
         commands.send(Command::Run { file: file.clone(), ask, round: stop.round() }).unwrap();
         assert!(matches!(until_done(&events).pop(), Some(Event::Done(..))));
         let asked = google.asked.lock().unwrap();
@@ -539,7 +552,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Flat, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new() };
+        let ask = Ask { task: gemini::Task::Flat, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
         commands.send(Command::Run { file: file.clone(), ask, round: stop.round() }).unwrap();
         let Some(Event::Done(_, made)) = until_done(&events).pop() else { panic!("it failed") };
         // The vector is the result, with the picture it was traced from beside it.
@@ -580,7 +593,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new() };
+        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
         commands.send(Command::Run { file: file.clone(), ask, round: stop.round() }).unwrap();
         let seen = until_done(&events);
         assert!(seen.iter().any(|e| matches!(e, Event::Waiting(_, why, 2) if why.contains("503"))));
@@ -620,7 +633,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Background, size: gemini::Size::One, text: String::new(), see_through: false, extra: String::new() };
+        let ask = Ask { task: gemini::Task::Background, size: gemini::Size::One, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
         for _ in 0..2 {
             commands.send(Command::Run { file: file.clone(), ask: ask.clone(), round: stop.round() }).unwrap();
         }
@@ -642,7 +655,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Upscale, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new() };
+        let ask = Ask { task: gemini::Task::Upscale, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
         let round = stop.round();
         commands.send(Command::Run { file: file.clone(), ask: ask.clone(), round }).unwrap();
         commands.send(Command::Run { file: file.clone(), ask, round }).unwrap();

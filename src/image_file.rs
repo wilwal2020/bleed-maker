@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// Endings of the files that can be opened.
-pub const KINDS: [&str; 9] = ["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp", "svg"];
+pub const KINDS: [&str; 11] = ["png", "jpg", "jpeg", "bmp", "gif", "tif", "tiff", "webp", "svg", "heic", "heif"];
 
 pub fn is_image(file: &Path) -> bool {
     file.extension().is_some_and(|kind| KINDS.iter().any(|known| kind.eq_ignore_ascii_case(known)))
@@ -95,6 +95,14 @@ pub fn open_plain(file: &Path) -> Result<Opened, String> {
     let bytes = std::fs::read(file).map_err(|e| failed(e.to_string()))?;
     if is_svg(file) {
         return open_svg(file, &bytes);
+    }
+    if crate::heic::is_heic(file) {
+        let (pixels, dpi) = crate::heic::open(file)?;
+        let (w, h) = pixels.dimensions();
+        if u64::from(w) * u64::from(h) > MOST {
+            return Err(format!("This image is too large ({w} x {h} pixels)"));
+        }
+        return Ok(Opened { pixels, inks: false, opacity: None, dpi: real_dpi(dpi), profile: None });
     }
     let reader = || ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|e| failed(e.to_string()));
     let (w, h) = reader()?.into_dimensions().map_err(|e| failed(e.to_string()))?;

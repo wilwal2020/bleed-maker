@@ -47,6 +47,8 @@ use crate::{
 pub enum News {
     /// These are held over the window. Nothing in the list if the names aren't known yet.
     Over(Vec<PathBuf>),
+    /// Where they are held, in pixels on the screen.
+    At([i32; 2]),
     Left,
     /// They were let go, and are on their way.
     Fetching,
@@ -81,11 +83,13 @@ struct Target {
     ctx: egui::Context,
     /// Whether what is held over the window can be used.
     fits: Cell<bool>,
+    /// Where it was held last.
+    at: Cell<[i32; 2]>,
 }
 
 impl Target {
     fn new(news: Sender<News>, ctx: egui::Context) -> Self {
-        Self { news, ctx, fits: Cell::new(false) }
+        Self { news, ctx, fits: Cell::new(false), at: Cell::new([0, 0]) }
     }
 
     fn tell(&self, news: News) {
@@ -102,18 +106,22 @@ impl Target {
 }
 
 impl IDropTarget_Impl for Target_Impl {
-    fn DragEnter(&self, object: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+    fn DragEnter(&self, object: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
         let names = object.as_ref().and_then(names);
         self.fits.set(names.is_some());
         if let Some(names) = names {
             self.tell(News::Over(names));
+            self.tell(News::At([at.x, at.y]));
         }
         // SAFETY: Windows gives a place for the answer, with what is allowed in it.
         unsafe { *effect = self.effect(*effect) };
         Ok(())
     }
 
-    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+    fn DragOver(&self, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        if self.fits.get() && self.at.replace([at.x, at.y]) != [at.x, at.y] {
+            self.tell(News::At([at.x, at.y]));
+        }
         // SAFETY: the same.
         unsafe { *effect = self.effect(*effect) };
         Ok(())
@@ -124,7 +132,8 @@ impl IDropTarget_Impl for Target_Impl {
         Ok(())
     }
 
-    fn Drop(&self, object: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+    fn Drop(&self, object: Ref<IDataObject>, _: MODIFIERKEYS_FLAGS, at: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
+        self.tell(News::At([at.x, at.y]));
         // SAFETY: the same.
         let effect = unsafe {
             *effect = self.effect(*effect);
@@ -533,6 +542,8 @@ mod tests {
         assert_eq!(effect, DROPEFFECT_COPY);
         unsafe { target.Drop(object, none, at, &mut effect).unwrap() };
         let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+        // Where it is held is told first, and again where it is let go.
+        assert!(matches!(next(), News::At([0, 0])) && matches!(next(), News::At([0, 0])));
         assert!(matches!(next(), News::Left) && matches!(next(), News::Fetching));
         let News::Here(files) = next() else { panic!("no files") };
         (Some(names), files)

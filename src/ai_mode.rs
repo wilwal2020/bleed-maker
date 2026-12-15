@@ -116,6 +116,8 @@ impl Item {
 struct Prefs {
     task: Task,
     size: Size,
+    /// The result as large as the original, instead of `size`.
+    keep_size: bool,
     ask_each: bool,
     /// Most kroner to spend in a day.
     limit: f64,
@@ -135,6 +137,7 @@ impl Default for Prefs {
         Self {
             task: Task::Background,
             size: Size::Two,
+            keep_size: false,
             ask_each: true,
             limit: 20.0,
             day: String::new(),
@@ -160,7 +163,8 @@ impl Prefs {
             let number = || value.parse::<f64>().ok().filter(|v| v.is_finite() && *v >= 0.0);
             match key {
                 "task" => me.task = Task::from_key(value).unwrap_or(me.task),
-                "size" => me.size = Size::from_name(value).unwrap_or(me.size),
+                "size" if value == "original" => me.keep_size = true,
+                "size" => (me.size, me.keep_size) = (Size::from_name(value).unwrap_or(me.size), false),
                 "ask each" => me.ask_each = value != "no",
                 "daily limit" => me.limit = number().unwrap_or(me.limit),
                 "day" => me.day = value.into(),
@@ -180,7 +184,7 @@ impl Prefs {
         let yes_no = if self.ask_each { "yes" } else { "no" };
         let lines = [
             ("task", self.task.key().to_string()),
-            ("size", self.size.name().into()),
+            ("size", if self.keep_size { "original".into() } else { self.size.name().into() }),
             ("ask each", yes_no.into()),
             ("daily limit", self.limit.to_string()),
             ("day", self.day.clone()),
@@ -415,7 +419,7 @@ impl AiMode {
     fn ask(&self) -> Ask {
         let extra = if self.prefs.task == Task::Own { &self.prefs.own } else { &self.prefs.extra };
         let (task, size, text) = (self.prefs.task, self.prefs.size, self.text.trim().to_string());
-        Ask { task, size, text, see_through: false, extra: one_line(extra) }
+        Ask { task, size, text, see_through: false, extra: one_line(extra), keep_size: self.prefs.keep_size }
     }
 
     // ---------------------------------------------------------------- work
@@ -599,13 +603,14 @@ impl AiMode {
         if right.button("API key").on_hover_text("Change or forget the Google API key").clicked() {
             (self.guide_open, self.guide) = (true, Guide::default());
         }
-        let both = self.selected.as_ref().and_then(|s| self.pair_of(s)).is_some();
+        let made = self.selected.as_ref().is_some_and(|s| self.items.iter().any(|item| &item.path == s && item.of.is_some()));
+        let both = made && self.selected.as_ref().and_then(|s| self.pair_of(s)).is_some();
         let space = whole.max_rect();
         let place = Rect::from_center_size(space.center(), vec2(240.0, space.height()));
         let middle = &mut whole.new_child(UiBuilder::new().max_rect(place).layout(Layout::left_to_right(Align::Center)));
         let hint = format!("Shows the original for as long as you hold this. Or hold {} on the picture", self.before_key.name());
         let button = middle.add_enabled_ui(both, |ui| look::choice(ui, "Hold for before", self.before_held)).inner;
-        let button = button.on_hover_text(hint).on_disabled_hover_text("For when the AI has made something of this file");
+        let button = button.on_hover_text(hint).on_disabled_hover_text("For a new file the AI has made. Click it in the list");
         self.before_held = both && button.is_pointer_button_down_on();
         if matches!(self.before_key, Hold::Key(_)) {
             middle.label(RichText::new(self.before_key.name()).weak());
@@ -886,12 +891,17 @@ impl AiMode {
                     ui.label(RichText::new("Size of the result").small().weak());
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
+                        let about = "As many pixels as the file has. Google makes it at the next size up, and it is made smaller again";
+                        if look::choice(ui, "Original", self.prefs.keep_size).on_hover_text(about).clicked() {
+                            self.prefs.keep_size = true;
+                        }
                         for size in Size::ALL {
                             let cost = gemini::kroner(gemini::estimate(self.prefs.task, size) * rate);
                             let cm = f64::from(size.pixels()) / 300.0 * 2.54;
                             let about = format!("About {cost} each. {} px on the long side, {cm:.0} cm at 300 dpi", size.pixels());
-                            if look::choice(ui, size.name(), self.prefs.size == size).on_hover_text(about).clicked() {
-                                self.prefs.size = size;
+                            let chosen = self.prefs.size == size && !self.prefs.keep_size;
+                            if look::choice(ui, size.name(), chosen).on_hover_text(about).clicked() {
+                                (self.prefs.size, self.prefs.keep_size) = (size, false);
                             }
                         }
                     });
@@ -949,6 +959,22 @@ impl AiMode {
             line(ui, "Today", format!("{} of {}", gemini::kroner(self.prefs.today()), gemini::kroner(self.prefs.limit)), false);
             ui.add_space(4.0);
             let size = vec2(ui.available_width(), 34.0);
+            // What is on its way, also here beside the button.
+            for item in self.items.iter().filter(|item| item.busy()) {
+                let (text, _) = state_text(ui, item);
+                ui.add(Label::new(RichText::new(format!("{} · {text}", file_name(&item.path))).small().weak()).truncate());
+                let (bar, _) = ui.allocate_exact_size(vec2(size.x, 4.0), Sense::hover());
+                let part = match item.state {
+                    State::Sending(since) => (1.0 - (-1.8 * since.elapsed().as_secs_f32() / usual_time(item.size)).exp()).min(0.95),
+                    _ => 0.0,
+                };
+                let mut done = bar;
+                done.set_width(bar.width() * part);
+                ui.painter().rect_filled(bar, 2.0, look(ui).edge);
+                ui.painter().rect_filled(done, 2.0, look(ui).accent);
+                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                ui.add_space(4.0);
+            }
             if busy {
                 let sending = self.items.iter().filter(|item| item.busy()).count();
                 let text = format!("Stop ({sending} left)");
@@ -1017,7 +1043,8 @@ impl AiMode {
         };
         self.before_key = settings.before;
         let held = self.before_held || canvas.held(ui, settings.before);
-        let original = after.is_none() || held;
+        // The original when that is what was clicked, and the new one held to see the original.
+        let original = after.is_none() || held || self.items[me].of.is_none();
         let say = self.status(ui, me, before, after, original);
         status_line(ui, below, |ui| {
             for (text, colour) in say {

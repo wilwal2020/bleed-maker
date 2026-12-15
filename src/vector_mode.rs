@@ -353,7 +353,7 @@ impl VectorMode {
         });
         let files = files.collect();
         self.saving = true;
-        let _ = self.commands.send(Command::Save { files, saving: settings.saving.clone() });
+        let _ = self.commands.send(Command::Save { files, saving: settings.saving.for_mode(2) });
     }
 
     /// Takes the saved files off the list, and tells how many those were.
@@ -392,12 +392,15 @@ impl VectorMode {
             _ => None,
         });
         let saved = saved.or_else(|| self.closed.clone());
+        let this = self.selected.as_ref().is_some_and(|file| self.items.iter().any(|item| item.path == *file && item.status.can_save()));
         let footer = Footer {
             saving: self.saving,
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
             output: &mut settings.saving.vector,
             as_image: Some(&mut settings.saving.as_image),
+            apart: None,
             saved: saved.as_deref(),
+            this,
         };
         let room = (ui.available_height() - footer.height()).max(60.0);
         let (mut save_only, mut moved, mut background) = (None, None, false);
@@ -439,8 +442,12 @@ impl VectorMode {
             self.save(settings, |item| paths.contains(&item.path) && !matches!(item.status, Status::Unreadable(_)));
         } else if pressed.save {
             self.save(settings, |item| item.status.can_save());
+        } else if pressed.save_this
+            && let Some(file) = self.selected.clone()
+        {
+            self.save(settings, |item| item.path == file && item.status.can_save());
         }
-        Wishes { keep_settings: pressed.changed, paste, choose, moved, background }
+        Wishes { keep_settings: pressed.changed, paste, choose, moved, background, merge: None }
     }
 
     /// The colours and sizes of the image on screen.
@@ -613,11 +620,32 @@ fn on_screen(ink: [u8; 4]) -> Color32 {
     Color32::from_rgb(r, g, b)
 }
 
+/// The ink that looks like this on screen, or close to it.
+pub fn from_screen(rgb: [u8; 3]) -> [u8; 4] {
+    let want = rgb.map(f32::from);
+    let most = want.iter().copied().fold(0.0, f32::max);
+    let k = 255.0 - most;
+    let mut ink: [f32; 4] = [0.0, 0.0, 0.0, k];
+    if most > 0.0 {
+        for i in 0..3 {
+            ink[i] = (most - want[i]) / most * 255.0;
+        }
+    }
+    // The screen doesn't show inks as simply as that, so the colours are moved closer.
+    for _ in 0..40 {
+        let seen = screen(ink.map(|v| v.round().clamp(0.0, 255.0) as u8));
+        for i in 0..3 {
+            ink[i] = (ink[i] + (seen[i] - want[i]) * 0.5).clamp(0.0, 255.0);
+        }
+    }
+    ink.map(|v| v.round().clamp(0.0, 255.0) as u8)
+}
+
 fn percent(v: u8) -> u8 {
     (f32::from(v) / 2.55).round() as u8
 }
 
-fn in_words(ink: [u8; 4]) -> String {
+pub fn in_words(ink: [u8; 4]) -> String {
     let [c, m, y, k] = ink.map(percent);
     format!("C {c}  M {m}  Y {y}  K {k}")
 }
@@ -671,7 +699,23 @@ fn colour_row(ui: &mut Ui, swatch: &Swatch, all: &[Swatch], choices: &mut Choice
 }
 
 fn change_colour(ui: &mut Ui, swatch: &Swatch, all: &[Swatch], choices: &mut Choices) {
-    let mut ink = swatch.ink;
+    let mut ink = choices.inks.get(&swatch.main).copied().unwrap_or(swatch.ink);
+    // A colour square to pick from, and the usual ones.
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let mut rgb = on_screen(ink);
+        let picker = egui::color_picker::color_edit_button_srgba(ui, &mut rgb, egui::color_picker::Alpha::Opaque);
+        if picker.on_hover_text("Pick a colour").changed() {
+            ink = from_screen([rgb.r(), rgb.g(), rgb.b()]);
+        }
+        ui.add_space(6.0);
+        for (name, preset) in [("White", [0, 0, 0, 0]), ("Black", [0, 0, 0, 255])] {
+            if colour_button(ui, preset, 22.0, format!("Make it {}", name.to_lowercase())).on_hover_text(name).clicked() {
+                ink = preset;
+            }
+        }
+    });
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.spacing_mut().button_padding = vec2(6.0, 5.0);
@@ -711,7 +755,12 @@ fn change_colour(ui: &mut Ui, swatch: &Swatch, all: &[Swatch], choices: &mut Cho
 
 fn sizes(ui: &mut Ui, source: &Source, choices: &mut Choices) {
     let (w, h) = source.size;
+    let width = choices.width;
     millimetres(ui, "Width", &mut choices.width, 5.0..=Choices::widest(source), 0.5, true);
+    // The smallest detail grows with it, so that it looks the same at every size.
+    if choices.width != width && width > 0.0 {
+        choices.smallest *= choices.width / width;
+    }
     ui.horizontal(|ui| {
         ui.label("Height");
         ui.with_layout(Layout::right_to_left(egui::Align::Center), |ui| {
@@ -720,7 +769,8 @@ fn sizes(ui: &mut Ui, source: &Source, choices: &mut Choices) {
         });
     });
     ui.add_space(8.0);
-    millimetres(ui, "Smallest detail", &mut choices.smallest, 0.0..=5.0, 0.02, true)
+    let most = choices.smallest.max(5.0);
+    millimetres(ui, "Smallest detail", &mut choices.smallest, 0.0..=most, 0.02, true)
         .on_hover_text("Spots smaller than this are left out");
 }
 
@@ -739,6 +789,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         panic!("it never finished");
+    }
+
+    #[test]
+    fn a_picked_colour_becomes_an_ink_that_looks_like_it() {
+        assert_eq!(from_screen([255, 255, 255]), [0, 0, 0, 0]);
+        // Colours that can be printed. A screen shows some no ink can.
+        for rgb in [[250, 210, 40], [40, 90, 150], [200, 40, 50], [30, 30, 30]] {
+            let seen = screen(from_screen(rgb));
+            let off = (0..3).map(|i| (seen[i] - f32::from(rgb[i])).abs()).fold(0.0, f32::max);
+            assert!(off < 40.0, "{rgb:?} {seen:?}");
+        }
     }
 
     #[test]

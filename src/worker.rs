@@ -29,7 +29,7 @@ use crate::{
     thumb::Thumb,
     trace::{Shape, trace},
     twins::twins,
-    vector::shifted,
+    vector::{bounds, shifted},
     write::{self, Art},
 };
 
@@ -342,7 +342,9 @@ pub fn load(file: &Path, keep_rgb: bool) -> Result<Sheet, String> {
     if is_ours(file) {
         return Err("This file was made by this app. Use the original artwork instead".into());
     }
-    if image_file::is_image(file) { Ok(image_file::open(file)?.to_sheet(keep_rgb)) } else { read_sheet(file, keep_rgb) }
+    let mut sheet = if image_file::is_image(file) { image_file::open(file)?.to_sheet(keep_rgb) } else { read_sheet(file, keep_rgb)? };
+    crate::edit::keep_apart(&mut sheet, &crate::edit::of(file));
+    Ok(sheet)
 }
 
 /// The files made since the app was opened, and which artwork each belongs to.
@@ -367,12 +369,34 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
     let has_marks = !sheet.marks.is_empty();
     let mask = output.mask.then(|| mask.unwrap_or_else(|| Arc::new(trace(opened().preview.sheet()))));
     let size = (sheet.width, sheet.height);
+    let line_up = if has_marks || !saving.line_up.only_marked { saving.line_up } else { LineUp::NOTHING };
     let mut parts = Parts {
         original: output.original.then(|| Cow::Borrowed(opened().preview.sheet())),
         art: output.bleed.then_some(Art::Picture(sheet)),
         mask: mask.as_ref().map(|mask| (Cow::Borrowed(&mask[..]), size)),
-        line_up: if has_marks || !saving.line_up.only_marked { saving.line_up } else { LineUp::NOTHING },
+        line_up,
     };
+    // Each logo in a file of its own, without the marks of the sheet.
+    let pieces = if saving.apart { pieces_of(sheet) } else { Vec::new() };
+    if pieces.len() > 1 {
+        let mut new = Vec::new();
+        for (number, area) in pieces.into_iter().enumerate() {
+            let cropped = output.bleed.then(|| without_marks(cut_sheet(sheet, area), sheet, area));
+            let mask = mask.as_ref().map(|mask| {
+                let near = |shape: &&Shape| bounds(std::iter::once(*shape)).is_some_and(|b| overlap(b, area));
+                (Cow::Owned(mask.iter().filter(near).cloned().collect::<Vec<_>>()), size)
+            });
+            let parts = Parts {
+                original: output.original.then(|| Cow::Borrowed(opened().preview.sheet())),
+                art: cropped.as_ref().map(Art::Picture),
+                mask,
+                line_up: LineUp::NOTHING,
+            };
+            let parts = Parts { art: parts.art, ..parts.cropped(area, output) };
+            save_files(&file, &format!(" logo {}", number + 1), saving, output, made, parts, &mut new)?;
+        }
+        return Ok(new);
+    }
     let cropped;
     if output.trim
         && let Some(area) = visible_area(sheet)
@@ -386,6 +410,104 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
     let mut new = Vec::new();
     save_files(&file, "", saving, output, made, parts, &mut new)?;
     Ok(new)
+}
+
+/// Where the logos on a sheet are, apart from each other and from the marks, in the
+/// order they are read: rows from the top, and from the left in each row.
+pub fn pieces_of(sheet: &Sheet) -> Vec<[usize; 4]> {
+    const CELL: usize = 8;
+    let (w, h) = (sheet.width, sheet.height);
+    let (wide, high) = (w.div_ceil(CELL), h.div_ceil(CELL));
+    let marks: std::collections::HashSet<usize> = sheet.marks.iter().map(|&(at, _)| at).collect();
+    let with_marks: std::collections::HashSet<usize> = marks.iter().map(|at| at / w / CELL * wide + at % w / CELL).collect();
+    // Squares with something in them. Those with a mark only count for what isn't the mark.
+    let full: Vec<bool> = (0..wide * high)
+        .into_par_iter()
+        .map(|cell| {
+            let (cx, cy) = (cell % wide * CELL, cell / wide * CELL);
+            let marked = with_marks.contains(&cell);
+            (cy..(cy + CELL).min(h)).any(|y| {
+                (cx..(cx + CELL).min(w)).any(|x| sheet.pixels[y * w + x][4] > 0 && !(marked && marks.contains(&(y * w + x))))
+            })
+        })
+        .collect();
+    let mut seen = vec![false; wide * high];
+    let mut found: Vec<([usize; 4], usize)> = Vec::new();
+    for start in 0..full.len() {
+        if !full[start] || seen[start] {
+            continue;
+        }
+        seen[start] = true;
+        let (mut todo, mut area, mut count) = (vec![start], [usize::MAX, usize::MAX, 0, 0], 0);
+        while let Some(at) = todo.pop() {
+            let (x, y) = (at % wide, at / wide);
+            area = [area[0].min(x), area[1].min(y), area[2].max(x + 1), area[3].max(y + 1)];
+            count += 1;
+            for ny in y.saturating_sub(1)..(y + 2).min(high) {
+                for nx in x.saturating_sub(1)..(x + 2).min(wide) {
+                    let near = ny * wide + nx;
+                    if full[near] && !seen[near] {
+                        seen[near] = true;
+                        todo.push(near);
+                    }
+                }
+            }
+        }
+        found.push((area, count));
+    }
+    // Specks go with the logo they are closest to.
+    let largest = found.iter().map(|(_, count)| *count).max().unwrap_or(0);
+    let (mut big, small): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, count)| *count * 50 >= largest);
+    for (speck, _) in small {
+        let gap = |a: &[usize; 4]| {
+            let dx = a[0].saturating_sub(speck[2]).max(speck[0].saturating_sub(a[2]));
+            let dy = a[1].saturating_sub(speck[3]).max(speck[1].saturating_sub(a[3]));
+            dx.max(dy)
+        };
+        if let Some((closest, _)) = big.iter_mut().min_by_key(|(area, _)| gap(area)) {
+            *closest = crate::single::around_both(*closest, speck);
+        }
+    }
+    let mut areas: Vec<[usize; 4]> = big
+        .into_iter()
+        .map(|([l, t, r, b], _)| [l * CELL, t * CELL, (r * CELL).min(w), (b * CELL).min(h)])
+        .collect();
+    // Tight around what is there.
+    for area in &mut areas {
+        let part = cut_sheet(sheet, *area);
+        if let Some([l, t, r, b]) = visible_area(&part) {
+            *area = [area[0] + l, area[1] + t, area[0] + r, area[1] + b];
+        }
+    }
+    // A logo is on the row of another if their middles are within the height of the smaller.
+    areas.sort_by_key(|a| (a[1] + a[3]) / 2);
+    let mut rows: Vec<Vec<[usize; 4]>> = Vec::new();
+    for area in areas {
+        let middle = (area[1] + area[3]) / 2;
+        match rows.last_mut().filter(|row| row.iter().any(|o| (o[1]..o[3]).contains(&middle))) {
+            Some(row) => row.push(area),
+            None => rows.push(vec![area]),
+        }
+    }
+    rows.into_iter().flat_map(|mut row| {
+        row.sort_by_key(|a| a[0]);
+        row
+    }).collect()
+}
+
+fn overlap(a: [usize; 4], b: [usize; 4]) -> bool {
+    a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+}
+
+/// A part of a sheet without the marks that are painted on it.
+fn without_marks(mut part: Sheet, sheet: &Sheet, [left, top, right, bottom]: [usize; 4]) -> Sheet {
+    for (&(at, _), under) in sheet.marks.iter().zip(&sheet.under_marks) {
+        let (x, y) = (at % sheet.width, at / sheet.width);
+        if (left..right).contains(&x) && (top..bottom).contains(&y) {
+            part.pixels[(y - top) * part.width + x - left] = *under;
+        }
+    }
+    part
 }
 
 /// What can be saved of one artwork. All of the same size, unless they get their own
@@ -495,6 +617,27 @@ pub fn is_ours(file: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_logo_on_a_sheet_is_found_on_its_own() {
+        let mut sheet = Sheet::new(400, 300);
+        let mut fill = |[l, t, r, b]: [usize; 4]| {
+            for y in t..b {
+                for x in l..r {
+                    sheet.pixels[y * 400 + x] = [0, 0, 0, 255, 255];
+                }
+            }
+        };
+        // Two on the top row, the right one a little lower, with a dot over the left one.
+        fill([20, 40, 120, 100]);
+        fill([60, 22, 64, 26]);
+        fill([200, 50, 380, 110]);
+        fill([30, 200, 100, 280]);
+        // A mark in the corner doesn't count.
+        fill([2, 2, 8, 8]);
+        sheet.marks = (0..6).flat_map(|y| (0..6).map(move |x| ((2 + y) * 400 + 2 + x, [0, 0, 0, 255, 255]))).collect();
+        assert_eq!(pieces_of(&sheet), [[20, 22, 120, 100], [200, 50, 380, 110], [30, 200, 100, 280]]);
+    }
 
     #[test]
     fn saving_never_replaces_other_peoples_files() {

@@ -9,21 +9,21 @@ use eframe::egui::{
 };
 
 use crate::{
-    App, Item, Held, PICK_A_COLOUR, SIDE, SOLID_IS_ON, Shown, Tool, WHOLE_SHEET, auto_button, before_button,
+    App, Item, Held, PICK_A_COLOUR, SOLID_IS_ON, Shown, Tool, WHOLE_SHEET, auto_button, before_button,
     bleed::Fix,
-    card::Card,
+    card::{Alone, Card, Way},
     fix_controls, fix_for,
     look::{self, bold, look, number},
     outline::Solid,
-    parts::{Canvas, Progress, Status, View, file_name},
-    settings::{AutoFix, BadBar, Settings},
+    parts::{Canvas, Checkers, Progress, Spot, Status, View, file_name},
+    settings::{AutoFix, Backdrop, BadBar, Settings},
     sheet::DPI,
     stamp,
     worker::{Command, Side},
 };
 
 /// What the rest of the window needs at least.
-const OTHERS: f32 = SIDE + 608.0;
+const OTHERS: f32 = 608.0;
 /// Height of the buttons for a logo that cover the bottom of the sheet, in points.
 const BUTTONS: f32 = 165.0;
 /// How far the list scrolls for what is one line elsewhere: for a notch of the mouse
@@ -32,6 +32,8 @@ const FAST: f32 = 3.5;
 const FAST_TOUCHPAD: f32 = 1.5;
 /// How much of the sheet to show around a bad spot, in pixels.
 const AROUND_SPOT: f32 = 320.0;
+/// Room between close-ups.
+const GAP: f32 = 6.0;
 /// How much of a picture stays free at least when its sliders are on top of it.
 const FREE: f32 = 70.0;
 /// The button in the corner of a picture, and how far it is from the edges.
@@ -63,11 +65,16 @@ impl App {
         let mut files: Vec<usize> = (0..self.items.len()).filter(|&at| self.items[at].loaded).collect();
         files.sort_by_key(|&at| Reverse(self.items[at].batch));
         let mut order = Vec::new();
-        for clear in [true, false] {
-            for &at in &files {
-                let cards = self.items[at].cards.iter().flatten().enumerate();
-                let fits = |card: &Card| card.is_listed(self.less_clear) && card.is_clear() == clear;
-                order.extend(cards.filter(|(_, card)| fits(card)).map(|(card, _)| (at, card)));
+        // The files that were added last come first, with their less clear ones.
+        let mut batches: Vec<u64> = files.iter().map(|&at| self.items[at].batch).collect();
+        batches.dedup();
+        for batch in batches {
+            for clear in [true, false] {
+                for &at in files.iter().filter(|&&at| self.items[at].batch == batch) {
+                    let cards = self.items[at].cards.iter().flatten().enumerate();
+                    let fits = |card: &Card| card.is_listed(self.less_clear) && card.is_clear() == clear;
+                    order.extend(cards.filter(|(_, card)| fits(card)).map(|(card, _)| (at, card)));
+                }
             }
         }
         order
@@ -96,7 +103,7 @@ impl App {
         if !self.settings.bad.shown {
             return;
         }
-        let widest = (ui.ctx().content_rect().width() - OTHERS).max(BadBar::NARROWEST);
+        let widest = (ui.ctx().content_rect().width() - OTHERS - self.settings.files_width).max(BadBar::NARROWEST);
         let panel = egui::Panel::right("bad bleed")
             .resizable(true)
             .default_size(self.settings.bad.width)
@@ -227,6 +234,18 @@ impl App {
         if !text.is_empty() {
             ui.add(Label::new(RichText::new(text).weak().small()).wrap());
         }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(RichText::new("Close-ups").weak());
+            for (count, text) in [(0, "None"), (3, "3"), (5, "5")] {
+                let about = "How many of the worst spots of each logo are shown up close, beside it";
+                if ui.selectable_label(self.settings.bad.close_ups == count, text).on_hover_text(about).clicked() {
+                    self.settings.bad.close_ups = count;
+                    self.keep_settings();
+                }
+            }
+        });
     }
 
     fn keys_for_a_logo(&self) -> String {
@@ -258,8 +277,6 @@ impl App {
                 }
             }
         }
-        let is_clear = |&&(at, card): &&(usize, usize)| self.items[at].cards.as_ref().is_some_and(|cards| cards[card].is_clear());
-        let clear = order.iter().filter(is_clear).count();
         let mut pressed = None;
         let was_over = std::mem::take(&mut self.over_card);
         let fast = if self.notched { FAST } else { FAST_TOUCHPAD };
@@ -274,13 +291,38 @@ impl App {
         let list = area.auto_shrink([false, false]).show(ui, |ui| {
             *ui.visuals_mut() = visuals;
             ui.set_max_width(width);
-            // The clear ones of every file first, then the rest.
-            for (is_clear, part) in [(true, &order[..clear]), (false, &order[clear..])] {
-                if !is_clear && !self.unclear_button(ui) {
-                    break;
+            // Of the files that were added together, the clear ones first, then the rest.
+            let mut batches: Vec<u64> = Vec::new();
+            for &(at, _) in &order {
+                if !batches.contains(&self.items[at].batch) {
+                    batches.push(self.items[at].batch);
+                }
+            }
+            let mut sections = Vec::new();
+            for &batch in &batches {
+                let of_batch = |is_clear: bool| -> Vec<(usize, usize)> {
+                    let is = |&&(at, card): &&(usize, usize)| {
+                        self.items[at].batch == batch && self.items[at].cards.as_ref().is_some_and(|cards| cards[card].is_clear() == is_clear)
+                    };
+                    order.iter().filter(is).copied().collect()
+                };
+                sections.push((batch, true, of_batch(true)));
+                sections.push((batch, false, of_batch(false)));
+            }
+            // A batch whose clear ones are all hidden still has its button.
+            let mut older: Vec<u64> = (0..self.items.len()).filter(|&at| self.items[at].loaded).map(|at| self.items[at].batch).collect();
+            older.sort_by_key(|batch| Reverse(*batch));
+            older.dedup();
+            for batch in older.into_iter().filter(|batch| !batches.contains(batch)) {
+                sections.push((batch, false, Vec::new()));
+            }
+            sections.sort_by_key(|(batch, is_clear, _)| (Reverse(*batch), !*is_clear));
+            for (batch, is_clear, part) in sections {
+                if !is_clear && !self.unclear_button(ui, batch) {
+                    continue;
                 }
                 let mut file = None;
-                for &(at, card) in part {
+                for &(at, card) in &part {
                     if file.replace(at) != Some(at) {
                         ui.add_space(4.0);
                         let path = &self.items[at].path;
@@ -347,8 +389,9 @@ impl App {
     }
 
     /// The button between the clear ones and the rest. Gives whether to show those.
-    fn unclear_button(&mut self, ui: &mut Ui) -> bool {
-        let cards = self.cards().filter(|card| !card.hidden && !card.is_clear());
+    fn unclear_button(&mut self, ui: &mut Ui, batch: u64) -> bool {
+        let of_batch = self.items.iter().filter(|item| item.batch == batch && item.loaded);
+        let cards = of_batch.flat_map(|item| item.cards.iter().flatten()).filter(|card| !card.hidden && !card.is_clear());
         let unclear: usize = cards.map(|card| card.suspects.len()).sum();
         if unclear == 0 {
             return false;
@@ -360,7 +403,8 @@ impl App {
             (false, n) => format!("Show {n} less clear ones"),
         };
         ui.add_space(4.0);
-        if ui.button(text).on_hover_text("Logos with a few small spots that may well be fine").clicked() {
+        let button = ui.push_id(batch, |ui| ui.button(text)).inner;
+        if button.on_hover_text("Logos with a few small spots that may well be fine").clicked() {
             self.less_clear = !self.less_clear;
             ui.ctx().request_repaint();
         }
@@ -384,7 +428,19 @@ impl App {
         let mut pressed = None;
 
         let width = ui.available_width();
-        let canvas = Canvas::sized(ui, vec2(width, (width * card.shape()).max(150.0)));
+        // Close-ups of the worst spots on the left, if they are wanted.
+        let close_ups = card.suspect_of(logo).map_or(0, |suspect| suspect.bad.spots.len()).min(self.settings.bad.close_ups);
+        let side = self.settings.bad.close_up.min(width * 0.45);
+        let room = if close_ups > 0 { width - side - GAP } else { width };
+        let column = close_ups as f32 * (side + GAP) - GAP;
+        let (canvas, column) = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = GAP;
+                let height = (room * card.shape()).max(150.0).max(column);
+                let column = (close_ups > 0).then(|| ui.allocate_exact_size(vec2(side, height), Sense::hover()).0);
+                (Canvas::sized(ui, vec2(room, height)), column)
+            })
+            .inner;
         let wheel = match &self.card {
             Some((file, of, tool)) if file == path && *of == id => Some(*tool),
             _ => None,
@@ -400,9 +456,14 @@ impl App {
             let last = sliders.min(canvas.space.bottom()) - CORNER[0] - 2.0 * CORNER[1];
             corners = view.top().min(last).max(corners);
         }
-        let on_picture = (sliders < canvas.space.bottom())
-            .then(|| Rect::from_min_size(pos2(canvas.space.left(), sliders), vec2(width, card.below)));
+        // The buttons and sliders go across the whole card, below the close-ups too.
+        let left = column.map_or(canvas.space.left(), |column| column.left());
+        let lowest = column.map_or(canvas.space.bottom(), |column| column.bottom().max(canvas.space.bottom()));
+        let on_picture = (sliders < lowest).then(|| Rect::from_min_size(pos2(left, sliders), vec2(width, card.below)));
         card.near = ui.clip_rect().expand(1.5 * ui.clip_rect().height()).intersects(canvas.space);
+        // What the big picture shows, for the small ones.
+        let mut main_spot = None;
+        let mut keep_settings = false;
         #[cfg(test)]
         card.place.replace(canvas.space);
         if ui.is_rect_visible(canvas.space) {
@@ -419,6 +480,7 @@ impl App {
             let wants_original = picking || over && canvas.held(ui, self.settings.original);
             let current = card.has_picture(if wants_original { original } else { wanted });
             let way = if wants_original && current { Some(original) } else { card.drawn };
+            let drawn_way = way;
             let shown = card.pictures.iter_mut().find(|shown| shown.logo() == logo && way.is_some_and(|way| shown.is(way)));
             let is_empty = shown.is_none();
             if let Some(shown) = shown {
@@ -444,6 +506,7 @@ impl App {
                 card.close = shown.is_too_small(spot.zoom);
                 shown.used = card.seen;
                 shown.draw(ui, canvas.space, spot);
+                main_spot = Some(spot);
             }
             let [chosen, pointed_at] = look::on_backdrop(ui, self.settings.backdrop);
             // Only if it takes a while, so that it doesn't flicker with a slider.
@@ -464,10 +527,46 @@ impl App {
                 self.focus = (!focused).then(|| (path.clone(), id));
                 (self.focus_ready, self.card) = (true, None);
             }
-            let corner = pos2(canvas.space.right() - CORNER[1] - CORNER[0], corners + CORNER[1]);
-            let corner = Rect::from_min_size(corner, Vec2::splat(CORNER[0]));
-            if look::open_button(ui, corner, "Show it on its sheet").clicked() {
+            // A small picture of the whole logo, that shows it on its sheet.
+            let size = self.settings.bad.whole.min(canvas.space.width() / 2.0);
+            let corner = pos2(canvas.space.right() - CORNER[1] - size, corners + CORNER[1]);
+            let mini = Rect::from_min_size(corner, Vec2::splat(size));
+            let response = ui.interact(mini, ui.scope_id().with("whole logo"), Sense::click());
+            self.checkers.fill(ui, mini);
+            let scale = ui.ctx().pixels_per_point();
+            if let Some(shown) = picture_of(card, logo, drawn_way) {
+                let zoom = (mini.size() * scale / shown.size).min_elem() * 0.9;
+                let whole = Spot { centre: mini.center(), middle: shown.size / 2.0, zoom };
+                shown.draw(ui, mini, whole);
+                // The part that the big picture shows.
+                if let Some(main) = main_spot.filter(|_| card.view.zoom.is_some()) {
+                    let half = canvas.space.size() * scale / main.zoom / 2.0;
+                    let part = Rect::from_min_max(whole.in_window(main.middle - half, scale), whole.in_window(main.middle + half, scale));
+                    ui.painter().with_clip_rect(mini).rect_stroke(part, 0.0, Stroke::new(1.5, chosen), StrokeKind::Inside);
+                }
+            }
+            let edge = if response.hovered() { Stroke::new(2.0, chosen) } else { Stroke::new(1.0, look(ui).edge) };
+            ui.painter().rect_stroke(mini, 0.0, edge, StrokeKind::Inside);
+            let about = "Click to show it on its sheet. Drag its lower left corner to change its size";
+            if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(about).clicked() {
                 pressed = Some(Pressed::ShowOnSheet);
+            }
+            let grip = Rect::from_center_size(mini.left_bottom(), Vec2::splat(14.0));
+            let grip = ui.interact(grip, ui.scope_id().with("whole logo size"), Sense::drag()).on_hover_cursor(CursorIcon::ResizeNeSw);
+            if grip.dragged() {
+                let moved = grip.drag_delta();
+                let (least, most) = (*BadBar::WHOLE.start(), *BadBar::WHOLE.end());
+                self.settings.bad.whole = (self.settings.bad.whole + (moved.y - moved.x) / 2.0).clamp(least, most);
+            }
+            keep_settings |= grip.drag_stopped();
+            if let Some(column) = column {
+                let backdrop = self.settings.backdrop;
+                let (clicked, resized) = show_close_ups(ui, card, logo, drawn_way, column, &mut self.settings.bad, backdrop, &mut self.checkers);
+                keep_settings |= resized;
+                if let Some(view) = clicked {
+                    let zoom = canvas.space.width() * ui.ctx().pixels_per_point() / AROUND_SPOT;
+                    card.view = View { zoom: Some(zoom), middle: view };
+                }
             }
             // The same keys as on the sheet.
             let keys_work = (over || wheel.is_some() && !self.on_bar) && !self.saving;
@@ -511,7 +610,7 @@ impl App {
             self.notches += canvas.notches(ui);
             tool.turn(&mut new, &mut self.notches);
         }
-        let place = Rect::from_min_size(pos2(canvas.space.left(), sliders), vec2(width, f32::INFINITY));
+        let place = Rect::from_min_size(pos2(left, sliders), vec2(width, f32::INFINITY));
         let outer = ui;
         // Whether Auto fix has its settings ready, or has used them, in the corner of the picture.
         let ready = card.answer(logo, self.wanted).flatten().is_some_and(|fix| fix != Fix::nothing(logo));
@@ -600,6 +699,9 @@ impl App {
             ui.ctx().request_repaint();
         }
         canvas.show_cursor(if picking { CursorIcon::Crosshair } else { CursorIcon::Grab });
+        if keep_settings {
+            self.keep_settings();
+        }
         pressed
     }
 
@@ -643,4 +745,63 @@ impl Item {
     fn is_unknown(&self) -> bool {
         !self.loaded && self.before.is_none() && !matches!(self.status, Status::Unreadable(_))
     }
+}
+
+/// The picture of a logo that is shown in this way, if it is there.
+fn picture_of(card: &mut Card, logo: usize, way: Option<Way>) -> Option<&mut Alone> {
+    card.pictures.iter_mut().find(|shown| shown.logo() == logo && way.is_some_and(|way| shown.is(way)))
+}
+
+/// Close-ups of the worst spots of a logo, side by side. Gives the spot of the one that
+/// was clicked, to show it in the big picture, and whether their size was changed.
+#[allow(clippy::too_many_arguments)]
+fn show_close_ups(
+    ui: &mut Ui,
+    card: &mut Card,
+    logo: usize,
+    way: Option<Way>,
+    column: Rect,
+    bar: &mut BadBar,
+    backdrop: Backdrop,
+    checkers: &mut Checkers,
+) -> (Option<Vec2>, bool) {
+    let spots = card.suspect_of(logo).map(|suspect| suspect.bad.spots.clone()).unwrap_or_default();
+    let count = bar.close_ups.min(spots.len());
+    let Some((_, corner)) = card.looks_at.filter(|(of, _)| *of == logo) else { return (None, false) };
+    let side = column.width();
+    let scale = ui.ctx().pixels_per_point();
+    // About a third of what Zoom to streak shows.
+    let zoom = side * scale / (AROUND_SPOT / 3.0);
+    let (mut clicked, mut grown, mut resized, mut too_small) = (None, 0.0, false, false);
+    for (n, spot) in spots.iter().take(count).enumerate() {
+        let place = Rect::from_min_size(column.min + vec2(0.0, n as f32 * (side + GAP)), Vec2::splat(side));
+        if !ui.is_rect_visible(place) {
+            continue;
+        }
+        checkers.fill(ui, place);
+        let middle = Vec2::from(*spot) - corner;
+        if let Some(shown) = picture_of(card, logo, way) {
+            too_small |= shown.is_too_small(zoom);
+            shown.draw(ui, place, Spot { centre: place.center(), middle, zoom });
+        }
+        let response = ui.interact(place, ui.scope_id().with(("close-up", n)), Sense::click());
+        let edge = if response.hovered() { look::on_backdrop(ui, backdrop)[0] } else { look(ui).edge };
+        ui.painter().rect_stroke(place, 0.0, Stroke::new(1.0, edge), StrokeKind::Inside);
+        let about = "One of the worst spots. Click to see it in the big picture. Drag its lower right corner to change the size of all of them";
+        if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(about).clicked() {
+            clicked = Some(middle);
+        }
+        let grip = Rect::from_center_size(place.right_bottom(), Vec2::splat(14.0));
+        let grip = ui.interact(grip, ui.scope_id().with(("close-up size", n)), Sense::drag()).on_hover_cursor(CursorIcon::ResizeNwSe);
+        if grip.dragged() {
+            grown = (grip.drag_delta().x + grip.drag_delta().y) / 2.0;
+        }
+        resized |= grip.drag_stopped();
+    }
+    if grown != 0.0 {
+        let (least, most) = (*BadBar::CLOSE_UP.start(), *BadBar::CLOSE_UP.end());
+        bar.close_up = (bar.close_up + grown).clamp(least, most);
+    }
+    card.close |= too_small;
+    (clicked, resized)
 }

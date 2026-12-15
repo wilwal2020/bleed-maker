@@ -22,7 +22,7 @@ use crate::{
     fix_controls,
     image_file::{is_image, is_pdf},
     look::{self, bold, choices as choose_one, look, slide, tick},
-    parts::{
+    parts::{MERGE_HEIGHT, merge_box, picked_several, 
         scroll_controls,
         ListOptions, Wishes, put_last,
         Canvas, Checkers, Clearing, Footer, Picked, Progress, Row, Spot, Status, View, WHOLE_SHEET, add_buttons,
@@ -76,6 +76,8 @@ struct Slot {
     back: bool,
     /// The fix that was found automatically, and the one before it.
     found: Option<(Fix, Fix)>,
+    /// Whether it keeps the size the logo has in its file.
+    original: bool,
     /// The colour that most of the edge has, once that was asked for.
     outline: Option<[u8; 3]>,
 }
@@ -90,7 +92,7 @@ const KEEP_OTHER: usize = 12_000_000;
 
 impl Slot {
     fn new(number: u64, size: Size, fix: Fix) -> Self {
-        Self { number, size, made: None, other: None, failed: None, fix, back: false, found: None, outline: None }
+        Self { number, size, made: None, other: None, failed: None, fix, back: false, found: None, outline: None, original: false }
     }
 
     fn choices(&self, trim: bool) -> Choices {
@@ -198,7 +200,14 @@ pub struct SingleMode {
     /// Where the lines are that divide the picture, as a part of its width.
     lines: Vec<f32>,
     clock: u64,
+    /// How the sizes of a file were before a change, for Ctrl+Z: the latest last.
+    history: Vec<(PathBuf, Vec<Kept>)>,
+    known: std::collections::BTreeMap<PathBuf, Vec<Kept>>,
 }
+
+/// What Ctrl+Z brings back of a size: its number, size, fix and whether it is as large
+/// as in its file.
+type Kept = (u64, Size, Fix, bool);
 
 impl SingleMode {
     pub fn new(ctx: &egui::Context) -> Self {
@@ -226,11 +235,55 @@ impl SingleMode {
             view: WHOLE_SHEET,
             lines: Vec::new(),
             clock: 0,
+            history: Vec::new(),
+            known: std::collections::BTreeMap::new(),
         }
     }
 
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
+    }
+
+    /// Remembers how the sizes were, if they were changed since the last look.
+    pub fn note_changes(&mut self) {
+        for item in self.items.iter().filter(|item| !item.slots.is_empty()) {
+            let now: Vec<Kept> = item.slots.iter().map(|slot| (slot.number, slot.size, slot.fix, slot.original)).collect();
+            let known = self.known.entry(item.path.clone()).or_insert_with(|| now.clone());
+            if *known != now {
+                let before = std::mem::replace(known, now);
+                self.history.push((item.path.clone(), before));
+            }
+        }
+        self.known.retain(|path, _| self.items.iter().any(|item| item.path == *path && !item.slots.is_empty()));
+        if self.history.len() > 200 {
+            self.history.drain(..50);
+        }
+    }
+
+    /// Goes back to how the sizes of a file were before the last change.
+    pub fn undo(&mut self) {
+        while let Some((path, kept)) = self.history.pop() {
+            let Some(at) = self.items.iter().position(|item| item.path == path && !item.slots.is_empty()) else { continue };
+            let item = &mut self.items[at];
+            let mut slots = Vec::new();
+            for &(number, size, fix, original) in &kept {
+                let mut slot = match item.slots.iter().position(|slot| slot.number == number) {
+                    Some(at) => item.slots.remove(at),
+                    None => Slot::new(number, size, fix),
+                };
+                (slot.size, slot.fix, slot.original) = (size, fix, original);
+                slots.push(slot);
+            }
+            item.slots = slots;
+            self.known.insert(path.clone(), kept);
+            if self.picked.is_some_and(|picked| !self.items[at].slots.iter().any(|slot| slot.number == picked)) {
+                self.picked = self.items[at].slots.first().map(|slot| slot.number);
+            }
+            if self.selected.as_ref() != Some(&path) {
+                self.select(path);
+            }
+            return;
+        }
     }
 
     pub fn selected(&self) -> Option<&Path> {
@@ -390,6 +443,9 @@ impl SingleMode {
                         }
                         Some(fix) => {
                             (slot.found, slot.fix) = (Some((fix, slot.fix)), fix);
+                            if self.every_size.unwrap_or(settings.every_size) {
+                                same_for_every_size(&mut item.slots, number);
+                            }
                             if settings.saving.single.bleed {
                                 item.status.save_again();
                             }
@@ -504,7 +560,7 @@ impl SingleMode {
         });
         let files = files.collect();
         self.saving = true;
-        let _ = self.commands.send(Command::Save { files, saving: settings.saving.clone() });
+        let _ = self.commands.send(Command::Save { files, saving: settings.saving.for_mode(1) });
     }
 
     /// Takes the saved files off the list, and tells how many those were.
@@ -540,14 +596,18 @@ impl SingleMode {
             _ => None,
         });
         let saved = saved.or_else(|| self.closed.clone());
+        let this = self.place().is_some_and(|at| self.items[at].status.can_save());
         let footer = Footer {
             saving: self.saving,
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
             output: &mut settings.saving.single,
             as_image: None,
+            apart: None,
             saved: saved.as_deref(),
+            this,
         };
-        let room = (ui.available_height() - footer.height()).max(60.0);
+        let merging = picked_several(ui, Mode::Single, &self.marked);
+        let room = (ui.available_height() - footer.height() - if merging { MERGE_HEIGHT } else { 0.0 }).max(60.0);
         let (mut save_only, mut moved, mut background) = (None, None, false);
         let rows = self.items.iter().map(|item| Row {
             path: &item.path,
@@ -579,6 +639,10 @@ impl SingleMode {
             Some(Picked::Send(..)) | None => {}
         }
         let trim = footer.output.trim;
+        let (mut merge, mut merge_changed) = (None, false);
+        if picked_several(ui, Mode::Single, &self.marked) && merge_box(ui, self.marked.len(), (&mut settings.merge_gap, &mut settings.merge_way), self.saving, &mut merge_changed) {
+            merge = Some(self.marked.clone());
+        }
         let pressed = footer.show(ui);
         if settings.saving.single.trim != trim {
             self.view = WHOLE_SHEET;
@@ -590,8 +654,13 @@ impl SingleMode {
             self.save(settings, |item| paths.contains(&item.path) && !item.is_broken());
         } else if pressed.save {
             self.save(settings, |item| item.status.can_save());
+        } else if pressed.save_this
+            && let Some(at) = self.place()
+        {
+            let file = self.items[at].path.clone();
+            self.save(settings, |item| item.path == file && item.status.can_save());
         }
-        Wishes { keep_settings: pressed.changed, paste, choose, moved, background }
+        Wishes { keep_settings: pressed.changed || merge_changed, paste, choose, moved, background, merge }
     }
 
     /// The sizes of the logo on screen. Gives true when the settings should be kept.
@@ -975,14 +1044,13 @@ impl SingleMode {
             Some(held) if self.held.is_none() => (self.held, slot.back) = (Some(held), true),
             _ => {}
         }
-        if slot.fix != before {
-            // Each size keeps its own logo.
-            let fix = slot.fix;
-            if every && sizes > 1 {
-                for other in item.slots.iter_mut().filter(|other| other.number != picked) {
-                    other.fix = Fix { logo: other.fix.logo, ..fix };
-                }
-            }
+        let changed = slot.fix != before;
+        // While it is ticked, every size has the settings of this one, also those it had
+        // before it was ticked.
+        if every && sizes > 1 {
+            same_for_every_size(&mut item.slots, picked);
+        }
+        if changed {
             if settings.saving.single.bleed {
                 item.status.save_again();
             }
@@ -1103,7 +1171,11 @@ fn size_controls(ui: &mut Ui, name: &str, can_go: bool, slot: &mut Slot, source:
             }
         });
     });
+    if slot.original {
+        *size = source.own_size(size.tall, size.bleed, trim);
+    }
     let both = source.both_sides(*size);
+    let original = &mut slot.original;
     line(ui, &mut |ui| {
         let (least, most) = source.sizes(size.tall, trim);
         let field = DragValue::new(&mut size.cm)
@@ -1112,7 +1184,7 @@ fn size_controls(ui: &mut Ui, name: &str, can_go: bool, slot: &mut Slot, source:
             .fixed_decimals(1)
             .update_while_editing(false)
             .suffix(" cm");
-        let field = ui.add_sized([92.0, 28.0], field);
+        let field = ui.add_enabled_ui(!*original, |ui| ui.add_sized([92.0, 28.0], field)).inner;
         field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, format!("{name} in cm")));
         field.on_hover_text(format!("Click to type, or drag. At most {} cm for this logo", short(most)));
         ui.add_space(4.0);
@@ -1124,6 +1196,11 @@ fn size_controls(ui: &mut Ui, name: &str, can_go: bool, slot: &mut Slot, source:
             }
         }
     });
+    let about = "Makes it as large as the logo is in its file";
+    tick(ui, original, "Keep original size").on_hover_text(about);
+    if *original {
+        *size = source.own_size(size.tall, size.bleed, trim);
+    }
     let [wide, high] = source.both_sides(*size).map(short);
     ui.label(RichText::new(format!("{wide} × {high} cm, without the bleed")).weak());
     if size.cm >= source.sizes(size.tall, trim).1 {
@@ -1134,7 +1211,7 @@ fn size_controls(ui: &mut Ui, name: &str, can_go: bool, slot: &mut Slot, source:
         ui.label("Bleed");
         ui.add_space(4.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let range = 0.1..=WIDEST;
+            let range = 0.0..=WIDEST;
             let field = DragValue::new(&mut size.bleed).range(range.clone()).speed(0.02).fixed_decimals(1);
             let field = ui.add_sized([74.0, 28.0], field.update_while_editing(false).suffix(" mm"));
             field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, format!("{name} bleed")));
@@ -1151,6 +1228,20 @@ fn size_controls(ui: &mut Ui, name: &str, can_go: bool, slot: &mut Slot, source:
         ui.add(Label::new(RichText::new(why).color(warning_colour(ui))).wrap());
     }
     (remove, slot.size != before)
+}
+
+/// Gives every size the settings of this one. Each keeps its own logo.
+fn same_for_every_size(slots: &mut [Slot], from: u64) {
+    let Some(source) = slots.iter().find(|slot| slot.number == from) else { return };
+    let (fix, found) = (source.fix, source.found);
+    for other in slots.iter_mut().filter(|other| other.number != from) {
+        let logo = other.fix.logo;
+        let mine = |fix: Fix| Fix { logo, ..fix };
+        if other.fix != mine(fix) {
+            other.fix = mine(fix);
+            other.found = found.map(|(new, old)| (mine(new), mine(old)));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1171,6 +1262,54 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         panic!("it never finished");
+    }
+
+    #[test]
+    fn an_edit_reaches_every_size() {
+        let file = std::env::temp_dir().join(format!("bleed-maker-edit-sizes-{}.png", std::process::id()));
+        let picture = image::RgbaImage::from_fn(500, 600, |x, y| {
+            let inside = (100..400).contains(&x) && (100..500).contains(&y);
+            image::Rgba(if inside { [20, 60, 200, 255] } else { [0; 4] })
+        });
+        picture.save(&file).unwrap();
+        let ctx = Context::default();
+        let settings = Settings::default();
+        let mut mode = SingleMode::new(&ctx);
+        mode.add(vec![file.clone()]);
+        finish(&mut mode, &settings);
+        let size = Size { tall: true, cm: 6.0, bleed: 4.0 };
+        mode.items[0].slots.push(Slot::new(99, size, Fix::nothing(0)));
+        finish(&mut mode, &settings);
+        let shapes = |mode: &SingleMode| -> Vec<(usize, usize)> {
+            mode.items[0].slots.iter().map(|slot| slot.made.as_ref().unwrap().made.after.size()).collect()
+        };
+        let before = shapes(&mode);
+        // The bottom half is deleted, so both get less tall.
+        let outline = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 0.5], [0.0, 0.5]];
+        crate::edit::set(&file, crate::edit::Edits { erased: vec![crate::edit::Erase { outline, outside: true }], ..Default::default() });
+        mode.reopen(&ctx, &file, &settings);
+        finish(&mut mode, &settings);
+        let after = shapes(&mode);
+        crate::edit::set(&file, crate::edit::Edits::default());
+        std::fs::remove_file(&file).unwrap();
+        // Half as tall a logo becomes wider at the same height.
+        assert!(after.iter().zip(&before).all(|(a, b)| a.0 > b.0), "{before:?} {after:?}");
+
+        // A change can be undone, also when it went to every size, and so can a new size.
+        mode.note_changes();
+        let first = |mode: &SingleMode| (mode.items[0].slots.len(), mode.items[0].slots[0].fix, mode.items[0].slots[1].fix);
+        let was = first(&mode);
+        mode.items[0].slots[0].fix.clean = 3;
+        let number = mode.items[0].slots[0].number;
+        same_for_every_size(&mut mode.items[0].slots, number);
+        assert_eq!(mode.items[0].slots[1].fix.clean, 3);
+        mode.note_changes();
+        mode.items[0].slots.push(Slot::new(100, size, Fix::nothing(0)));
+        mode.note_changes();
+        mode.undo();
+        assert_eq!(mode.items[0].slots.len(), 2);
+        mode.undo();
+        assert_eq!(first(&mode), was);
     }
 
     #[test]

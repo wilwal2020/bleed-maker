@@ -22,11 +22,18 @@ pub struct Edits {
     pub cut: Cut,
     /// Parts that were selected and deleted, or all but them, the first first.
     pub erased: Vec<Erase>,
+    /// The registration marks are left out.
+    pub no_marks: bool,
+    /// Outlines of what gets no bleed, like a registration mark. From 0 to 1 across and
+    /// down the picture.
+    pub no_bleed: Vec<Vec<[f32; 2]>>,
+    /// Colours of shapes that are changed into others: from and to.
+    pub recolour: Vec<([u8; 4], [u8; 4])>,
 }
 
 impl Edits {
     pub fn is_empty(&self) -> bool {
-        self.hidden.is_empty() && self.holes.is_empty() && self.cut.points.is_empty() && self.erased.is_empty()
+        self.hidden.is_empty() && self.holes.is_empty() && self.cut.points.is_empty() && self.erased.is_empty() && !self.no_marks && self.no_bleed.is_empty() && self.recolour.is_empty()
     }
 }
 
@@ -36,6 +43,23 @@ pub struct Erase {
     /// From 0 to 1 across and down the picture.
     pub outline: Vec<[f32; 2]>,
     pub outside: bool,
+}
+
+/// Keeps what is inside the outlines of `no_bleed` apart, the way registration marks
+/// are, so that it gets no bleed and the bleed of the rest goes under it.
+pub fn keep_apart(sheet: &mut crate::sheet::Sheet, edits: &Edits) {
+    if edits.no_bleed.is_empty() {
+        return;
+    }
+    let outlines: Vec<Erase> = edits.no_bleed.iter().map(|outline| Erase { outline: outline.clone(), outside: false }).collect();
+    let Some(inside) = erased(sheet.width, sheet.height, &outlines) else { return };
+    // Those painted on go first, so that they are only taken once.
+    crate::bleed::lift_marks(sheet);
+    for (at, inside) in inside.into_iter().enumerate() {
+        if inside && sheet.pixels[at][4] > 0 {
+            sheet.marks.push((at, std::mem::replace(&mut sheet.pixels[at], [0; 5])));
+        }
+    }
 }
 
 /// Which pixels these delete, if any. Part of a pixel counts by its middle.
@@ -86,15 +110,19 @@ pub struct Cut {
     pub smooth: f32,
     /// How far in the edge fades, in pixels.
     pub feather: f32,
+    /// How much of the outside of the artwork is taken off, in pixels: what was left of
+    /// the background around it.
+    pub shave: f32,
 }
 
 pub const MOST_REPAIR: usize = 12;
 pub const MOST_SMOOTH: f32 = 10.0;
 pub const MOST_FEATHER: f32 = 20.0;
+pub const MOST_SHAVE: f32 = 8.0;
 
 impl Default for Cut {
     fn default() -> Self {
-        Self { points: Vec::new(), tolerance: 12.0, everywhere: false, repair: 2, smooth: 0.0, feather: 0.0 }
+        Self { points: Vec::new(), tolerance: 12.0, everywhere: false, repair: 2, smooth: 0.0, feather: 0.0, shave: 0.0 }
     }
 }
 
@@ -142,6 +170,46 @@ pub fn take_background(file: &Path, away: bool) -> bool {
         }
     }
     set(file, edits)
+}
+
+/// The colours of shapes in each file, the most used first, with how many pixels each
+/// covers, and whether they are red, green and blue.
+#[derive(Clone, Debug, Default)]
+pub struct Colours {
+    pub all: Vec<([u8; 4], usize)>,
+    pub rgb: bool,
+}
+
+static COLOURS: Mutex<BTreeMap<PathBuf, Colours>> = Mutex::new(BTreeMap::new());
+
+pub fn found_colours(file: &Path, colours: Colours) {
+    COLOURS.lock().unwrap_or_else(|broken| broken.into_inner()).insert(file.to_owned(), colours);
+}
+
+pub fn colours_of(file: &Path) -> Option<Colours> {
+    COLOURS.lock().unwrap_or_else(|broken| broken.into_inner()).get(file).filter(|found| !found.all.is_empty()).cloned()
+}
+
+/// The colour a shape gets instead of this one, if it was changed.
+pub fn recoloured(all: &[([u8; 4], [u8; 4])], ink: [f32; 4]) -> Option<[f32; 4]> {
+    let close = |from: &[u8; 4]| from.iter().zip(ink).all(|(&a, b)| (f32::from(a) - b).abs() <= 1.5);
+    all.iter().find(|(from, _)| close(from)).map(|(_, to)| to.map(f32::from))
+}
+
+/// The files that have registration marks, as far as they were opened.
+static MARKS: Mutex<BTreeMap<PathBuf, bool>> = Mutex::new(BTreeMap::new());
+
+pub fn found_marks(file: &Path, found: bool) {
+    MARKS.lock().unwrap_or_else(|broken| broken.into_inner()).insert(file.to_owned(), found);
+}
+
+pub fn has_marks(file: &Path) -> bool {
+    MARKS.lock().unwrap_or_else(|broken| broken.into_inner()).get(file).copied().unwrap_or(false)
+}
+
+/// Leaves the marks out, or brings them back. Gives true if that changes anything.
+pub fn take_marks(file: &Path, away: bool) -> bool {
+    set(file, Edits { no_marks: away, ..of(file) })
 }
 
 /// Gives true if that changes anything.
@@ -310,6 +378,45 @@ pub fn cut(wide: usize, colours: &mut [Colour], opacity: &mut [u8], seen: impl F
     opacity.par_iter_mut().zip(stays).for_each(|(opacity, stays)| {
         *opacity = ((u32::from(*opacity) * u32::from(stays) + 127) / 255) as u8;
     });
+    shave(wide, opacity, pixels(cut.shave));
+}
+
+/// Takes this many pixels off the outside of the artwork, all round. What is less than
+/// half there counts as outside, so faint pixels at the edge go first.
+fn shave(wide: usize, opacity: &mut [u8], much: f32) {
+    let steps = much.round() as usize;
+    if steps == 0 || wide == 0 {
+        return;
+    }
+    let high = opacity.len() / wide;
+    let near = |at: usize| {
+        let (x, y) = (at % wide, at / wide);
+        let xs = x.saturating_sub(1)..(x + 2).min(wide);
+        (y.saturating_sub(1)..(y + 2).min(high)).flat_map(move |y| xs.clone().map(move |x| y * wide + x))
+    };
+    let mut out: Vec<bool> = opacity.par_iter().map(|&v| v < 128).collect();
+    let mut last: Vec<usize> = (0..opacity.len()).into_par_iter().filter(|&at| !out[at] && near(at).any(|n| out[n])).collect();
+    for step in 0..steps {
+        // Every other step goes straight across only, so that it shrinks about as much as
+        // a circle would.
+        let straight = step % 2 == 1;
+        let mut next = Vec::new();
+        for &at in &last {
+            if out[at] {
+                continue;
+            }
+            out[at] = true;
+            opacity[at] = 0;
+            for n in near(at) {
+                let across = n % wide == at % wide || n / wide == at / wide;
+                if !out[n] && (!straight || across) {
+                    next.push(n);
+                }
+            }
+        }
+        last = next;
+    }
+    opacity.par_iter_mut().zip(&out).filter(|(_, out)| **out).for_each(|(v, _)| *v = 0);
 }
 
 /// Which pixels belong to the background: the number of the click it goes with, or zero.
@@ -473,9 +580,40 @@ mod tests {
         assert!((0..new.len()).all(|at| left[at] == 0 || new[at][2] >= 199));
         let (_, left) = try_it(&Cut { feather: 8.0, ..corner.clone() });
         assert!((0.8..0.97).contains(&(full(&left) / whole)), "{}", full(&left) / whole);
+        // Removing the fringe takes 3 pixels off the outside, and the hole in the middle is
+        // left as it is.
+        let (_, left) = try_it(&Cut { shave: 3.0, ..corner.clone() });
+        let smaller = std::f32::consts::PI * 77.0 * 77.0;
+        assert!((full(&left) / smaller - 1.0).abs() < 0.02, "{} {smaller}", full(&left));
+        assert_eq!(left[100 * 200 + 100], 255);
         // A click is found again.
         let found = |x: usize| click_at(200, &colours, &opacity, seen, &corner, 100 * 200 + x);
         assert_eq!([found(5), found(50), found(100)], [Some(0), None, None]);
+    }
+
+    #[test]
+    fn an_area_can_be_kept_without_bleed() {
+        use crate::{bleed::add_bleed, logos::Logos, sheet::Sheet};
+        let mut sheet = Sheet::new(200, 100);
+        for y in 30..70 {
+            for x in 20..60 {
+                sheet.pixels[y * 200 + x] = [255, 0, 0, 0, 255];
+            }
+            for x in 140..150 {
+                sheet.pixels[y * 200 + x] = [0, 0, 0, 255, 255];
+            }
+        }
+        let edits = Edits { no_bleed: vec![vec![[0.6, 0.2], [0.9, 0.2], [0.9, 0.8], [0.6, 0.8]]], ..Edits::default() };
+        keep_apart(&mut sheet, &edits);
+        assert_eq!(sheet.marks.len(), 400);
+        let logos = Logos::find(&sheet);
+        add_bleed(&mut sheet, 6.0, &logos, &[]);
+        let at = |x: usize, y: usize| sheet.pixels[y * 200 + x];
+        // The logo gets bleed, the area doesn't, and is still there.
+        assert_eq!(at(63, 50)[4], 255);
+        assert_eq!(at(145, 50), [0, 0, 0, 255, 255]);
+        assert_eq!(at(153, 50)[4], 0);
+        assert_eq!(at(137, 50)[4], 0);
     }
 
     #[test]

@@ -18,7 +18,7 @@ use eframe::egui::{
 
 use crate::{
     bleed::paint_marks,
-    edit::{self, Cut, Edits, Erase, MOST_FEATHER, MOST_REPAIR, MOST_SMOOTH},
+    edit::{self, Cut, Edits, Erase, MOST_FEATHER, MOST_REPAIR, MOST_SHAVE, MOST_SMOOTH},
     image_file,
     look::{bold, look, number, slide, tick},
     parts::{Canvas, Checkers, Spot, View, WHOLE_SHEET, file_name, primary, scroll_controls, status_line, view_buttons, warning_colour},
@@ -266,8 +266,10 @@ pub struct Editor {
     /// The file that is worked on, and how it should become.
     file: Option<PathBuf>,
     draft: Edits,
+    /// What the file had when the draft was taken from it, to notice a change from outside.
+    known: Edits,
     /// What was left out and clicked before, to go back to.
-    before: Vec<(LeftOut, Vec<[f32; 2]>, Vec<Erase>)>,
+    before: Vec<(LeftOut, Vec<[f32; 2]>, Vec<Erase>, Vec<Vec<[f32; 2]>>)>,
     /// Files that are to be changed as soon as nothing is being saved.
     pending: BTreeMap<PathBuf, Edits>,
     asked: Option<(PathBuf, Edits, bool, bool)>,
@@ -278,6 +280,13 @@ pub struct Editor {
     outline: Vec<[f32; 2]>,
     /// Whether that is finished.
     closed: bool,
+    /// What was selected before, while Shift was held for another one.
+    more: Vec<Vec<[f32; 2]>>,
+    /// Where the logos on the picture are, from 0 to 1, to select one with a click.
+    logos: Option<(usize, Vec<[f32; 4]>)>,
+    /// A handle of what is selected is being dragged: which one, the outline before, and
+    /// where it was taken.
+    handle: Option<(Handle, Vec<[f32; 2]>, [f32; 2])>,
     /// A rectangle or line is being drawn.
     drawing: bool,
     /// Make a file of what is selected.
@@ -305,12 +314,16 @@ impl Editor {
             draft: Edits::default(),
             before: Vec::new(),
             pending: BTreeMap::new(),
+            known: Edits::default(),
             asked: None,
             open: None,
             parts: None,
             view: WHOLE_SHEET,
             outline: Vec::new(),
             closed: false,
+            more: Vec::new(),
+            logos: None,
+            handle: None,
             drawing: false,
             separate: false,
             separating: 0,
@@ -336,6 +349,7 @@ impl Editor {
                 Some(file) => self.pending.get(file).cloned().unwrap_or_else(|| edit::of(file)),
                 None => Edits::default(),
             };
+            self.known = file.map(edit::of).unwrap_or_default();
             (self.open, self.parts, self.asked, self.view) = (None, None, None, WHOLE_SHEET);
             self.before.clear();
             self.let_go();
@@ -344,6 +358,16 @@ impl Editor {
             }
         } else if done || self.separate {
             self.keep_draft();
+        }
+        // Changed elsewhere, such as with the button on the sheet: that is what is worked on now.
+        if let Some(file) = &self.file
+            && !self.pending.contains_key(file)
+        {
+            let now = edit::of(file);
+            if now != self.known {
+                (self.draft, self.known) = (now.clone(), now);
+                self.before.clear();
+            }
         }
         self.take_news();
         if let Some(file) = &self.file {
@@ -365,13 +389,15 @@ impl Editor {
         if std::mem::take(&mut self.separate)
             && let Some(file) = self.file.clone()
         {
-            let outline = std::mem::take(&mut self.outline);
+            let outlines = self.selected();
             self.let_go();
-            self.separating += 1;
+            self.separating += outlines.len();
             let (tell, ctx) = (self.tell.clone(), self.ctx.clone());
             thread::spawn(move || {
-                let _ = tell.send(News::Separated(unless_it_breaks(|| pieces::separate(&file, &outline))));
-                ctx.request_repaint();
+                for outline in outlines {
+                    let _ = tell.send(News::Separated(unless_it_breaks(|| pieces::separate(&file, &outline))));
+                    ctx.request_repaint();
+                }
             });
         }
         changed
@@ -381,6 +407,7 @@ impl Editor {
         if let Some(file) = &self.file {
             let new = tidy(&self.draft);
             if new != edit::of(file) {
+                self.known = new.clone();
                 self.pending.insert(file.clone(), new);
             } else {
                 self.pending.remove(file);
@@ -419,28 +446,150 @@ impl Editor {
         }
     }
 
-    /// Deletes what is selected, or all that isn't.
+    /// Everything that is selected: what was selected before with Shift, and the last one.
+    fn selected(&self) -> Vec<Vec<[f32; 2]>> {
+        let last = (!self.outline.is_empty()).then(|| self.outline.clone());
+        self.more.iter().cloned().chain(last).collect()
+    }
+
+    /// Deletes what is selected, or all that isn't. Outside of more than one isn't clear,
+    /// so then it is only for what is inside.
     fn erase(&mut self, outside: bool) {
-        if self.closed {
+        if self.closed && !(outside && !self.more.is_empty()) {
             self.remember();
-            self.draft.erased.push(Erase { outline: std::mem::take(&mut self.outline), outside });
+            let all = self.selected();
+            self.draft.erased.extend(all.into_iter().map(|outline| Erase { outline, outside }));
             self.let_go();
         }
     }
 
     /// Forgets what is selected.
+    /// What is selected gets no bleed.
+    fn no_bleed(&mut self) {
+        if self.closed {
+            self.remember();
+            let all = self.selected();
+            self.draft.no_bleed.extend(all);
+            self.let_go();
+        }
+    }
+
     fn let_go(&mut self) {
+        self.more.clear();
+        self.start_again();
+    }
+
+    /// Starts a new selection. What was selected stays, with Shift.
+    fn start_again(&mut self) {
         self.outline.clear();
-        (self.closed, self.drawing) = (false, false);
+        (self.closed, self.drawing, self.handle) = (false, false, None);
+    }
+
+    /// Before another selection: keeps the one there is if Shift is held.
+    fn next_selection(&mut self, adding: bool) {
+        if adding && self.closed {
+            self.more.push(std::mem::take(&mut self.outline));
+            self.start_again();
+        } else if adding {
+            self.start_again();
+        } else {
+            self.let_go();
+        }
+    }
+
+    /// Selects the logo at this place on the picture, if there is one, with a little room
+    /// around it. Gives false if there is none.
+    fn pick_logo(&mut self, place: [f32; 2], preview: &Arc<Preview>) -> bool {
+        let sheet = preview.sheet();
+        let key = Arc::as_ptr(preview) as usize;
+        if self.logos.as_ref().is_none_or(|(of, _)| *of != key) {
+            let (w, h) = (sheet.width as f32, sheet.height as f32);
+            let all = crate::worker::pieces_of(sheet).into_iter().map(|[a, b, c, d]| [a as f32 / w, b as f32 / h, c as f32 / w, d as f32 / h]);
+            self.logos = Some((key, all.collect()));
+        }
+        let Some((_, logos)) = &self.logos else { return false };
+        let [x, y] = place;
+        let Some(&[a, b, c, d]) = logos.iter().find(|[a, b, c, d]| x >= *a && x <= *c && y >= *b && y <= *d) else { return false };
+        // A few pixels of room, as wide across as down.
+        let room = 6.0 / sheet.width.max(sheet.height) as f32;
+        let (rx, ry) = (room * sheet.width.max(sheet.height) as f32 / sheet.width as f32, room * sheet.width.max(sheet.height) as f32 / sheet.height as f32);
+        let [a, b, c, d] = [(a - rx).max(0.0), (b - ry).max(0.0), (c + rx).min(1.0), (d + ry).min(1.0)];
+        self.outline = vec![[a, b], [c, b], [c, d], [a, d]];
+        (self.closed, self.drawing) = (true, false);
+        true
+    }
+
+    /// The handles of what is selected, and where each is on the sheet.
+    fn handles(&self) -> Vec<(Handle, [f32; 2])> {
+        if !self.closed || self.outline.is_empty() {
+            return Vec::new();
+        }
+        let [left, top, right, bottom] = outline_box(&self.outline);
+        let (mid_x, mid_y) = ((left + right) / 2.0, (top + bottom) / 2.0);
+        let mut all = Vec::new();
+        // The corners of a shape with few of them can be moved one by one.
+        if self.kind == Kind::Corners && self.outline.len() <= 40 {
+            all.extend(self.outline.iter().enumerate().map(|(at, &place)| (Handle::Corner(at), place)));
+        }
+        for (sx, x) in [(-1, left), (0, mid_x), (1, right)] {
+            for (sy, y) in [(-1, top), (0, mid_y), (1, bottom)] {
+                if (sx, sy) != (0, 0) {
+                    all.push((Handle::Side(sx, sy), [x, y]));
+                }
+            }
+        }
+        all
+    }
+
+    /// Drags a handle of what is selected. Gives true if a handle is used.
+    fn drag_handle(&mut self, place: [f32; 2], pressed: bool, down: bool, here: bool, far: &dyn Fn([f32; 2], [f32; 2]) -> f32) -> bool {
+        if pressed && here {
+            let found = self.handles().into_iter().filter(|&(_, at)| far(at, place) < 8.0).min_by(|a, b| far(a.1, place).total_cmp(&far(b.1, place)));
+            if let Some((handle, _)) = found {
+                self.handle = Some((handle, self.outline.clone(), place));
+                return true;
+            }
+        }
+        let Some((handle, before, from)) = self.handle.clone() else { return false };
+        let moved = [place[0] - from[0], place[1] - from[1]];
+        self.outline = match handle {
+            Handle::Corner(at) => {
+                let mut outline = before.clone();
+                if let Some(corner) = outline.get_mut(at) {
+                    *corner = [corner[0] + moved[0], corner[1] + moved[1]];
+                }
+                outline
+            }
+            Handle::Side(sx, sy) => {
+                // Stretched from the other side, which stays where it is.
+                let [left, top, right, bottom] = outline_box(&before);
+                let stretch = |v: f32, low: f32, high: f32, side: i8, by: f32| {
+                    let (new_low, new_high) = match side {
+                        -1 => (low + by, high),
+                        1 => (low, high + by),
+                        _ => return v,
+                    };
+                    if high > low { new_low + (v - low) / (high - low) * (new_high - new_low) } else { v }
+                };
+                before.iter().map(|&[x, y]| [stretch(x, left, right, sx, moved[0]), stretch(y, top, bottom, sy, moved[1])]).collect()
+            }
+        };
+        if !down {
+            self.handle = None;
+            let kept = on_sheet_only(&self.outline);
+            if kept.len() > 2 { self.outline = kept } else { self.outline = before }
+        }
+        true
     }
 
     fn remember(&mut self) {
-        self.before.push((left_out(&self.draft), self.draft.cut.points.clone(), self.draft.erased.clone()));
+        self.before.push((left_out(&self.draft), self.draft.cut.points.clone(), self.draft.erased.clone(), self.draft.no_bleed.clone()));
     }
 
     fn undo(&mut self) {
-        if let Some(((hidden, holes), points, erased)) = self.before.pop() {
+        if let Some(((hidden, holes), points, erased, no_bleed)) = self.before.pop() {
             (self.draft.hidden, self.draft.holes, self.draft.cut.points, self.draft.erased) = (hidden, holes, points, erased);
+            self.draft.no_bleed = no_bleed;
         }
     }
 
@@ -534,19 +683,39 @@ impl Editor {
                         _ => "Click corner by corner around a part of the image. Click the first corner, double-click or press Enter to finish.",
                     });
                     ui.add_space(8.0);
+                    text(ui, "Click a logo to select it. Hold Shift to select more than one.");
+                    ui.add_space(8.0);
                     let on = self.closed && self.separating == 0;
-                    if wide_button(ui, on, "Separate image") {
+                    let count = self.more.len() + 1;
+                    let name = if count > 1 && self.closed { format!("Separate all {count}") } else { "Separate image".into() };
+                    if wide_button(ui, on, &name) {
                         self.separate = true;
                     }
                     ui.add_space(4.0);
                     ui.columns(2, |halves| {
                         for (half, (text, outside)) in halves.iter_mut().zip([("Delete outside", true), ("Delete inside", false)]) {
                             let button = Button::new(text).min_size(vec2(half.available_width(), 30.0));
-                            if half.add_enabled(self.closed, button).clicked() {
+                            if half.add_enabled(self.closed && !(outside && count > 1), button).clicked() {
                                 self.erase(outside);
                             }
                         }
                     });
+                    let about = "What is selected gets no bleed, like an alignment mark. The bleed of the logos around it goes under it";
+                    let button = Button::new("No bleed here").min_size(vec2(ui.available_width(), 30.0));
+                    if ui.add_enabled(self.closed, button).on_hover_text(about).clicked() {
+                        self.no_bleed();
+                    }
+                    if !self.draft.no_bleed.is_empty() {
+                        let count = self.draft.no_bleed.len();
+                        let text = if count == 1 { "1 area without bleed".to_string() } else { format!("{count} areas without bleed") };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(text).weak());
+                            if ui.small_button("Bring bleed back").clicked() {
+                                self.remember();
+                                self.draft.no_bleed.clear();
+                            }
+                        });
+                    }
                     if ui.add_enabled(!self.outline.is_empty(), Button::new("Clear selection")).clicked() {
                         self.let_go();
                     }
@@ -604,6 +773,7 @@ impl Editor {
             if ui.add_enabled(!self.draft.is_empty(), Button::new("Start over")).on_hover_text(about).clicked() {
                 self.remember();
                 (self.draft.hidden, self.draft.holes, self.draft.cut.points, self.draft.erased) = Default::default();
+                (self.draft.no_bleed, self.draft.no_marks) = Default::default();
             }
         });
     }
@@ -642,11 +812,14 @@ impl Editor {
         let mut repair = cut.repair as f32;
         let about = "Gives the edge the colour from this far inside the logo, so that nothing of the background is left \
                      around it. The logo keeps its size";
-        row(ui, "Remove fringe", about, &mut repair, MOST_REPAIR as f32, " px");
+        row(ui, "Recolour edge", about, &mut repair, MOST_REPAIR as f32, " px");
         cut.repair = repair.round() as usize;
+        let about = "Deletes this many pixels all around the outside of the logo, such as what was left of the \
+                     background or of a white outline";
+        row(ui, "Remove fringe", about, &mut cut.shave, MOST_SHAVE, " px");
         row(ui, "Smooth", "Rounds off a rough edge", &mut cut.smooth, MOST_SMOOTH, " px");
         row(ui, "Feather", "Lets the edge fade out", &mut cut.feather, MOST_FEATHER, " px");
-        say(ui, "Remove fringe starts from the colour inside the logo and fills the edge with it. The logo keeps its size.");
+        say(ui, "Recolour edge fills the edge with the colour from inside the logo, and it keeps its size. Remove fringe makes it smaller.");
         self.undo_buttons(ui);
     }
 
@@ -661,7 +834,8 @@ impl Editor {
                 _ if busy => "Working…",
                 Kind::Background => "Click the background. Scroll to zoom, hold Space and drag to move",
                 Kind::Object => "Click what you want to leave out. Scroll to zoom, hold Space and drag to move",
-                _ if self.closed => "Press Enter to separate it, or Escape to clear it",
+                _ if self.closed && !self.more.is_empty() => "Press Enter to separate each of them, or Escape to clear them",
+                _ if self.closed => "Press Enter to separate it, or Escape to clear it. Hold Shift to select more",
                 Kind::Corners if !self.outline.is_empty() => "Click the first corner to finish, Backspace takes the last one away",
                 _ => "Scroll to zoom, hold Space and drag to move",
             };
@@ -695,8 +869,16 @@ impl Editor {
         };
         let moving = canvas.is_moving(ui);
         if self.kind.selects() {
-            if !moving {
-                self.select(ui, &canvas, on_sheet, sheet * spot.zoom / scale);
+            if !moving
+                && let Some(place) = self.select(ui, &canvas, on_sheet, sheet * spot.zoom / scale)
+                && let Some(Ok(picture)) = self.open.as_ref().map(|open| &open.picture)
+            {
+                let preview = picture.preview();
+                if !self.pick_logo(place, &preview) && !self.more.is_empty() {
+                    // A click beside them keeps those that were selected.
+                    let last = self.more.pop().unwrap_or_default();
+                    (self.outline, self.closed) = (last, true);
+                }
             }
             self.draw_outline(ui, &canvas, &spot, sheet);
         } else {
@@ -729,7 +911,10 @@ impl Editor {
                 self.finish();
             }
         }
-        if (pressed(Key::Backspace) || pressed(Key::Delete)) && self.kind.selects() {
+        if pressed(Key::Delete) && self.kind.selects() && self.closed {
+            // Delete is for what is inside, as in other programs.
+            self.erase(false);
+        } else if (pressed(Key::Backspace) || pressed(Key::Delete)) && self.kind.selects() {
             if self.closed { self.let_go() } else if self.kind == Kind::Corners { let _ = self.outline.pop(); }
         }
     }
@@ -743,41 +928,47 @@ impl Editor {
         }
     }
 
-    /// Draws the outline with the mouse. `size` is that of the sheet in the window.
-    fn select(&mut self, ui: &Ui, canvas: &Canvas, on_sheet: impl Fn(Pos2) -> [f32; 2], size: Vec2) {
+    /// Draws the outline with the mouse. `size` is that of the sheet in the window. Gives
+    /// the place of a click, which selects the logo there.
+    fn select(&mut self, ui: &Ui, canvas: &Canvas, on_sheet: impl Fn(Pos2) -> [f32; 2], size: Vec2) -> Option<[f32; 2]> {
         let here = canvas.response.contains_pointer();
+        let adding = ui.input(|i| i.modifiers.shift);
         let (pointer, pressed, down, twice) = ui.input(|i| {
             let button = PointerButton::Primary;
             let down = i.pointer.button_down(button);
             (i.pointer.interact_pos(), i.pointer.button_pressed(button), down, i.pointer.button_double_clicked(button))
         });
-        let Some(pointer) = pointer else { return };
+        let pointer = pointer?;
         let place = on_sheet(pointer);
         // How far apart two places are in the window.
         let far = |[a, b]: [f32; 2], [c, d]: [f32; 2]| (vec2(a - c, b - d) * size).length();
+        if self.closed && self.drag_handle(place, pressed, down, here, &far) {
+            return None;
+        }
         if self.kind == Kind::Corners {
             if here && twice && self.outline.len() > 2 {
-                return self.finish();
+                self.finish();
+                return None;
             }
             if !here || !pressed {
-                return;
+                return None;
             }
             if self.closed {
-                self.let_go();
+                self.next_selection(adding);
             }
             match self.outline.first() {
                 Some(&first) if self.outline.len() > 2 && far(first, place) < 9.0 => self.finish(),
                 _ if self.outline.last().is_some_and(|&last| far(last, place) < 3.0) => {}
                 _ => self.outline.push(place),
             }
-            return;
+            return None;
         }
         if here && pressed {
-            self.let_go();
+            self.next_selection(adding);
             (self.outline, self.drawing) = (vec![place], true);
         }
         if !self.drawing {
-            return;
+            return None;
         }
         let start = self.outline[0];
         if self.kind == Kind::Rectangle {
@@ -792,18 +983,35 @@ impl Editor {
                 let all = self.outline.iter().map(|place| place[at] * size[at]);
                 all.clone().fold(f32::MIN, f32::max) - all.fold(f32::MAX, f32::min)
             };
-            // Only a click, or nearly.
+            // Only a click, or nearly: that picks the logo there.
             if wide(0) < 5.0 || wide(1) < 5.0 {
                 self.outline.clear();
+                (self.drawing, self.closed) = (false, false);
+                return Some(start);
             }
             self.finish();
         }
+        None
     }
 
     fn draw_outline(&mut self, ui: &Ui, canvas: &Canvas, spot: &Spot, sheet: Vec2) {
         let scale = ui.ctx().pixels_per_point();
         let mut line: Vec<Pos2> =
             self.outline.iter().map(|&[x, y]| spot.in_window(vec2(x, y) * sheet, scale)).collect();
+        // The areas without bleed, thin.
+        for area in &self.draft.no_bleed {
+            let mut points: Vec<Pos2> = area.iter().map(|&[x, y]| spot.in_window(vec2(x, y) * sheet, scale)).collect();
+            points.extend(points.first().copied());
+            ui.painter().with_clip_rect(canvas.space).extend(Shape::dashed_line(&points, Stroke::new(1.0, look(ui).accent), 3.0, 3.0));
+        }
+        // Those selected before, with Shift.
+        for area in &self.more {
+            let mut points: Vec<Pos2> = area.iter().map(|&[x, y]| spot.in_window(vec2(x, y) * sheet, scale)).collect();
+            points.extend(points.first().copied());
+            let painter = ui.painter().with_clip_rect(canvas.space);
+            painter.add(Shape::line(points.clone(), Stroke::new(1.5, Color32::WHITE)));
+            painter.extend(Shape::dashed_line(&points, Stroke::new(1.5, Color32::BLACK), 5.0, 5.0));
+        }
         let Some(&first) = line.first() else { return };
         // While it is drawn it can be seen past the sheet, all over the window.
         let painter = match self.closed {
@@ -828,23 +1036,52 @@ impl Editor {
         if !self.closed {
             return;
         }
+        // The handles to change it with.
+        let hover = canvas.response.hover_pos();
+        for (handle, [x, y]) in self.handles() {
+            let middle = spot.in_window(vec2(x, y) * sheet, scale);
+            let size = if matches!(handle, Handle::Corner(_)) { 7.0 } else { 9.0 };
+            painter.rect(Rect::from_center_size(middle, Vec2::splat(size)), 0.0, Color32::WHITE, Stroke::new(1.0, Color32::BLACK), StrokeKind::Outside);
+            if hover.is_some_and(|pointer| pointer.distance(middle) < 8.0) || self.handle.as_ref().is_some_and(|(held, ..)| *held == handle) {
+                let icon = match handle {
+                    Handle::Corner(_) => CursorIcon::Move,
+                    Handle::Side(0, _) => CursorIcon::ResizeVertical,
+                    Handle::Side(_, 0) => CursorIcon::ResizeHorizontal,
+                    Handle::Side(x, y) if x == y => CursorIcon::ResizeNwSe,
+                    Handle::Side(..) => CursorIcon::ResizeNeSw,
+                };
+                ui.ctx().set_cursor_icon(icon);
+            }
+        }
+        let count = self.more.len() + 1;
         let (separate, erase, clear) = canvas.bar(ui, |ui| {
             ui.horizontal(|ui| {
                 let free = self.separating == 0;
-                let separate = ui.add_enabled(free, primary(ui, "Separate image").min_size(vec2(140.0, 34.0))).clicked();
+                let text = if count > 1 { format!("Separate all {count}") } else { "Separate image".into() };
+                let about = if count > 1 { "Each becomes its own file" } else { "Makes a file of what is selected. Hold Shift to select more" };
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let separate = ui.add_enabled(free, primary(ui, &text).min_size(vec2(110.0, 34.0))).on_hover_text(about).clicked();
                 let mut erase = None;
                 for (text, outside) in [("Delete outside", true), ("Delete inside", false)] {
-                    if ui.add(Button::new(text).min_size(vec2(110.0, 34.0))).clicked() {
-                        erase = Some(outside);
+                    let button = ui.add_enabled(!(outside && count > 1), Button::new(text).min_size(vec2(0.0, 34.0)));
+                    let button = if outside { button } else { button.on_hover_text("Or press Delete") };
+                    if button.clicked() {
+                        erase = Some(Some(outside));
                     }
                 }
-                (separate, erase, ui.add(Button::new("Clear").min_size(vec2(70.0, 34.0))).clicked())
+                let about = "What is selected gets no bleed, like an alignment mark";
+                if ui.add(Button::new("No bleed here").min_size(vec2(0.0, 34.0))).on_hover_text(about).clicked() {
+                    erase = Some(None);
+                }
+                (separate, erase, ui.add(Button::new("Clear").min_size(vec2(0.0, 34.0))).clicked())
             })
             .inner
         });
         self.separate |= separate;
-        if let Some(outside) = erase {
-            self.erase(outside);
+        match erase {
+            Some(Some(outside)) => self.erase(outside),
+            Some(None) => self.no_bleed(),
+            None => {}
         }
         if clear {
             self.let_go();
@@ -898,6 +1135,20 @@ impl Editor {
 
 /// Without settings that do nothing.
 /// The part of an outline that is on the sheet, from 0 to 1 across and down.
+/// What can be dragged to change what is selected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Handle {
+    /// One corner of a shape drawn corner by corner.
+    Corner(usize),
+    /// A side or corner of the box around it: -1, 0 or 1 across and down.
+    Side(i8, i8),
+}
+
+/// Left, top, right and bottom of an outline.
+fn outline_box(outline: &[[f32; 2]]) -> [f32; 4] {
+    outline.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |[l, t, r, b], &[x, y]| [l.min(x), t.min(y), r.max(x), b.max(y)])
+}
+
 fn on_sheet_only(outline: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let mut kept = outline.to_vec();
     // One side of the sheet after the other.
@@ -932,6 +1183,25 @@ fn wide_button(ui: &mut Ui, on: bool, text: &str) -> bool {
 }
 
 /// One of the tools. `why` tells why it can't be used now.
+/// A button in the tool bar that isn't a tool: a square with an icon.
+pub fn bar_button(ui: &mut Ui, on: bool, name: &str, about: &str, icon: impl FnOnce(&Ui, Pos2, Color32)) -> Response {
+    let size = Vec2::splat(ui.available_width());
+    let (place, response) = ui.allocate_exact_size(size, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, name));
+    let look = look(ui);
+    let bright = response.hovered() || response.has_focus();
+    let ink = if on { look.accent } else if bright { look.ink } else { look.soft };
+    if on || bright {
+        let edge = Stroke::new(1.0, if on { look.accent } else { look.edge });
+        ui.painter().rect(place, 2.0, if on { look.row } else { Color32::TRANSPARENT }, edge, StrokeKind::Inside);
+    }
+    icon(ui, place.center(), ink);
+    response.on_hover_ui(|ui| {
+        ui.label(name);
+        ui.label(RichText::new(about).weak());
+    })
+}
+
 fn tool_button(ui: &mut Ui, kind: Kind, on: bool, why: Option<&str>) -> Response {
     let size = Vec2::splat(ui.available_width());
     let (place, response) = ui.allocate_exact_size(size, if why.is_none() { Sense::click() } else { Sense::hover() });
@@ -1002,6 +1272,56 @@ fn icon(ui: &Ui, kind: Kind, middle: Pos2, ink: Color32) {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn several_selections_are_worked_on_together() {
+        let mut editor = Editor::new(&egui::Context::default());
+        editor.kind = Kind::Rectangle;
+        let square = |at: f32| vec![[at, 0.1], [at + 0.2, 0.1], [at + 0.2, 0.3], [at, 0.3]];
+        (editor.outline, editor.closed) = (square(0.1), true);
+        // Shift keeps it, and a new one is started.
+        editor.next_selection(true);
+        assert!(!editor.closed && editor.outline.is_empty() && editor.more == [square(0.1)]);
+        (editor.outline, editor.closed) = (square(0.5), true);
+        assert_eq!(editor.selected(), [square(0.1), square(0.5)]);
+        // Outside of both isn't clear, inside is.
+        editor.erase(true);
+        assert!(editor.draft.erased.is_empty() && editor.closed);
+        editor.erase(false);
+        assert_eq!(editor.draft.erased.len(), 2);
+        assert!(editor.more.is_empty() && !editor.closed);
+        // Without Shift the one before goes.
+        (editor.outline, editor.closed) = (square(0.1), true);
+        editor.next_selection(false);
+        assert!(editor.selected().is_empty() && editor.more.is_empty());
+    }
+
+    #[test]
+    fn a_selection_can_be_changed_by_its_handles() {
+        let mut editor = Editor::new(&egui::Context::default());
+        editor.kind = Kind::Rectangle;
+        (editor.outline, editor.closed) = (vec![[0.2, 0.2], [0.6, 0.2], [0.6, 0.6], [0.2, 0.6]], true);
+        // 1000 points across, so 0.01 is 10 points.
+        let far = |[a, b]: [f32; 2], [c, d]: [f32; 2]| (vec2(a - c, b - d) * 1000.0).length();
+        // The right side is dragged further right, and the left one stays.
+        let near = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.001);
+        // Taken a little beside the handle, which still counts.
+        assert!(editor.drag_handle([0.603, 0.4], true, true, true, &far));
+        assert!(editor.drag_handle([0.803, 0.45], false, false, true, &far));
+        assert!(near(outline_box(&editor.outline), [0.2, 0.2, 0.8, 0.6]), "{:?}", editor.outline);
+        assert!(editor.closed && editor.handle.is_none());
+        // Away from the handles it is not one of them, and past the sheet it is cut off.
+        assert!(!editor.drag_handle([0.5, 0.4], true, true, true, &far));
+        assert!(editor.drag_handle([0.2, 0.2], true, true, true, &far));
+        assert!(editor.drag_handle([-0.3, 0.1], false, false, true, &far));
+        assert!(near(outline_box(&editor.outline), [0.0, 0.1, 0.8, 0.6]), "{:?}", editor.outline);
+        // A shape drawn corner by corner has its corners as well.
+        editor.kind = Kind::Corners;
+        editor.outline = vec![[0.2, 0.2], [0.6, 0.3], [0.4, 0.6]];
+        assert!(editor.drag_handle([0.4, 0.6], true, true, true, &far));
+        assert!(editor.drag_handle([0.4, 0.7], false, false, true, &far));
+        assert!(near(outline_box(&editor.outline), [0.2, 0.2, 0.6, 0.7]) && editor.outline.len() == 3);
+    }
 
     /// Works on this until it is drawn.
     fn finish(editor: &mut Editor, file: &Path) {

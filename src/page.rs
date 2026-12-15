@@ -111,6 +111,8 @@ impl Page {
             ui.label(bold("Settings", 22.0));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 close |= ui.add(crate::parts::primary(ui, "Done")).clicked();
+                ui.add_space(12.0);
+                ui.label(RichText::new(concat!("Bleed Maker ", env!("CARGO_PKG_VERSION"))).weak());
             });
         });
         if let Some(problem) = problem {
@@ -297,7 +299,7 @@ impl Page {
             });
         }
         if choose {
-            let mut dialog = rfd::FileDialog::new().set_title("Folder for finished files");
+            let mut dialog = crate::icon::dialog().set_title("Folder for finished files");
             if let Some(folder) = &saving.folder {
                 dialog = dialog.set_directory(folder);
             }
@@ -308,6 +310,35 @@ impl Page {
         ui.add_space(8.0);
         ui.radio_value(&mut saving.grouped, false, "All files together");
         ui.radio_value(&mut saving.grouped, true, "A folder for each artwork, with its files inside");
+        ui.add_space(12.0);
+        ui.label(RichText::new("A folder of its own for one way of working, instead of the above").weak());
+        ui.add_space(2.0);
+        for (at, name) in ["Add bleed", "Single logo", "Vector"].into_iter().enumerate() {
+            let own = &mut saving.own_folders[at];
+            let mut choose = false;
+            ui.horizontal(|ui| {
+                ui.add_sized([96.0, 24.0], Label::new(name));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    choose = ui.button(if own.is_some() { "Change" } else { "Choose" }).clicked();
+                    if own.is_some() && ui.button("As above").on_hover_text("Saves where the others go").clicked() {
+                        *own = None;
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let text = own.as_ref().map_or_else(|| "As above".to_string(), |folder| folder.display().to_string());
+                        ui.add(Label::new(RichText::new(text).weak()).truncate());
+                    });
+                });
+            });
+            if choose {
+                let mut dialog = crate::icon::dialog().set_title(format!("Folder for files from {name}"));
+                if let Some(folder) = own.as_ref().or(saving.folder.as_ref()) {
+                    dialog = dialog.set_directory(folder);
+                }
+                if let Some(folder) = dialog.pick_folder() {
+                    saving.own_folders[at] = Some(folder);
+                }
+            }
+        }
     }
 
     fn names(&mut self, ui: &mut Ui, settings: &mut Settings, artwork: &Path) {
@@ -450,7 +481,7 @@ fn new_logos(ui: &mut Ui, new: &mut NewLogos) {
             } else {
                 ui.label(RichText::new(if at == 0 { "As in its file" } else { "Half as large" }).weak());
             }
-            let field = DragValue::new(&mut size.bleed).range(0.1..=WIDEST).speed(0.02).fixed_decimals(1);
+            let field = DragValue::new(&mut size.bleed).range(0.0..=WIDEST).speed(0.02).fixed_decimals(1);
             let field = ui.add_sized([80.0, 28.0], field.update_while_editing(false).suffix(" mm"));
             field.widget_info(|| WidgetInfo::labeled(Role::SpinButton, true, format!("Bleed of size {}", at + 1)));
             ui.label(RichText::new(if at < count { "" } else { "When you add it" }).weak());

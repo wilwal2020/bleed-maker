@@ -25,7 +25,7 @@ const KEEP: f32 = 20e6;
 const READY: usize = 4;
 
 /// How to show a logo: with how much bleed, and what was done to it.
-type Way = (f32, Side);
+pub type Way = (f32, Side);
 
 pub struct Card {
     /// The worst one first.

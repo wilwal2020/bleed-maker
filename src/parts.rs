@@ -87,12 +87,47 @@ pub struct Wishes {
     pub moved: Option<(Vec<PathBuf>, Mode)>,
     /// Go to where the background of the file on the screen can be removed.
     pub background: bool,
+    /// Files to merge into one.
+    pub merge: Option<Vec<PathBuf>>,
+}
+
+/// How tall the merge box is.
+pub const MERGE_HEIGHT: f32 = 150.0;
+
+/// Below the list when several files are selected: merges them into one new file. Gives
+/// true once Merge is pressed. `changed` is set when the settings for it change.
+pub fn merge_box(ui: &mut Ui, count: usize, (gap, way): (&mut f64, &mut crate::merge::Arrange), busy: bool, changed: &mut bool) -> bool {
+    use crate::merge::Arrange;
+    look::divider(ui);
+    ui.add_space(8.0);
+    let text = if busy { "Merging…".to_string() } else { format!("Merge {count} into one") };
+    let about = "Puts the artwork of the selected files side by side in one new PDF";
+    let wide = ui.available_width();
+    let merge = ui.add_enabled(!busy, Button::new(text).min_size(vec2(wide, 30.0))).on_hover_text(about).clicked();
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Spacing").weak());
+        let gap = egui::DragValue::new(gap).range(0.0..=200.0).speed(0.5).suffix(" mm").max_decimals(1);
+        *changed |= ui.add(gap).on_hover_text("Room between the files").changed();
+    });
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (one, name, about) in Arrange::ALL {
+            if ui.selectable_label(*way == one, name).on_hover_text(about).clicked() {
+                *way = one;
+                *changed = true;
+            }
+        }
+    });
+    ui.add(Label::new(RichText::new("Makes a new PDF next to the first file, added to the list").small().weak()).wrap());
+    ui.add_space(4.0);
+    merge
 }
 
 /// Asks for images and PDFs.
 pub fn choose_files(title: &str) -> Option<Vec<PathBuf>> {
     let kinds: Vec<&str> = KINDS.into_iter().chain(["pdf", "ai"]).collect();
-    rfd::FileDialog::new().set_title(title).add_filter("Images, PDFs and Illustrator files", &kinds).pick_files()
+    crate::icon::dialog().set_title(title).add_filter("Images, PDFs and Illustrator files", &kinds).pick_files()
 }
 
 /// What was done with the list.
@@ -188,8 +223,16 @@ pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, r
                 picked = Some(Picked::Select(path));
             }
         }
+        if more || up_to {
+            ui.data_mut(|d| d.insert_temp(egui::Id::unique(("picked by hand", options.mode as u8)), marked.clone()));
+        }
     }
     picked
+}
+
+/// Whether more than one file was selected in the list by hand, and not only added together.
+pub fn picked_several(ui: &Ui, mode: Mode, marked: &[PathBuf]) -> bool {
+    marked.len() > 1 && ui.data(|d| d.get_temp::<Vec<PathBuf>>(egui::Id::unique(("picked by hand", mode as u8)))).is_some_and(|by_hand| by_hand == marked)
 }
 
 /// What can be done with files in the list.
@@ -312,11 +355,28 @@ pub fn list_header<'a>(
         1 => "1 file".to_string(),
         n => format!("{n} files"),
     };
-    let size = vec2(ui.available_width(), 28.0);
     let mut clear = None;
+    let text = if *clearing { format!("Clear {count}?") } else { count };
+    // The buttons go below the words if they don't fit beside them.
+    let wide = |text: &str| {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        ui.painter().layout_no_wrap(text.into(), font, egui::Color32::WHITE).size().x + 2.0 * ui.spacing().button_padding.x
+    };
+    let buttons = match *clearing {
+        true => wide("Cancel") + wide("Yes, clear") + 16.0,
+        false if saved > 0 => wide("Clear files") + wide("Clear saved") + 14.0,
+        false => wide("Clear files") + 8.0,
+    };
+    let two_rows = all > 0 && wide(&text) + buttons + 12.0 > ui.available_width();
+    if two_rows {
+        ui.add_space(4.0);
+        ui.label(RichText::new(&text).weak());
+    }
+    let size = vec2(ui.available_width(), 28.0);
     ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-        let text = if *clearing { format!("Clear {count}?") } else { count };
-        ui.label(RichText::new(text).weak());
+        if !two_rows {
+            ui.label(RichText::new(text).weak());
+        }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if all == 0 {
                 return;
@@ -359,13 +419,19 @@ pub struct Footer<'a> {
     pub output: &'a mut Output,
     /// Whether vector artwork is saved as an image.
     pub as_image: Option<&'a mut bool>,
+    /// Whether each logo of a sheet gets a file of its own, when adding bleed.
+    pub apart: Option<&'a mut bool>,
     /// The last file that was made.
     pub saved: Option<&'a Path>,
+    /// Whether the file on the screen can be saved by itself.
+    pub this: bool,
 }
 
 #[derive(Default)]
 pub struct Pressed {
     pub save: bool,
+    /// Only the file on the screen.
+    pub save_this: bool,
     /// Something about what to save was changed.
     pub changed: bool,
     /// What was saved before isn't all that is wanted now.
@@ -381,7 +447,7 @@ const GAP: f32 = 8.0;
 
 impl Footer<'_> {
     pub fn height(&self) -> f32 {
-        let lines = 6.0 + f32::from(self.as_image.is_some());
+        let lines = 6.0 + f32::from(self.as_image.is_some()) + f32::from(self.apart.is_some());
         42.0 + lines * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP) + 20.0
     }
 
@@ -401,8 +467,16 @@ impl Footer<'_> {
             ui.spacing_mut().item_spacing.y = GAP;
             let ready = !self.saving && self.output.any() && self.waiting > 0;
             line(ui, 42.0, &mut |ui| {
-                let button = primary(ui, &text).min_size(vec2(wide, 42.0));
+                // With more files, the one on the screen can be saved by itself beside them.
+                let alone = self.waiting > 1 && !self.saving;
+                let width = if alone { (wide - 8.0) * 0.55 } else { wide };
+                let button = primary(ui, &text).min_size(vec2(width, 42.0));
                 pressed.save = ui.add_enabled(ready, button).clicked();
+                if alone {
+                    let button = Button::new("Save this file").min_size(vec2(wide - 8.0 - width, 42.0));
+                    let about = "Saves only the file on the screen";
+                    pressed.save_this = ui.add_enabled(ready && self.this, button).on_hover_text(about).clicked();
+                }
             });
             ui.add_space(2.0);
             let (before, output) = (*self.output, &mut *self.output);
@@ -446,6 +520,15 @@ impl Footer<'_> {
                     tick(ui, &mut output.mask, "Mask file");
                 });
             });
+            if let Some(apart) = &mut self.apart {
+                let was = **apart;
+                line(ui, THIN, &mut |ui| {
+                    let about = "Every logo on the sheet is saved in a file of its own, without the alignment marks";
+                    ui.add_enabled_ui(!self.saving, |ui| tick(ui, apart, "Each logo as its own file")).inner.on_hover_text(about);
+                });
+                pressed.changed |= was != **apart;
+                pressed.again |= was != **apart;
+            }
             if let Some(as_image) = &mut self.as_image {
                 let was = **as_image;
                 let on = !self.saving && output.bleed;
@@ -505,14 +588,14 @@ pub fn bleed_field(ui: &mut Ui, bleed: &mut f32, enabled: bool) -> Response {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 ui.label(number("mm").weak());
-                let field = egui::DragValue::new(bleed).range(0.1..=WIDEST).speed(0.02).fixed_decimals(1);
+                let field = egui::DragValue::new(bleed).range(0.0..=WIDEST).speed(0.02).fixed_decimals(1);
                 look::big_number(ui, field.update_while_editing(false))
             })
             .inner
         });
         let field = field.inner.on_hover_text("Click to type, or drag");
         field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, enabled, "Bleed"));
-        let slider = Slider::new(bleed, 0.1..=WIDEST).step_by(0.1).show_value(false);
+        let slider = Slider::new(bleed, 0.0..=WIDEST).step_by(0.1).show_value(false);
         let slider = slide(ui, slider, ui.available_width());
         slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, enabled, "Bleed"));
         field | slider
@@ -578,8 +661,9 @@ fn about_drop(files: &[PathBuf]) -> (String, String, bool) {
     (title, names, true)
 }
 
-/// Covers the window while files are held over it, to show that they can be dropped.
-pub fn show_drop(ui: &Ui, files: &[PathBuf]) {
+/// Covers the window while files are held over it, to show that they can be dropped, and
+/// the ways of working they can be dropped in. Gives the one they are over, if any.
+pub fn show_drop(ui: &Ui, files: &[PathBuf], pointer: Option<Pos2>, modes: &[(&str, bool)]) -> Option<usize> {
     let (title, about, usable) = about_drop(files);
     let (look, window) = (look::look(ui), ui.ctx().content_rect());
     let colour = if usable { look.accent } else { look.soft };
@@ -607,6 +691,35 @@ pub fn show_drop(ui: &Ui, files: &[PathBuf]) {
     };
     text(look::bold(&title, 26.0).color(look.ink), look.ink, 0.0);
     text(RichText::new(about).size(15.0).color(look.soft), look.soft, 42.0);
+    if !usable {
+        return None;
+    }
+    // A tile for each way of working, in a row below.
+    let (tile, gap) = (vec2(138.0, 84.0), 12.0);
+    let row = tile.x * modes.len() as f32 + gap * (modes.len() as f32 - 1.0);
+    let left = middle.x - row / 2.0;
+    let mut over = None;
+    for (at, &(name, now)) in modes.iter().enumerate() {
+        let place = Rect::from_min_size(egui::pos2(left + at as f32 * (tile.x + gap), middle.y + 92.0), tile);
+        let hovered = pointer.is_some_and(|pointer| place.contains(pointer));
+        if hovered {
+            over = Some(at);
+        }
+        let (fill, edge) = match hovered {
+            true => (look.accent.gamma_multiply(0.25), Stroke::new(2.0, look.accent)),
+            false => (look.panel, Stroke::new(1.0, if now { look.accent.gamma_multiply(0.6) } else { look.edge })),
+        };
+        painter.rect(place, 6.0, fill, edge, egui::StrokeKind::Inside);
+        let name = egui::WidgetText::from(look::bold(name, 15.0)).into_galley(ui, None, tile.x - 12.0, egui::TextStyle::Body);
+        painter.galley(place.center() - name.size() / 2.0 - vec2(0.0, if now { 8.0 } else { 0.0 }), name, look.ink);
+        if now {
+            let note = egui::WidgetText::from(RichText::new("Now").size(12.0)).into_galley(ui, None, tile.x, egui::TextStyle::Body);
+            painter.galley(place.center() + vec2(-note.size().x / 2.0, 10.0), note, look.soft);
+        }
+    }
+    let hint = "Drop on one of these to add it there, or anywhere else for the one you are in";
+    text(RichText::new(hint).size(13.0).color(look.soft), look.soft, 92.0 + tile.y + 16.0);
+    over
 }
 
 // --------------------------------------------------------------------- canvas

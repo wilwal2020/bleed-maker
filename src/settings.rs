@@ -42,6 +42,11 @@ pub struct Settings {
     /// A change to the bleed of one size of a single logo is made to every size.
     pub every_size: bool,
     pub new_logos: NewLogos,
+    /// How wide the list of files on the left is.
+    pub files_width: f32,
+    /// How files are merged: millimetres between them, and how they are laid out.
+    pub merge_gap: f64,
+    pub merge_way: crate::merge::Arrange,
 }
 
 /// What is behind everything see-through.
@@ -87,7 +92,7 @@ impl NewSize {
     fn from_text(text: &str) -> Option<Self> {
         let [how, cm, bleed] = text.split(' ').collect::<Vec<_>>()[..] else { return None };
         let number = |text: &str, most: f32| text.parse().ok().filter(|v: &f32| v.is_finite()).map(|v| v.clamp(0.0, most));
-        let (cm, bleed) = (number(cm, LARGEST)?.max(SMALLEST), number(bleed, WIDEST_OF_LOGO)?.max(0.1));
+        let (cm, bleed) = (number(cm, LARGEST)?.max(SMALLEST), number(bleed, WIDEST_OF_LOGO)?.max(0.0));
         Some(Self { fixed: how != "auto" && how != "auto-wide", tall: !how.ends_with("wide"), cm, bleed })
     }
 
@@ -113,11 +118,19 @@ pub struct BadBar {
     /// Whether the buttons and sliders of a logo stay in view while a part of it is.
     pub follow: bool,
     pub auto: AutoFix,
+    /// How many close-ups of the worst spots each logo has, and how big they are.
+    pub close_ups: usize,
+    pub close_up: f32,
+    /// How big the small picture of the whole logo is.
+    pub whole: f32,
 }
 
 impl BadBar {
     pub const NARROWEST: f32 = 340.0;
-    const STANDARD: Self = Self { shown: true, width: 340.0, follow: true, auto: AutoFix::Ahead };
+    pub const MOST_CLOSE_UPS: usize = 5;
+    pub const CLOSE_UP: std::ops::RangeInclusive<f32> = 60.0..=400.0;
+    pub const WHOLE: std::ops::RangeInclusive<f32> = 40.0..=240.0;
+    const STANDARD: Self = Self { shown: true, width: 340.0, follow: true, auto: AutoFix::Ahead, close_ups: 0, close_up: 100.0, whole: 64.0 };
 }
 
 /// When the settings of bad logos are found automatically.
@@ -164,6 +177,8 @@ pub struct Window {
     /// Without counting a maximised window.
     pub size: [f32; 2],
     pub maximised: bool,
+    /// Where its top left corner was on the screen, if that is known.
+    pub place: Option<[f32; 2]>,
 }
 
 pub const SMALLEST_WINDOW: [f32; 2] = [1160.0, 600.0];
@@ -177,10 +192,15 @@ pub struct Saving {
     pub vector: Output,
     /// Save vector artwork as an image after all.
     pub as_image: bool,
+    /// When adding bleed, each logo of a sheet in a file of its own.
+    pub apart: bool,
     /// Keep the red, green and blue of RGB artwork that bleed is added to.
     pub keep_rgb: bool,
     /// Where to save, or nothing for next to the artwork.
     pub folder: Option<PathBuf>,
+    /// A folder of its own for adding bleed, for single logos and for vectors, instead of
+    /// `folder`.
+    pub own_folders: [Option<PathBuf>; 3],
     /// Give every artwork a folder of its own.
     pub grouped: bool,
     /// What is added to the end of the names.
@@ -275,10 +295,13 @@ impl Default for Settings {
             backdrop: Backdrop { brightness: BACKDROP, solid: false, colour: [255; 3] },
             theme: Chosen::Windows,
             own_themes: Vec::new(),
-            window: Window { size: [1240.0, 800.0], maximised: false },
+            window: Window { size: [1240.0, 800.0], maximised: false, place: None },
             bad: BadBar::STANDARD,
             divided: false,
             every_size: false,
+            files_width: crate::SIDE,
+            merge_gap: 10.0,
+            merge_way: crate::merge::Arrange::Row,
             new_logos: NewLogos::default(),
         }
     }
@@ -291,7 +314,9 @@ impl Default for Saving {
             single: Output { trim: true, ..Output::BOTH },
             vector: Output::BOTH,
             as_image: false,
+            apart: false,
             folder: None,
+            own_folders: [None, None, None],
             grouped: false,
             bleed_ending: " bleed".into(),
             mask_ending: " mask".into(),
@@ -333,6 +358,16 @@ impl Saving {
             output.options().into_iter().zip(OPTIONS).map(move |(on, name)| (format!("{mode}{name}"), *on))
         });
         each.collect()
+    }
+
+    /// These settings with the folder of one way of working: 0 for adding bleed, 1 for
+    /// single logos, 2 for vectors.
+    pub fn for_mode(&self, mode: usize) -> Self {
+        let mut saving = self.clone();
+        if let Some(folder) = &self.own_folders[mode] {
+            saving.folder = Some(folder.clone());
+        }
+        saving
     }
 
     /// The folder the files for this artwork go in.
@@ -438,6 +473,15 @@ impl Settings {
             match key {
                 "sizes divided" => me.divided = value == "yes",
                 "bleed for every size" => me.every_size = value == "yes",
+                "merge spacing" => {
+                    let gap = value.parse().ok().filter(|gap: &f64| gap.is_finite());
+                    me.merge_gap = gap.unwrap_or(me.merge_gap).clamp(0.0, 200.0);
+                }
+                "merge way" => me.merge_way = crate::merge::Arrange::from_name(value).unwrap_or(me.merge_way),
+                "files width" => {
+                    let width = value.parse().ok().filter(|width: &f32| width.is_finite());
+                    me.files_width = width.unwrap_or(me.files_width).clamp(crate::SIDE, crate::WIDEST_SIDE);
+                }
                 // From when it was the same everywhere.
                 "close saved" => {
                     let saving = &mut me.saving;
@@ -455,8 +499,12 @@ impl Settings {
                     }
                 }
                 "vector as image" => me.saving.as_image = value == "yes",
+                "each logo apart" => me.saving.apart = value == "yes",
                 "keep rgb" => me.saving.keep_rgb = value == "yes",
                 "folder" => me.saving.folder = Some(value.into()),
+                "folder for bleed" => me.saving.own_folders[0] = Some(value.into()),
+                "folder for single logos" => me.saving.own_folders[1] = Some(value.into()),
+                "folder for vectors" => me.saving.own_folders[2] = Some(value.into()),
                 "grouped" => me.saving.grouped = value == "yes",
                 "bleed ending" => me.saving.bleed_ending = ending(),
                 "mask ending" => me.saving.mask_ending = ending(),
@@ -499,6 +547,16 @@ impl Settings {
                     }
                 }
                 "maximised" => me.window.maximised = value == "yes",
+                "window place" => {
+                    let place: Vec<f32> = value.split('x').filter_map(|part| part.parse().ok()).collect();
+                    // Not far off any screen.
+                    if let &[x, y] = &place[..]
+                        && (-200.0..20000.0).contains(&x)
+                        && (-200.0..20000.0).contains(&y)
+                    {
+                        me.window.place = Some([x, y]);
+                    }
+                }
                 "bad bleed shown" => me.bad.shown = value == "yes",
                 "bad bleed buttons stay" => me.bad.follow = value == "yes",
                 "auto fix when" => {
@@ -508,6 +566,15 @@ impl Settings {
                 "bad bleed width" => {
                     let width = value.parse().ok().filter(|width: &f32| width.is_finite());
                     me.bad.width = width.unwrap_or(me.bad.width).max(BadBar::NARROWEST);
+                }
+                "close-ups" => me.bad.close_ups = value.parse().unwrap_or(me.bad.close_ups).min(BadBar::MOST_CLOSE_UPS),
+                "close-up size" => {
+                    let size = value.parse().ok().filter(|size: &f32| size.is_finite());
+                    me.bad.close_up = size.unwrap_or(me.bad.close_up).clamp(*BadBar::CLOSE_UP.start(), *BadBar::CLOSE_UP.end());
+                }
+                "whole logo size" => {
+                    let size = value.parse().ok().filter(|size: &f32| size.is_finite());
+                    me.bad.whole = size.unwrap_or(me.bad.whole).clamp(*BadBar::WHOLE.start(), *BadBar::WHOLE.end());
                 }
                 _ => {}
             }
@@ -534,8 +601,12 @@ impl Settings {
         let lines = [
             ("sizes divided", yes_no(self.divided)),
             ("bleed for every size", yes_no(self.every_size)),
+            ("files width", &self.files_width.to_string()),
+            ("merge spacing", &self.merge_gap.to_string()),
+            ("merge way", self.merge_way.name()),
             ("new logo sizes", &self.new_logos.count.to_string()),
             ("vector as image", yes_no(saving.as_image)),
+            ("each logo apart", yes_no(saving.apart)),
             ("keep rgb", yes_no(saving.keep_rgb)),
             ("grouped", yes_no(saving.grouped)),
             ("bleed ending", &saving.bleed_ending),
@@ -558,10 +629,14 @@ impl Settings {
             ("background colour", &to_hex(self.backdrop.colour)),
             ("window", &format!("{width}x{height}")),
             ("maximised", yes_no(self.window.maximised)),
+            ("window place", &self.window.place.map_or(String::new(), |[x, y]| format!("{x}x{y}"))),
             ("bad bleed shown", yes_no(self.bad.shown)),
             ("bad bleed buttons stay", yes_no(self.bad.follow)),
             ("auto fix when", self.bad.auto.name()),
             ("bad bleed width", &self.bad.width.to_string()),
+            ("close-ups", &self.bad.close_ups.to_string()),
+            ("close-up size", &self.bad.close_up.to_string()),
+            ("whole logo size", &self.bad.whole.to_string()),
         ];
         let mut text: String = lines.iter().map(|(key, value)| format!("{key}={value}\n")).collect();
         for (key, on) in saving.output_options() {
@@ -569,6 +644,11 @@ impl Settings {
         }
         for size in self.new_logos.sizes {
             text.push_str(&format!("new logo size={}\n", size.to_text()));
+        }
+        for (name, folder) in ["folder for bleed", "folder for single logos", "folder for vectors"].iter().zip(&saving.own_folders) {
+            if let Some(folder) = folder {
+                text.push_str(&format!("{name}={}\n", folder.display()));
+            }
         }
         if let Some(folder) = &saving.folder {
             text.push_str(&format!("folder={}\n", folder.display()));
@@ -593,6 +673,9 @@ mod tests {
         let settings = Settings {
             divided: true,
             every_size: true,
+            files_width: 300.0,
+            merge_gap: 2.5,
+            merge_way: crate::merge::Arrange::Tallest,
             new_logos: NewLogos {
                 count: 3,
                 sizes: [
@@ -608,8 +691,10 @@ mod tests {
                 original_ending: " first".into(),
                 vector: Output { bleed: true, mask: false, together: true, ..Output::BOTH },
                 as_image: true,
+                apart: true,
                 keep_rgb: true,
                 folder: Some(r"D:\Trykk = klar\æøå".into()),
+                own_folders: [None, Some(r"E:\En = logo".into()), None],
                 grouped: true,
                 bleed_ending: String::new(),
                 mask_ending: " = maske ".into(),
@@ -629,8 +714,8 @@ mod tests {
             own_themes: ["Natt", "Dag = lys"]
                 .map(|name| Own { name: name.into(), colours: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [250; 3], [0; 3]] })
                 .into(),
-            window: Window { size: [1300.5, 900.0], maximised: true },
-            bad: BadBar { shown: false, width: 512.5, follow: false, auto: AutoFix::All },
+            window: Window { size: [1300.5, 900.0], maximised: true, place: Some([-8.0, 120.0]) },
+            bad: BadBar { shown: false, width: 512.5, follow: false, auto: AutoFix::All, close_ups: 3, close_up: 150.0, whole: 90.0 },
         };
         assert_eq!(Settings::parse(&settings.to_text()), settings);
         assert_eq!(Settings::parse(&Settings::default().to_text()), Settings::default());
@@ -671,5 +756,8 @@ mod tests {
         assert_eq!(saving.place(art, " bleed", 1), Path::new(r"D:\ut\del 1\del 1 bleed.pdf"));
         saving.grouped = false;
         assert_eq!(saving.place(art, " bleed", 1), Path::new(r"D:\ut\del 1 bleed.pdf"));
+        saving.own_folders[1] = Some(r"E:\en".into());
+        assert_eq!(saving.for_mode(1).place(art, " bleed", 1), Path::new(r"E:\en\del 1 bleed.pdf"));
+        assert_eq!(saving.for_mode(2).place(art, " bleed", 1), Path::new(r"D:\ut\del 1 bleed.pdf"));
     }
 }

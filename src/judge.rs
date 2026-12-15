@@ -71,6 +71,8 @@ pub struct Bad {
     pub spot: [f32; 2],
     /// Left, top, right and bottom of the logo.
     pub area: [usize; 4],
+    /// The worst few spots, the worst first, apart from each other.
+    pub spots: Vec<[f32; 2]>,
 }
 
 /// The edge pixels to look at. Taking every fifth from the list would leave out the
@@ -92,6 +94,19 @@ pub fn worst(streaks: &[([f32; 2], f32)]) -> (f32, [f32; 2]) {
     let near = streaks.iter().filter(|(p, _)| (p[0] - x).hypot(p[1] - y) < SPOT);
     let (sum, all) = near.fold(([0.0; 2], 0.0), |(sum, all), (p, odd)| ([sum[0] + p[0] * odd, sum[1] + p[1] * odd], all + odd));
     (score, sum.map(|sum| sum / all))
+}
+
+/// The worst few spots, apart from each other, the worst first.
+pub fn worst_few(streaks: &[([f32; 2], f32)], most: usize) -> Vec<[f32; 2]> {
+    // Enough of them to find the spots, quickly.
+    let mut left: Vec<([f32; 2], f32)> = streaks.iter().step_by(streaks.len() / 4000 + 1).copied().collect();
+    let mut spots = Vec::new();
+    while spots.len() < most && !left.is_empty() {
+        let (_, [x, y]) = worst(&left);
+        spots.push([x, y]);
+        left.retain(|(p, _)| (p[0] - x).hypot(p[1] - y) >= SPOT);
+    }
+    spots
 }
 
 /// Colours to compare: one for each edge pixel.
