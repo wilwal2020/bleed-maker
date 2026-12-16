@@ -917,7 +917,11 @@ impl<'a> Painter<'a, '_> {
             let at = |i: usize| list.get(i).map(|o| resolve(self.doc, o));
             match at(0)?.as_name().ok()? {
                 b"ICCBased" => {
-                    match get(self.doc, &at(1)?.as_stream().ok()?.dict, b"N").and_then(number)? as i32 {
+                    let stream = at(1)?.as_stream().ok()?;
+                    if crate::space::is_lab_profile(stream) {
+                        return None;
+                    }
+                    match get(self.doc, &stream.dict, b"N").and_then(number)? as i32 {
                         4 => Some(Space::Cmyk),
                         3 => Some(Space::Rgb),
                         1 => Some(Space::Gray),
@@ -1007,9 +1011,12 @@ impl<'a> Painter<'a, '_> {
         // Those only close to the edge of the sheet, where marks are.
         let edge = 3.8 / 2.54 * self.dpi as f32;
         let near_edge = b.left() < edge || b.top() < edge || b.right() > w - edge || b.bottom() > h - edge;
+        // Some templates have plain black targets in the corners, where artwork never is.
+        let corner = 1.2 / 2.54 * self.dpi as f32;
+        let in_corner = (b.right() <= corner || b.left() >= w - corner) && (b.bottom() <= corner || b.top() >= h - corner);
         let black = match paint.space {
             Space::Spot(..) => least > 60.0 && most - least < 40.0 && near_edge,
-            _ => least > 100.0,
+            _ => least > 100.0 || in_corner,
         };
         let is_mark = paint.shade.is_none() && b.width() <= max && b.height() <= max && k > 250.0 && black;
         self.shapes |= !is_mark && !is_hole;
@@ -1511,6 +1518,12 @@ pub mod tests {
         let tint = dictionary! { "FunctionType" => 2, "Domain" => numbers(&[0.0, 1.0]), "C0" => numbers(&[100.0, 0.0, 0.0]), "C1" => numbers(&[89.0, -5.0, 93.0]), "N" => 1 };
         let spot = Object::Array(vec!["Separation".into(), "PANTONE Yellow C".into(), lab.clone(), tint.clone().into()]);
         let inks = Object::Array(vec!["DeviceN".into(), vec!["PANTONE Yellow C".into()].into(), lab.clone(), tint.clone().into()]);
+        // Illustrator also keeps the Lab in a colour profile, which only says it has three numbers.
+        let mut profile = vec![0u8; 128];
+        profile[16..20].copy_from_slice(b"Lab ");
+        let profile = doc.add_object(Stream::new(dictionary! { "N" => 3, "Alternate" => lab.clone() }, profile));
+        let in_profile = Object::Array(vec!["ICCBased".into(), profile.into()]);
+        let profiled = Object::Array(vec!["Separation".into(), "PANTONE Yellow C".into(), in_profile, tint.clone().into()]);
         // A Lab picture, as Photoshop saves it, with and without its levels.
         let pixels = vec![227u8, 123, 221, 227, 123, 221];
         let picture = |decode: bool| {
@@ -1525,18 +1538,19 @@ pub mod tests {
         let fade = dictionary! { "FunctionType" => 2, "Domain" => numbers(&[0.0, 1.0]), "C0" => numbers(&[89.0, -5.0, 93.0]), "C1" => numbers(&[89.0, -5.0, 93.0]), "N" => 1 };
         let shading = dictionary! { "ShadingType" => 2, "ColorSpace" => lab.clone(), "Coords" => numbers(&[0.0, 0.0, 100.0, 0.0]), "Function" => fade, "Extend" => vec![true.into(), true.into()] };
         let resources = dictionary! {
-            "ColorSpace" => dictionary! { "L" => lab, "S" => spot, "N" => inks },
+            "ColorSpace" => dictionary! { "L" => lab, "S" => spot, "N" => inks, "P" => profiled },
             "XObject" => dictionary! { "A" => with_levels, "B" => without },
             "Shading" => dictionary! { "G" => shading },
         };
         let content = "/L cs 89 -5 93 sc 0 0 10 80 re f /S cs 1 scn 10 0 10 80 re f /N cs 1 scn 20 0 10 80 re f \
-                       q 10 0 0 80 30 0 cm /A Do Q q 10 0 0 80 40 0 cm /B Do Q q 50 0 10 80 re W n /G sh Q";
+                       q 10 0 0 80 30 0 cm /A Do Q q 10 0 0 80 40 0 cm /B Do Q q 50 0 10 80 re W n /G sh Q \
+                       /P cs 1 scn 60 0 10 80 re f";
         page_with(resources, content, &mut doc);
         // Measured colour is for print: it becomes CMYK also when RGB is kept.
         for keep_rgb in [false, true] {
             let drawn = draw_page(&doc, None, keep_rgb, 72.0, &Edits::default(), false).unwrap();
             assert!(!drawn.sheet.rgb);
-            for x in [5, 15, 25, 35, 45, 55] {
+            for x in [5, 15, 25, 35, 45, 55, 65] {
                 let [c, m, y, k, opacity] = drawn.sheet.pixels[40 * drawn.sheet.width + x];
                 assert!(c < 10 && m < 30 && y > 225 && k == 0 && opacity == 255, "at {x}: {:?}", [c, m, y, k]);
             }
@@ -1573,6 +1587,29 @@ pub mod tests {
         let at = |x: usize, y: usize| drawn.sheet.pixels[y * drawn.sheet.width + x];
         assert_eq!(at(50, 40)[0], 255);
         assert_eq!(at(5, 75)[4], 0);
+    }
+
+    #[test]
+    fn plain_black_targets_in_the_corners_are_marks() {
+        let mut doc = Document::with_version("1.4");
+        // A ring with a cross in each corner of a sheet of 300 by 200 points, in plain black,
+        // a black label along the left edge, and a black logo.
+        let target = |x: f64, y: f64| format!("{} {} 15 15 re {} {} 13 13 re f {} {} 0.85 15 re f {} {} 15 0.85 re f ", x, y, x + 1.0, y + 1.0, x + 7.0, y, x, y + 7.0);
+        let mut content = String::from("0 0 0 1 k ");
+        for (x, y) in [(1.0, 1.0), (284.0, 1.0), (1.0, 184.0), (284.0, 184.0)] {
+            content += &target(x, y);
+        }
+        content += "2 90 6 20 re f 100 60 100 80 re f";
+        page_of(Dictionary::new(), &content, [300, 200], &mut doc);
+        let edits = Edits { no_marks: true, ..Edits::default() };
+        let drawn = draw_page(&doc, None, false, 72.0, &edits, false).unwrap();
+        assert!(drawn.found_marks);
+        let at = |x: usize, y: usize| drawn.sheet.pixels[y * drawn.sheet.width + x];
+        for (x, y) in [(1, 1), (8, 8), (291, 8), (8, 191), (291, 191)] {
+            assert_eq!(at(x, y)[4], 0, "at {x},{y}");
+        }
+        assert_eq!(at(5, 100), [0, 0, 0, 255, 255]);
+        assert_eq!(at(150, 100), [0, 0, 0, 255, 255]);
     }
 
     #[test]

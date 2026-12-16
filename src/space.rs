@@ -71,7 +71,17 @@ impl ColourSpace {
             b"CalGray" => Some(Self::Plain(Base::Gray)),
             b"CalRGB" => Some(Self::Plain(Base::Rgb)),
             b"ICCBased" => {
-                let dict = &at(1)?.as_stream().ok()?.dict;
+                let stream = at(1)?.as_stream().ok()?;
+                let dict = &stream.dict;
+                if is_lab_profile(stream) {
+                    // Illustrator keeps the Lab of Pantone colours this way. Its white and
+                    // range are those of the Lab it gives instead, if it does.
+                    let instead = get(doc, dict, b"Alternate").and_then(|a| Self::parse_at(doc, a, depth + 1));
+                    return Some(match instead {
+                        Some(lab @ Self::Lab { .. }) => lab,
+                        _ => Self::Lab { white: [0.9642, 1.0, 0.8249], range: [-128.0, 127.0, -128.0, 127.0] },
+                    });
+                }
                 match get(doc, dict, b"N").and_then(number)? as i64 {
                     1 => Some(Self::Plain(Base::Gray)),
                     3 => Some(Self::Plain(Base::Rgb)),
@@ -184,6 +194,16 @@ impl ColourSpace {
             }
         }
     }
+}
+
+/// Whether a colour profile holds Lab, though it has three numbers like red, green and
+/// blue. The kind of colour is written at the same place in every profile.
+pub fn is_lab_profile(stream: &lopdf::Stream) -> bool {
+    let start = |bytes: &[u8]| bytes.get(16..20) == Some(b"Lab ");
+    if stream.dict.get(b"Filter").is_err() {
+        return start(&stream.content);
+    }
+    stream.decompressed_content().is_ok_and(|bytes| start(&bytes))
 }
 
 /// Measured colour to the usual red, green and blue of screens.

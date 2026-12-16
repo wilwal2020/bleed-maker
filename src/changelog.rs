@@ -30,6 +30,19 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.13.2",
+        hero: "Bouncing Boy",
+        date: "16 December 2026",
+        changes: &[
+            change(
+                "Pantone colours no longer turn white",
+                "Illustrator can keep the Lab of a Pantone colour in a colour profile. Bleed Maker read that as red, green \
+                 and blue, so a Pantone yellow became white. It is now read as Lab, and keeps its colour.",
+            ),
+            plain("Alignment marks in plain black in the corners of the sheet are found, and taken away with the others"),
+        ],
+    },
+    Release {
         version: "1.13.1",
         hero: "Color Kid",
         date: "16 December 2026",
