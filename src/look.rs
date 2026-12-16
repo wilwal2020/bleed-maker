@@ -189,13 +189,18 @@ pub fn tab(ui: &mut Ui, text: &str, chosen: bool) -> Response {
 
 /// A button that stays down.
 pub fn choice(ui: &mut Ui, text: &str, chosen: bool) -> Response {
+    choice_sized(ui, text, chosen, Vec2::ZERO)
+}
+
+/// The same, at least this large.
+pub fn choice_sized(ui: &mut Ui, text: &str, chosen: bool, size: Vec2) -> Response {
     ui.scope(|ui| {
         if chosen {
             let accent = Stroke::new(1.0, look(ui).accent);
             let widgets = &mut ui.visuals_mut().widgets;
             (widgets.inactive.bg_stroke, widgets.hovered.bg_stroke) = (accent, accent);
         }
-        ui.add(egui::Button::selectable(chosen, text).frame_when_inactive(true))
+        ui.add(egui::Button::selectable(chosen, text).frame_when_inactive(true).min_size(size))
     })
     .inner
 }

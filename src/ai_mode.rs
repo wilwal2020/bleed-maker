@@ -348,6 +348,11 @@ impl AiMode {
         (!matches!(item.state, State::Unreadable(_)) && !is_svg(&item.path)).then_some(&*item.path)
     }
 
+    /// Puts files that were made of `source` right below it.
+    pub fn put_after(&mut self, files: &[PathBuf], source: &Path) {
+        crate::parts::put_after(&mut self.items, files, source, |item| &item.path);
+    }
+
     pub fn add(&mut self, files: Vec<PathBuf>) {
         self.clearing = false;
         let mut first = None;

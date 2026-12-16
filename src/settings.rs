@@ -46,6 +46,8 @@ pub struct Settings {
     pub files_width: f32,
     /// The newest version that was started, to tell what is new.
     pub seen_version: String,
+    /// Whether to ask GitHub for a newer version at the start.
+    pub look_for_updates: bool,
     /// How files are merged: millimetres between them, and how they are laid out.
     pub merge_gap: f64,
     pub merge_way: crate::merge::Arrange,
@@ -194,8 +196,13 @@ pub struct Saving {
     pub vector: Output,
     /// Save vector artwork as an image after all.
     pub as_image: bool,
-    /// When adding bleed, each logo of a sheet in a file of its own.
+    /// When adding bleed, each logo of a sheet in a group of its own, all of them grouped
+    /// together. Or in files of their own.
     pub apart: bool,
+    pub apart_files: bool,
+    /// The same for single logos.
+    pub apart_single: bool,
+    pub apart_single_files: bool,
     /// Keep the red, green and blue of RGB artwork that bleed is added to.
     pub keep_rgb: bool,
     /// Where to save, or nothing for next to the artwork.
@@ -303,8 +310,9 @@ impl Default for Settings {
             every_size: false,
             files_width: crate::SIDE,
             seen_version: String::new(),
+            look_for_updates: true,
             merge_gap: 10.0,
-            merge_way: crate::merge::Arrange::Row,
+            merge_way: crate::merge::Arrange::Packed,
             new_logos: NewLogos::default(),
         }
     }
@@ -318,6 +326,9 @@ impl Default for Saving {
             vector: Output::BOTH,
             as_image: false,
             apart: false,
+            apart_files: false,
+            apart_single: false,
+            apart_single_files: false,
             folder: None,
             own_folders: [None, None, None],
             grouped: false,
@@ -487,6 +498,7 @@ impl Settings {
                 }
                 "merge way" => me.merge_way = crate::merge::Arrange::from_name(value).unwrap_or(me.merge_way),
                 "version seen" => me.seen_version = value.trim().to_owned(),
+                "look for updates" => me.look_for_updates = value != "no",
                 "files width" => {
                     let width = value.parse().ok().filter(|width: &f32| width.is_finite());
                     me.files_width = width.unwrap_or(me.files_width).clamp(crate::SIDE, crate::WIDEST_SIDE);
@@ -509,6 +521,9 @@ impl Settings {
                 }
                 "vector as image" => me.saving.as_image = value == "yes",
                 "each logo apart" => me.saving.apart = value == "yes",
+                "each logo apart as files" => me.saving.apart_files = value == "yes",
+                "single each logo apart" => me.saving.apart_single = value == "yes",
+                "single each logo apart as files" => me.saving.apart_single_files = value == "yes",
                 "keep rgb" => me.saving.keep_rgb = value == "yes",
                 "folder" => me.saving.folder = Some(value.into()),
                 "folder for bleed" => me.saving.own_folders[0] = Some(value.into()),
@@ -612,11 +627,15 @@ impl Settings {
             ("bleed for every size", yes_no(self.every_size)),
             ("files width", &self.files_width.to_string()),
             ("version seen", &self.seen_version),
+            ("look for updates", yes_no(self.look_for_updates)),
             ("merge spacing", &self.merge_gap.to_string()),
             ("merge way", self.merge_way.name()),
             ("new logo sizes", &self.new_logos.count.to_string()),
             ("vector as image", yes_no(saving.as_image)),
             ("each logo apart", yes_no(saving.apart)),
+            ("each logo apart as files", yes_no(saving.apart_files)),
+            ("single each logo apart", yes_no(saving.apart_single)),
+            ("single each logo apart as files", yes_no(saving.apart_single_files)),
             ("keep rgb", yes_no(saving.keep_rgb)),
             ("grouped", yes_no(saving.grouped)),
             ("bleed ending", &saving.bleed_ending),
@@ -685,6 +704,7 @@ mod tests {
             every_size: true,
             files_width: 300.0,
             seen_version: "1.9.1".into(),
+            look_for_updates: false,
             merge_gap: 2.5,
             merge_way: crate::merge::Arrange::Tallest,
             new_logos: NewLogos {
@@ -703,6 +723,9 @@ mod tests {
                 vector: Output { bleed: true, mask: false, together: true, ..Output::BOTH },
                 as_image: true,
                 apart: true,
+                apart_files: true,
+                apart_single: true,
+                apart_single_files: false,
                 keep_rgb: true,
                 folder: Some(r"D:\Trykk = klar\æøå".into()),
                 own_folders: [None, Some(r"E:\En = logo".into()), None],

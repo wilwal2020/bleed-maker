@@ -36,7 +36,9 @@ pub fn set_apart(sheet: &mut Sheet) {
 }
 
 fn is_template_black([c, m, y, k, opacity]: Pixel) -> bool {
-    opacity > 200 && k > 235 && [c, m, y].iter().all(|v| (120..=190).contains(v))
+    // Also the lighter IHT BLACK of the mask, 30 % of each under full black.
+    let (least, most) = (c.min(m).min(y), c.max(m).max(y));
+    opacity > 200 && k > 235 && (least >= 120 || least >= 60 && most - least < 40) && most <= 190
 }
 
 /// Everything joined to a pixel, if that looks like a mark.

@@ -15,7 +15,7 @@ use crate::{
     settings::{LineUp, NewLogos, Saving},
     single::{Choices, Made, Placed, Size, Source, cut, make},
     worker::{self, Parts, save_files, unless_it_breaks},
-    write::Art,
+    write::{Art, Group},
 };
 
 pub enum Command {
@@ -146,13 +146,24 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
             false => None,
         };
         let sheet = result.after.sheet();
+        let label = format!(" {}", size.name());
+        // Each logo in a group or a file of its own.
+        let pieces = if saving.apart_single { worker::pieces_of(sheet) } else { Vec::new() };
+        if pieces.len() > 1 && saving.apart_single_files {
+            let original = original.as_ref().filter(|original| (original.width, original.height) == (sheet.width, sheet.height));
+            let mask = output.mask.then_some(&result.mask[..]);
+            worker::save_each(&file, &label, saving, output, made, sheet, &pieces, original, mask, &mut new)?;
+            continue;
+        }
+        let group = (pieces.len() > 1).then(|| Group { sheet, pieces: worker::grouped(sheet, &pieces, [0, 0]) });
+        let art = group.as_ref().map_or(Art::Picture(sheet), Art::Grouped);
         let parts = Parts {
             original: original.map(Cow::Owned),
-            art: output.bleed.then_some(Art::Picture(sheet)),
+            art: output.bleed.then_some(art),
             mask: output.mask.then_some((Cow::Borrowed(&result.mask[..]), (sheet.width, sheet.height))),
             line_up: LineUp::NOTHING,
         };
-        save_files(&file, &format!(" {}", size.name()), saving, output, made, parts, &mut new)?;
+        save_files(&file, &label, saving, output, made, parts, &mut new)?;
     }
     Ok(new)
 }

@@ -110,6 +110,15 @@ pub struct Preview {
     smaller: Vec<(usize, Vec<[u8; 4]>)>,
 }
 
+impl Drop for Preview {
+    fn drop(&mut self) {
+        // A sheet of a few megapixels or more is worth handing back to Windows.
+        if self.sheet.pixels.len() > 2_000_000 {
+            crate::worker::let_go();
+        }
+    }
+}
+
 impl Preview {
     pub fn new(sheet: Sheet) -> Self {
         let mut smaller: Vec<(usize, Vec<[u8; 4]>)> = Vec::new();

@@ -145,6 +145,11 @@ impl VectorMode {
         self.selected.as_deref()
     }
 
+    /// Puts files that were made of `source` right below it.
+    pub fn put_after(&mut self, files: &[PathBuf], source: &Path) {
+        crate::parts::put_after(&mut self.items, files, source, |item| &item.path);
+    }
+
     pub fn add(&mut self, files: Vec<PathBuf>) {
         self.clearing = false;
         for path in files.iter().cloned() {
@@ -428,6 +433,7 @@ impl VectorMode {
                 moved = Some((paths, mode));
             }
             Some(Picked::Send(paths, mode)) => self.send(&paths, mode),
+            Some(Picked::Merge(_)) => {}
             Some(Picked::Background(path)) => {
                 self.select(path);
                 background = true;

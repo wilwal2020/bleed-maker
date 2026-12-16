@@ -268,8 +268,8 @@ pub struct Editor {
     draft: Edits,
     /// What the file had when the draft was taken from it, to notice a change from outside.
     known: Edits,
-    /// What was left out and clicked before, to go back to.
-    before: Vec<(LeftOut, Vec<[f32; 2]>, Vec<Erase>, Vec<Vec<[f32; 2]>>)>,
+    /// What was left out, clicked and selected before, to go back to with Ctrl+Z.
+    before: Vec<Step>,
     /// Files that are to be changed as soon as nothing is being saved.
     pending: BTreeMap<PathBuf, Edits>,
     asked: Option<(PathBuf, Edits, bool, bool)>,
@@ -287,6 +287,8 @@ pub struct Editor {
     /// A handle of what is selected is being dragged: which one, the outline before, and
     /// where it was taken.
     handle: Option<(Handle, Vec<[f32; 2]>, [f32; 2])>,
+    /// Inside of what is selected was clicked without moving it: the place.
+    clicked_inside: Option<[f32; 2]>,
     /// A rectangle or line is being drawn.
     drawing: bool,
     /// Make a file of what is selected.
@@ -324,6 +326,7 @@ impl Editor {
             more: Vec::new(),
             logos: None,
             handle: None,
+            clicked_inside: None,
             drawing: false,
             separate: false,
             separating: 0,
@@ -544,8 +547,9 @@ impl Editor {
     /// Drags a handle of what is selected. Gives true if a handle is used.
     fn drag_handle(&mut self, place: [f32; 2], pressed: bool, down: bool, here: bool, far: &dyn Fn([f32; 2], [f32; 2]) -> f32) -> bool {
         if pressed && here {
-            let found = self.handles().into_iter().filter(|&(_, at)| far(at, place) < 8.0).min_by(|a, b| far(a.1, place).total_cmp(&far(b.1, place)));
-            if let Some((handle, _)) = found {
+            let found = self.handle_at(place, far, false);
+            if let Some(handle) = found {
+                self.remember_selection();
                 self.handle = Some((handle, self.outline.clone(), place));
                 return true;
             }
@@ -553,6 +557,7 @@ impl Editor {
         let Some((handle, before, from)) = self.handle.clone() else { return false };
         let moved = [place[0] - from[0], place[1] - from[1]];
         self.outline = match handle {
+            Handle::Inside => before.iter().map(|&[x, y]| [x + moved[0], y + moved[1]]).collect(),
             Handle::Corner(at) => {
                 let mut outline = before.clone();
                 if let Some(corner) = outline.get_mut(at) {
@@ -576,21 +581,72 @@ impl Editor {
         };
         if !down {
             self.handle = None;
+            // Hardly moved: a click, which selects the logo there.
+            if handle == Handle::Inside && far(place, from) < 4.0 {
+                self.outline = before;
+                self.clicked_inside = Some(place);
+                return true;
+            }
             let kept = on_sheet_only(&self.outline);
             if kept.len() > 2 { self.outline = kept } else { self.outline = before }
         }
         true
     }
 
+    /// The handle at a place, or the inside of what is selected. Shift always starts a new
+    /// selection there.
+    fn handle_at(&self, place: [f32; 2], far: &dyn Fn([f32; 2], [f32; 2]) -> f32, adding: bool) -> Option<Handle> {
+        let found = self.handles().into_iter().filter(|&(_, at)| far(at, place) < 8.0).min_by(|a, b| far(a.1, place).total_cmp(&far(b.1, place)));
+        let inside = self.closed && !adding && self.outline.len() > 2 && is_inside(&self.outline, place);
+        found.map(|(handle, _)| handle).or(inside.then_some(Handle::Inside))
+    }
+
     fn remember(&mut self) {
-        self.before.push((left_out(&self.draft), self.draft.cut.points.clone(), self.draft.erased.clone(), self.draft.no_bleed.clone()));
+        let edits = (left_out(&self.draft), self.draft.cut.points.clone(), self.draft.erased.clone(), self.draft.no_bleed.clone());
+        self.before.push(Step::Edit(edits, self.chosen()));
+    }
+
+    /// What is selected now.
+    fn chosen(&self) -> Chosen {
+        Chosen { more: self.more.clone(), outline: self.outline.clone(), closed: self.closed }
+    }
+
+    /// Before the selection is changed, so that Ctrl+Z brings it back.
+    fn remember_selection(&mut self) {
+        let now = self.chosen();
+        if !matches!(self.before.last(), Some(Step::Selection(last)) if *last == now) {
+            self.before.push(Step::Selection(now));
+        }
+    }
+
+    /// Forgets the step just remembered if nothing was changed after all.
+    fn forget_same_selection(&mut self) {
+        if !self.drawing && self.handle.is_none() && matches!(self.before.last(), Some(Step::Selection(last)) if *last == self.chosen()) {
+            self.before.pop();
+        }
     }
 
     fn undo(&mut self) {
-        if let Some(((hidden, holes), points, erased, no_bleed)) = self.before.pop() {
-            (self.draft.hidden, self.draft.holes, self.draft.cut.points, self.draft.erased) = (hidden, holes, points, erased);
-            self.draft.no_bleed = no_bleed;
+        // A corner that is being placed goes first.
+        if self.kind == Kind::Corners && !self.closed && !self.outline.is_empty() {
+            self.outline.pop();
+            return;
         }
+        let chosen = match self.before.pop() {
+            Some(Step::Edit(((hidden, holes), points, erased, no_bleed), chosen)) => {
+                (self.draft.hidden, self.draft.holes, self.draft.cut.points, self.draft.erased) = (hidden, holes, points, erased);
+                self.draft.no_bleed = no_bleed;
+                chosen
+            }
+            Some(Step::Selection(chosen)) => chosen,
+            None => return,
+        };
+        (self.more, self.outline, self.closed) = (chosen.more, chosen.outline, chosen.closed);
+        (self.drawing, self.handle, self.clicked_inside) = (false, None, None);
+    }
+
+    fn can_undo(&self) -> bool {
+        !self.before.is_empty()
     }
 
     /// Leaves out these parts, or makes holes where they are.
@@ -717,10 +773,11 @@ impl Editor {
                         });
                     }
                     if ui.add_enabled(!self.outline.is_empty(), Button::new("Clear selection")).clicked() {
+                        self.remember_selection();
                         self.let_go();
                     }
                     ui.add_space(8.0);
-                    text(ui, "The selected part becomes its own file at the bottom of the list, or what is outside or inside it is deleted. The file itself stays as it is.");
+                    text(ui, "The selected part becomes its own file, right below this one in the list, or what is outside or inside it is deleted. The file itself stays as it is.");
                     let count = self.draft.erased.len();
                     if count > 0 {
                         ui.add_space(6.0);
@@ -766,7 +823,7 @@ impl Editor {
     fn undo_buttons(&mut self, ui: &mut Ui) {
         ui.add_space(10.0);
         ui.horizontal(|ui| {
-            if ui.add_enabled(!self.before.is_empty(), Button::new("Undo")).on_hover_text("Or press Ctrl+Z").clicked() {
+            if ui.add_enabled(self.can_undo(), Button::new("Undo")).on_hover_text("Or press Ctrl+Z").clicked() {
                 self.undo();
             }
             let about = "Brings everything back that was taken out of this file";
@@ -835,7 +892,7 @@ impl Editor {
                 Kind::Background => "Click the background. Scroll to zoom, hold Space and drag to move",
                 Kind::Object => "Click what you want to leave out. Scroll to zoom, hold Space and drag to move",
                 _ if self.closed && !self.more.is_empty() => "Press Enter to separate each of them, or Escape to clear them",
-                _ if self.closed => "Press Enter to separate it, or Escape to clear it. Hold Shift to select more",
+                _ if self.closed => "Enter separates it, Escape clears it. Drag inside it to move it, hold Shift to select more",
                 Kind::Corners if !self.outline.is_empty() => "Click the first corner to finish, Backspace takes the last one away",
                 _ => "Scroll to zoom, hold Space and drag to move",
             };
@@ -868,29 +925,89 @@ impl Editor {
             [place.x, place.y]
         };
         let moving = canvas.is_moving(ui);
+        let size = sheet * spot.zoom / scale;
+        let mut badge = None;
+        let mut over = match moving {
+            true => CursorIcon::Grab,
+            false if self.kind == Kind::Object => CursorIcon::PointingHand,
+            false => CursorIcon::Crosshair,
+        };
         if self.kind.selects() {
+            let adding = ui.input(|i| i.modifiers.shift);
             if !moving
-                && let Some(place) = self.select(ui, &canvas, on_sheet, sheet * spot.zoom / scale)
+                && let Some(place) = self.select(ui, &canvas, &on_sheet, size)
                 && let Some(Ok(picture)) = self.open.as_ref().map(|open| &open.picture)
             {
                 let preview = picture.preview();
-                if !self.pick_logo(place, &preview) && !self.more.is_empty() {
+                if !self.pick_logo(place, &preview) && !self.more.is_empty() && self.outline.is_empty() {
                     // A click beside them keeps those that were selected.
                     let last = self.more.pop().unwrap_or_default();
                     (self.outline, self.closed) = (last, true);
                 }
             }
+            if !ui.input(|i| i.pointer.any_down()) {
+                self.forget_same_selection();
+            }
             self.draw_outline(ui, &canvas, &spot, sheet);
+            if adding && !moving {
+                self.guide_lines(ui, &canvas, &spot, sheet);
+            }
+            // What pressing here would do.
+            let far = |[a, b]: [f32; 2], [c, d]: [f32; 2]| (vec2(a - c, b - d) * size).length();
+            let pointer = canvas.response.hover_pos().filter(|_| !moving);
+            let held = self.handle.as_ref().map(|(handle, ..)| *handle);
+            let under = held.or_else(|| pointer.and_then(|pointer| self.handle_at(on_sheet(pointer), &far, adding)));
+            if let Some(handle) = under.filter(|_| !self.drawing) {
+                over = handle.cursor();
+            } else if adding && !moving && !self.drawing {
+                badge = Some(Badge::Add);
+            } else if self.kind == Kind::Corners && !self.closed && self.outline.len() > 2
+                && let Some(pointer) = pointer
+                && far(self.outline[0], on_sheet(pointer)) < 9.0
+            {
+                badge = Some(Badge::Close);
+            }
         } else {
             let over = canvas.response.hover_pos().filter(|_| !moving).map(on_sheet);
             self.point(ui, &canvas, &spot, sheet, over);
+            if self.kind == Kind::Background && !moving {
+                badge = Some(Badge::Wand);
+            }
         }
-        let over = match moving {
-            true => CursorIcon::Grab,
-            false if self.kind == Kind::Object => CursorIcon::PointingHand,
-            false => CursorIcon::Crosshair,
-        };
         canvas.show_cursor(over);
+        if let Some(badge) = badge
+            && let Some(pointer) = canvas.response.hover_pos()
+        {
+            badge.draw(ui, pointer);
+        }
+    }
+
+    /// Lines from the sides of the rectangle being drawn across the whole picture, or through
+    /// the pointer before that, to line it up with something.
+    fn guide_lines(&self, ui: &Ui, canvas: &Canvas, spot: &Spot, sheet: Vec2) {
+        let scale = ui.ctx().pixels_per_point();
+        let painter = ui.painter().with_clip_rect(canvas.space);
+        let space = canvas.space;
+        let (mut across, mut down) = (Vec::new(), Vec::new());
+        if self.drawing && self.kind == Kind::Rectangle && !self.outline.is_empty() {
+            let [left, top, right, bottom] = outline_box(&self.outline);
+            let a = spot.in_window(vec2(left, top) * sheet, scale);
+            let b = spot.in_window(vec2(right, bottom) * sheet, scale);
+            (across, down) = (vec![a.y, b.y], vec![a.x, b.x]);
+        } else if !self.drawing
+            && let Some(pointer) = canvas.response.hover_pos()
+        {
+            (across, down) = (vec![pointer.y], vec![pointer.x]);
+        }
+        let accent = look(ui).accent;
+        for y in across {
+            let line = [egui::pos2(space.left(), y), egui::pos2(space.right(), y)];
+            painter.extend(Shape::dashed_line(&line, Stroke::new(1.0, accent), 6.0, 4.0));
+        }
+        for x in down {
+            let line = [egui::pos2(x, space.top()), egui::pos2(x, space.bottom())];
+            painter.extend(Shape::dashed_line(&line, Stroke::new(1.0, accent), 6.0, 4.0));
+        }
     }
 
     fn take_keys(&mut self, ui: &Ui) {
@@ -902,7 +1019,12 @@ impl Editor {
             self.undo();
         }
         if pressed(Key::Escape) {
-            if self.outline.is_empty() { self.kind = Kind::Move } else { self.let_go() }
+            if self.outline.is_empty() && self.more.is_empty() {
+                self.kind = Kind::Move;
+            } else {
+                self.remember_selection();
+                self.let_go();
+            }
         }
         if pressed(Key::Enter) && self.kind.selects() {
             if self.closed {
@@ -915,7 +1037,12 @@ impl Editor {
             // Delete is for what is inside, as in other programs.
             self.erase(false);
         } else if (pressed(Key::Backspace) || pressed(Key::Delete)) && self.kind.selects() {
-            if self.closed { self.let_go() } else if self.kind == Kind::Corners { let _ = self.outline.pop(); }
+            if self.closed {
+                self.remember_selection();
+                self.let_go();
+            } else if self.kind == Kind::Corners {
+                let _ = self.outline.pop();
+            }
         }
     }
 
@@ -930,7 +1057,7 @@ impl Editor {
 
     /// Draws the outline with the mouse. `size` is that of the sheet in the window. Gives
     /// the place of a click, which selects the logo there.
-    fn select(&mut self, ui: &Ui, canvas: &Canvas, on_sheet: impl Fn(Pos2) -> [f32; 2], size: Vec2) -> Option<[f32; 2]> {
+    fn select(&mut self, ui: &Ui, canvas: &Canvas, on_sheet: &impl Fn(Pos2) -> [f32; 2], size: Vec2) -> Option<[f32; 2]> {
         let here = canvas.response.contains_pointer();
         let adding = ui.input(|i| i.modifiers.shift);
         let (pointer, pressed, down, twice) = ui.input(|i| {
@@ -942,8 +1069,15 @@ impl Editor {
         let place = on_sheet(pointer);
         // How far apart two places are in the window.
         let far = |[a, b]: [f32; 2], [c, d]: [f32; 2]| (vec2(a - c, b - d) * size).length();
-        if self.closed && self.drag_handle(place, pressed, down, here, &far) {
-            return None;
+        // With Shift a new one is started, also inside the one there is.
+        let grabs = !adding || self.handle.is_some();
+        if self.closed && grabs && self.drag_handle(place, pressed, down, here, &far) {
+            // A click inside is like one anywhere else: it selects the logo there, or nothing.
+            let clicked = self.clicked_inside.take();
+            if clicked.is_some() {
+                self.let_go();
+            }
+            return clicked;
         }
         if self.kind == Kind::Corners {
             if here && twice && self.outline.len() > 2 {
@@ -954,6 +1088,7 @@ impl Editor {
                 return None;
             }
             if self.closed {
+                self.remember_selection();
                 self.next_selection(adding);
             }
             match self.outline.first() {
@@ -964,6 +1099,7 @@ impl Editor {
             return None;
         }
         if here && pressed {
+            self.remember_selection();
             self.next_selection(adding);
             (self.outline, self.drawing) = (vec![place], true);
         }
@@ -1037,21 +1173,10 @@ impl Editor {
             return;
         }
         // The handles to change it with.
-        let hover = canvas.response.hover_pos();
         for (handle, [x, y]) in self.handles() {
             let middle = spot.in_window(vec2(x, y) * sheet, scale);
             let size = if matches!(handle, Handle::Corner(_)) { 7.0 } else { 9.0 };
             painter.rect(Rect::from_center_size(middle, Vec2::splat(size)), 0.0, Color32::WHITE, Stroke::new(1.0, Color32::BLACK), StrokeKind::Outside);
-            if hover.is_some_and(|pointer| pointer.distance(middle) < 8.0) || self.handle.as_ref().is_some_and(|(held, ..)| *held == handle) {
-                let icon = match handle {
-                    Handle::Corner(_) => CursorIcon::Move,
-                    Handle::Side(0, _) => CursorIcon::ResizeVertical,
-                    Handle::Side(_, 0) => CursorIcon::ResizeHorizontal,
-                    Handle::Side(x, y) if x == y => CursorIcon::ResizeNwSe,
-                    Handle::Side(..) => CursorIcon::ResizeNeSw,
-                };
-                ui.ctx().set_cursor_icon(icon);
-            }
         }
         let count = self.more.len() + 1;
         let (separate, erase, clear) = canvas.bar(ui, |ui| {
@@ -1084,6 +1209,7 @@ impl Editor {
             None => {}
         }
         if clear {
+            self.remember_selection();
             self.let_go();
         }
     }
@@ -1135,6 +1261,39 @@ impl Editor {
 
 /// Without settings that do nothing.
 /// The part of an outline that is on the sheet, from 0 to 1 across and down.
+/// A small sign beside the pointer, for what a click does.
+#[derive(Clone, Copy)]
+pub enum Badge {
+    /// Adds another selection, with Shift.
+    Add,
+    /// Finishes the shape at its first corner.
+    Close,
+    /// Takes the background away.
+    Wand,
+}
+
+impl Badge {
+    pub fn draw(self, ui: &Ui, pointer: Pos2) {
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("cursor badge")));
+        let middle = pointer + vec2(14.0, 14.0);
+        painter.circle(middle, 7.0, Color32::WHITE, Stroke::new(1.0, Color32::BLACK));
+        let line = Stroke::new(1.6, Color32::BLACK);
+        match self {
+            Self::Add => {
+                painter.line_segment([middle - vec2(4.0, 0.0), middle + vec2(4.0, 0.0)], line);
+                painter.line_segment([middle - vec2(0.0, 4.0), middle + vec2(0.0, 4.0)], line);
+            }
+            Self::Close => {
+                painter.circle_stroke(middle, 3.0, line);
+            }
+            Self::Wand => {
+                painter.line_segment([middle + vec2(-3.5, 3.5), middle + vec2(2.0, -2.0)], line);
+                painter.circle_filled(middle + vec2(3.0, -3.0), 1.6, Color32::BLACK);
+            }
+        }
+    }
+}
+
 /// What can be dragged to change what is selected.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Handle {
@@ -1142,6 +1301,48 @@ enum Handle {
     Corner(usize),
     /// A side or corner of the box around it: -1, 0 or 1 across and down.
     Side(i8, i8),
+    /// Inside of it, which moves all of it.
+    Inside,
+}
+
+impl Handle {
+    fn cursor(self) -> CursorIcon {
+        match self {
+            Handle::Corner(_) | Handle::Inside => CursorIcon::Move,
+            Handle::Side(0, _) => CursorIcon::ResizeVertical,
+            Handle::Side(_, 0) => CursorIcon::ResizeHorizontal,
+            Handle::Side(x, y) if x == y => CursorIcon::ResizeNwSe,
+            Handle::Side(..) => CursorIcon::ResizeNeSw,
+        }
+    }
+}
+
+/// What is selected: those kept with Shift, the last one, and whether that is finished.
+#[derive(Clone, Debug, PartialEq)]
+struct Chosen {
+    more: Vec<Vec<[f32; 2]>>,
+    outline: Vec<[f32; 2]>,
+    closed: bool,
+}
+
+/// One step that Ctrl+Z takes back.
+enum Step {
+    /// What was left out, the clicks on the background, what was deleted, the areas without
+    /// bleed, and what was selected.
+    Edit((LeftOut, Vec<[f32; 2]>, Vec<Erase>, Vec<Vec<[f32; 2]>>), Chosen),
+    Selection(Chosen),
+}
+
+/// Whether a place is inside an outline.
+fn is_inside(outline: &[[f32; 2]], [x, y]: [f32; 2]) -> bool {
+    let mut inside = false;
+    for (i, &[ax, ay]) in outline.iter().enumerate() {
+        let [bx, by] = outline[(i + outline.len() - 1) % outline.len()];
+        if (ay > y) != (by > y) && x < (bx - ax) * (y - ay) / (by - ay) + ax {
+            inside = !inside;
+        }
+    }
+    inside
 }
 
 /// Left, top, right and bottom of an outline.
@@ -1310,11 +1511,24 @@ mod tests {
         assert!(editor.drag_handle([0.803, 0.45], false, false, true, &far));
         assert!(near(outline_box(&editor.outline), [0.2, 0.2, 0.8, 0.6]), "{:?}", editor.outline);
         assert!(editor.closed && editor.handle.is_none());
-        // Away from the handles it is not one of them, and past the sheet it is cut off.
-        assert!(!editor.drag_handle([0.5, 0.4], true, true, true, &far));
+        // Away from the handles and outside it is not one of them, and past the sheet it is cut off.
+        assert!(!editor.drag_handle([0.9, 0.9], true, true, true, &far));
         assert!(editor.drag_handle([0.2, 0.2], true, true, true, &far));
         assert!(editor.drag_handle([-0.3, 0.1], false, false, true, &far));
         assert!(near(outline_box(&editor.outline), [0.0, 0.1, 0.8, 0.6]), "{:?}", editor.outline);
+        // Inside, it is moved as a whole.
+        assert!(editor.drag_handle([0.5, 0.4], true, true, true, &far));
+        assert!(editor.drag_handle([0.55, 0.45], false, false, true, &far));
+        assert!(near(outline_box(&editor.outline), [0.05, 0.15, 0.85, 0.65]), "{:?}", editor.outline);
+        // Ctrl+Z puts it back, one step at a time.
+        editor.undo();
+        assert!(near(outline_box(&editor.outline), [0.0, 0.1, 0.8, 0.6]));
+        editor.undo();
+        assert!(near(outline_box(&editor.outline), [0.2, 0.2, 0.8, 0.6]));
+        // A click inside without moving is a click.
+        assert!(editor.drag_handle([0.5, 0.4], true, true, true, &far));
+        assert!(editor.drag_handle([0.5, 0.401], false, false, true, &far));
+        assert_eq!(editor.clicked_inside.take(), Some([0.5, 0.401]));
         // A shape drawn corner by corner has its corners as well.
         editor.kind = Kind::Corners;
         editor.outline = vec![[0.2, 0.2], [0.6, 0.3], [0.4, 0.6]];

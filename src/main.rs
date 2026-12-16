@@ -17,6 +17,9 @@ mod follow;
 mod colour_panel;
 mod changelog;
 mod func;
+mod mail;
+mod mail_pick;
+mod update;
 mod merge;
 mod heic;
 mod font;
@@ -82,7 +85,7 @@ use outline::{MOST_CHOKE, Solid};
 use editor::{Editor, Kind};
 use page::Page;
 use pages::{Pages, Ready};
-use parts::{MERGE_HEIGHT, merge_box, picked_several, 
+use parts::{
     Canvas, Checkers, Footer, Clearing, ListOptions, Picked, Progress, Row, Status, View, WHOLE_SHEET, Wishes, add_buttons, bleed_field,
     choose_files, hint, list, list_header, put_last,
     PASTE_HINT, count_saved, message, primary, show_drop, show_in_folder, status_line, view_buttons,
@@ -432,6 +435,10 @@ struct App {
     marked: Vec<PathBuf>,
     /// Looks into PDFs before they are added.
     pages: Pages,
+    /// Mails that were dropped, whose parts are being chosen.
+    mails: mail_pick::MailPick,
+    /// A newer version on GitHub, once that is known.
+    updates: update::Updates,
     /// The tool bar, and what its tools do.
     editor: Editor,
     /// The logo that was clicked in the selected file.
@@ -497,8 +504,11 @@ struct App {
     colours: colour_panel::ColourPanel,
     /// The list of what is new, if it is open, with how many versions of it are new.
     changelog: Option<usize>,
-    /// Files that are being merged, and the mode the new one goes to.
-    merging: Option<(Mode, std::thread::JoinHandle<Result<PathBuf, String>>)>,
+    /// Files that are being merged, the mode the new one goes to, how,
+    /// and the file it replaces when it is merged again.
+    merging: Option<(Mode, std::thread::JoinHandle<Result<PathBuf, String>>, Merged, Option<PathBuf>)>,
+    /// The files that were merged here, with what they were made from.
+    merged: std::collections::HashMap<PathBuf, Merged>,
     /// Where what is held is, in the window.
     held_at: Option<Pos2>,
     /// The way of working what is held is over, and what it was over when it was let go.
@@ -562,6 +572,14 @@ impl App {
             selected: None,
             marked: Vec::new(),
             pages: Pages::new(ctx),
+            mails: mail_pick::MailPick::new(ctx),
+            updates: {
+                let mut updates = update::Updates::new(ctx);
+                if settings.look_for_updates && !cfg!(test) {
+                    updates.look();
+                }
+                updates
+            },
             editor: Editor::new(ctx),
             logo: None,
             wheel: None,
@@ -600,6 +618,7 @@ impl App {
             colours: colour_panel::ColourPanel::default(),
             changelog: None,
             merging: None,
+            merged: Default::default(),
             held_at: None,
             drop_over: None,
             dropped_in: None,
@@ -614,6 +633,14 @@ impl App {
 
     /// Adds files to the list on screen, once it is known how many pages they have.
     fn drop_files(&mut self, files: Vec<PathBuf>) {
+        // Mails ask what in them to bring in.
+        let (mails, files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|file| mail::is_mail(file));
+        for mail in mails {
+            self.mails.look_into(mail);
+        }
+        if files.is_empty() {
+            return;
+        }
         self.pasted.extend(files.iter().filter(|file| paste::is_pasted(file)).cloned());
         match files.iter().any(|file| is_pdf(file)) {
             true => self.pages.look_into(files, self.mode),
@@ -749,25 +776,95 @@ impl App {
 
     /// Merges files into one new file, which is added to the mode on the screen.
     fn start_merging(&mut self, files: Vec<PathBuf>) {
+        let how = Merged { files, way: self.settings.merge_way, gap: self.settings.merge_gap };
+        self.merge_as(how, None);
+    }
+
+    /// Merges them in this way, into `into` if they were merged before.
+    fn merge_as(&mut self, how: Merged, into: Option<PathBuf>) {
         if self.merging.is_some() {
             return;
         }
-        let (way, gap) = (self.settings.merge_way, self.settings.merge_gap);
-        let work = std::thread::spawn(move || worker::unless_it_breaks(|| merge::merge(&files, way, gap)));
-        self.merging = Some((self.mode, work));
+        let (files, way, gap, to) = (how.files.clone(), how.way, how.gap, into.clone());
+        let work = std::thread::spawn(move || {
+            worker::unless_it_breaks(|| match &to {
+                Some(to) => merge::merge_into(&files, way, gap, to),
+                None => merge::merge(&files, way, gap),
+            })
+        });
+        self.merging = Some((self.mode, work, how, into));
     }
 
     /// Adds the merged file once it is there.
     fn check_merging(&mut self, ctx: &egui::Context) {
-        let Some((_, work)) = &self.merging else { return };
+        let Some((_, work, ..)) = &self.merging else { return };
         if !work.is_finished() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
             return;
         }
-        let Some((mode, work)) = self.merging.take() else { return };
+        let Some((mode, work, how, into)) = self.merging.take() else { return };
         match work.join().unwrap_or_else(|_| Err("Couldn't merge these files".into())) {
-            Ok(file) => self.add_to(mode, vec![file]),
+            Ok(file) => {
+                self.merged.insert(file.clone(), how);
+                if into.is_some() {
+                    // What was done to the old one doesn't fit the new one.
+                    edit::set(&file, edit::Edits::default());
+                    self.reopen_everywhere(ctx, &file);
+                } else {
+                    self.add_to(mode, vec![file]);
+                }
+            }
             Err(why) => self.problem = Some(why),
+        }
+    }
+
+    /// Over a merged file: how far apart and in what order its parts are,
+    /// which merges it again when changed.
+    fn merged_bar(&mut self, ui: &Ui, space: Rect) {
+        let file = self.usable().filter(|_| matches!(self.mode, Mode::Bleed | Mode::Single)).map(Path::to_owned);
+        let Some(file) = file else { return };
+        let Some(how) = self.merged.get_mut(&file) else { return };
+        let busy = self.merging.is_some();
+        let place = egui::Area::new(egui::Id::unique(("merged bar", &file))).pivot(egui::Align2::CENTER_TOP);
+        let place = place.fixed_pos(space.center_top() + vec2(0.0, 12.0)).constrain_to(space);
+        let (mut again, mut keep) = (false, false);
+        place.show(ui.ctx(), |ui| {
+            let frame = Frame::popup(ui.style()).inner_margin(Margin::symmetric(14, 10));
+            frame.show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("Merged from {} files", how.files.len())).strong())
+                        .on_hover_text(how.files.iter().map(|file| settings::short_name(file)).collect::<Vec<_>>().join("\n"));
+                    ui.separator();
+                    ui.add_enabled_ui(!busy, |ui| {
+                        ui.label("Space between");
+                        let gap = egui::DragValue::new(&mut how.gap).range(0.0..=100.0).speed(0.2).max_decimals(1).suffix(" mm");
+                        let gap = ui.add(gap).on_hover_text("How far apart the logos are. Drag or type");
+                        // Merged again once it is let go, not on every step.
+                        if gap.drag_stopped() || gap.changed() && !gap.dragged() {
+                            again = true;
+                        }
+                        ui.separator();
+                        for (way, name, about) in merge::Arrange::ALL {
+                            if ui.selectable_label(how.way == way, name).on_hover_text(about).clicked() && how.way != way {
+                                how.way = way;
+                                again = true;
+                            }
+                        }
+                    });
+                    if busy {
+                        ui.spinner();
+                    }
+                    keep = again;
+                });
+            });
+        });
+        if again {
+            let how = how.clone();
+            (self.settings.merge_gap, self.settings.merge_way) = (how.gap, how.way);
+            self.merge_as(how, Some(file));
+        }
+        if keep {
+            self.keep_settings();
         }
     }
 
@@ -788,7 +885,7 @@ impl App {
         // The list and the header work with the changed file.
         let pointer = ui.input(|i| i.pointer.latest_pos());
         let done = pointer.is_some_and(|pointer| pointer.x < self.settings.files_width || pointer.y < HEADER);
-        self.editor.blocked = self.pages.is_asking() || self.page.is_some();
+        self.editor.blocked = self.pages.is_asking() || self.mails.is_asking() || self.page.is_some();
         // What the main window has open already need not be opened again.
         let ready = match self.mode {
             Mode::Bleed => self.current().and_then(|item| item.before.as_ref()).map(Picture::preview),
@@ -807,8 +904,15 @@ impl App {
         let made = std::mem::take(&mut self.editor.made);
         if !made.is_empty() {
             self.pasted.extend(made.iter().cloned());
-            self.add_to(self.mode, made);
+            self.add_to(self.mode, made.clone());
             if let Some(file) = file {
+                // Right below the one they come from.
+                match self.mode {
+                    Mode::Bleed => crate::parts::put_after(&mut self.items, &made, &file, |item| &item.path),
+                    Mode::Single => self.single.put_after(&made, &file),
+                    Mode::Vector => self.vectors.put_after(&made, &file),
+                    Mode::Ai => self.ai.put_after(&made, &file),
+                }
                 match self.mode {
                     Mode::Bleed => self.select(file),
                     Mode::Single => self.single.select(file),
@@ -843,6 +947,9 @@ impl App {
 
     /// Adds what was looked into, and passes on what the other modes have to say.
     fn take_pages(&mut self) {
+        for why in self.mails.take() {
+            self.message = Some((why, Instant::now()));
+        }
         for ready in self.pages.take() {
             match ready {
                 Ready::Add(files, mode) => {
@@ -907,6 +1014,8 @@ impl App {
         }
         if self.fetching > 0 {
             self.message = Some(("Getting the file…".into(), Instant::now()));
+        } else if self.mails.reading > 0 {
+            self.message = Some(("Reading the mail…".into(), Instant::now()));
         }
         if let Some(files) = &self.held {
             let modes: Vec<(&str, bool)> = Mode::ALL.iter().map(|&(mode, name)| (name, mode == self.mode)).collect();
@@ -920,7 +1029,7 @@ impl App {
     /// Pastes when the keys go down, unless something is being typed.
     fn watch_paste_keys(&mut self, ui: &Ui) {
         let down = ui.input(|i| i.focused) && paste::keys_are_down();
-        if down && !self.pasting && self.page.is_none() && !self.pages.is_asking() && !ui.ctx().text_edit_focused() {
+        if down && !self.pasting && self.page.is_none() && !self.pages.is_asking() && !self.mails.is_asking() && !ui.ctx().text_edit_focused() {
             self.paste();
         }
         self.pasting = down;
@@ -1023,6 +1132,15 @@ impl App {
 
     /// Opens the file on screen first, then the others, so that they are ready
     /// when they are clicked.
+    /// The file to get ready next: of those added last, the first one after the file on the
+    /// screen, as that is the one looked at next.
+    fn next_in_line(&self, can: impl Fn(&Item) -> bool) -> Option<usize> {
+        let here = self.items.iter().position(|i| Some(&i.path) == self.selected.as_ref());
+        let after = |at: usize| here.is_some_and(|here| at > here);
+        let all = self.items.iter().enumerate().filter(|(_, i)| can(i));
+        all.max_by_key(|(at, i)| (i.batch, after(*at), std::cmp::Reverse(*at))).map(|(at, _)| at)
+    }
+
     fn open_next(&mut self) {
         if self.opening.is_some() || self.saving {
             return;
@@ -1035,10 +1153,8 @@ impl App {
         let on_screen =
             self.items.iter().position(|i| Some(&i.path) == self.selected.as_ref() && i.needs_work(wanted));
         let next = on_screen.or_else(|| {
-            // Those that were added last first.
-            let can = |i: &&(usize, &Item)| i.1.needs_work(wanted) && (i.1.before.is_some() || open < room);
-            let all: Vec<(usize, &Item)> = self.items.iter().enumerate().collect();
-            all.iter().filter(can).max_by_key(|(at, i)| (i.batch, std::cmp::Reverse(*at))).map(|(at, _)| *at)
+            let can = |i: &Item| i.needs_work(wanted) && (i.before.is_some() || open < room);
+            self.next_in_line(can)
         });
         let Some(next) = next else { return self.look_at_next() };
         while self.items[next].before.is_none() && open >= room {
@@ -1464,9 +1580,6 @@ impl App {
         };
         let artwork = on_screen.unwrap_or(example).to_owned();
         let close = page.show(ui, &mut self.settings, &artwork, self.problem.as_deref());
-        if std::mem::take(&mut page.wants_changelog) {
-            self.changelog = Some(1);
-        }
         page.unsaved |= self.settings != before;
         if self.settings.saving.keep_rgb != before.saving.keep_rgb {
             self.open_again(ui.ctx());
@@ -1573,6 +1686,11 @@ impl App {
             if right.add_enabled(!saving, Button::new("Settings")).clicked() {
                 self.open_settings();
             }
+            let about = concat!("What changed in each version. This is Bleed Maker ", env!("CARGO_PKG_VERSION"));
+            if right.add(Button::new("What's new")).on_hover_text(about).clicked() {
+                self.changelog = Some(1);
+            }
+            self.updates.button(right);
             if empty {
                 return;
             }
@@ -1694,12 +1812,11 @@ impl App {
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
             output: &mut self.settings.saving.bleed,
             as_image: None,
-            apart: Some(&mut self.settings.saving.apart),
+            apart: Some((&mut self.settings.saving.apart, &mut self.settings.saving.apart_files)),
             saved: saved.as_deref(),
             this,
         };
-        let merging = picked_several(ui, Mode::Bleed, &self.marked);
-        let room = (ui.available_height() - footer.height() - if merging { MERGE_HEIGHT } else { 0.0 }).max(60.0);
+        let room = (ui.available_height() - footer.height()).max(60.0);
         let rows = self.items.iter().map(|item| Row {
             path: &item.path,
             status: &item.status,
@@ -1716,19 +1833,7 @@ impl App {
             can_save: footer.output.any(),
         };
         let picked = list(ui, &options, &mut self.marked, rows);
-        let (mut merge, mut merge_changed) = (false, false);
-        if picked_several(ui, Mode::Bleed, &self.marked) {
-            let busy = self.saving || self.merging.is_some();
-            let settings = (&mut self.settings.merge_gap, &mut self.settings.merge_way);
-            merge = merge_box(ui, self.marked.len(), settings, busy, &mut merge_changed);
-        }
         let pressed = footer.show(ui);
-        if merge {
-            self.start_merging(self.marked.clone());
-        }
-        if merge_changed {
-            self.keep_settings();
-        }
         match picked {
             Some(Picked::Select(path)) => self.select(path),
             Some(Picked::Save(paths)) => {
@@ -1743,6 +1848,7 @@ impl App {
                 self.select(path);
                 self.editor.kind = Kind::Background;
             }
+            Some(Picked::Merge(paths)) => self.start_merging(paths),
             Some(Picked::Send(..)) | None => {}
         }
         if pressed.changed {
@@ -2080,12 +2186,19 @@ impl eframe::App for App {
         self.fix_all(ui.ctx());
         self.take_dropped(ui);
         self.check_merging(ui.ctx());
+        worker::hand_back_if_let_go();
         self.undo_keys(ui);
 
         self.watch_paste_keys(ui);
         self.show_message(ui);
         self.checkers.backdrop = self.settings.backdrop;
         self.pages.show(ui, self.settings.backdrop);
+        if !self.pages.is_asking() {
+            let brought = self.mails.show(ui, self.settings.backdrop);
+            if !brought.is_empty() {
+                self.drop_files(brought);
+            }
+        }
         if let Some(new) = self.changelog
             && changelog::show(ui, new)
         {
@@ -2153,7 +2266,12 @@ impl eframe::App for App {
         if self.editor.is_on() {
             controls.show(ui, |ui| self.editor.controls(ui));
             let canvas = egui::CentralPanel::default().frame(board);
-            canvas.show(ui, |ui| self.editor.preview(ui, &mut self.checkers));
+            canvas.show(ui, |ui| {
+                let space = ui.available_rect_before_wrap();
+                self.editor.preview(ui, &mut self.checkers);
+                // A merged file can be laid out again with any tool.
+                self.merged_bar(ui, space);
+            });
             return;
         }
         match self.mode {
@@ -2195,11 +2313,20 @@ impl eframe::App for App {
                 Mode::Ai => self.ai.preview_and_ask(ui, &self.settings, &mut self.checkers),
             }
             self.background_button(ui, space);
+            self.merged_bar(ui, space);
         });
     }
 }
 
 // ---------------------------------------------------------------------- parts
+
+/// What a merged file was made from, and how.
+#[derive(Clone)]
+struct Merged {
+    files: Vec<PathBuf>,
+    way: merge::Arrange,
+    gap: f64,
+}
 
 /// The button that finds the settings for logos, or undoes that.
 fn auto_button(ui: &mut Ui, fixing: bool, found: bool, solid: bool, settings: &Settings) -> bool {

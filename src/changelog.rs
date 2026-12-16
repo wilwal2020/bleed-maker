@@ -30,6 +30,137 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.13.0",
+        hero: "Storm",
+        date: "16 December 2026",
+        changes: &[
+            change(
+                "Updates from GitHub",
+                "When Bleed Maker starts, it asks GitHub whether there is a newer version. If there is, an Update button \
+                 appears at the top, next to What's new. Click it, and the new version is downloaded and put in place of \
+                 this one. Then click Restart, or just keep working: the new version starts the next time.\n\n\
+                 Only the newest version number is asked for, nothing about you or your files. Turn it off in Settings, \
+                 under Updates.",
+            ),
+            change(
+                "Less memory in use",
+                "Memory that a closed file used is now handed back to Windows straight away, instead of being kept by \
+                 Bleed Maker. On a PC with little memory, Photoshop and the other programs get it back, and more files can \
+                 be got ready ahead.",
+            ),
+            change(
+                "The next file is ready sooner",
+                "Files are opened and checked ahead in the background, as before, but now starting with the one right \
+                 after the file on the screen, as that is the one you go to next.",
+            ),
+            change(
+                "Parts that look alike are one logo",
+                "Large letters of a word, or a ball beside a logo, that have the same colour along their edge now count \
+                 as one logo, with one Bad bleed card, as they can have the same bleed. Pictures close together that look \
+                 different at their edges stay logos of their own.",
+            ),
+            plain("The bar at the top of a merged file also shows while another tool than Move is chosen"),
+        ],
+    },
+    Release {
+        version: "1.12.0",
+        hero: "Iron Man",
+        date: "16 December 2026",
+        changes: &[
+            change(
+                "Bring in what is in a mail",
+                "Drag a mail straight out of Outlook, or out of another mail program, and drop it on the window. Saved \
+                 mails work too: drop an .eml or .msg file, or choose one with Add files.\n\n\
+                 A window shows everything in the mail: the attachments, and the pictures in the text, each with a small \
+                 picture of it and its size. Pictures, PDFs and Illustrator files can be ticked; other files are shown but \
+                 can't be brought in. Attachments are ticked to begin with. Pictures in the text, which are mostly \
+                 signatures and logos in the footer, are not, unless the mail has nothing else.\n\n\
+                 Press Bring in, and the ticked files are added like any other file. A PDF with more pages asks which \
+                 pages, as before. A mail inside a mail is looked into as well.",
+            ),
+            change(
+                "Merge from the right-click menu",
+                "Select several files in the list with Ctrl+click or Shift+click, right-click one of them and choose \
+                 Merge these into one. The box under the list is gone.\n\n\
+                 They are fitted together as tightly as can be, for the smallest sheet: the app tries many widths and \
+                 orders and keeps the one with the least area.\n\n\
+                 While the merged file is on the screen, a bar at the top of the picture shows what it was made from. \
+                 Change Space between, or choose Smallest sheet, In a row, Grid or Tallest first, and it is merged again \
+                 right away, into the same file. Your choice is kept for the next merge.",
+            ),
+            change(
+                "Each logo in a movable group",
+                "The tick under Save, in Add bleed and now also in Single logo. The logos of a sheet are saved in one \
+                 file, each in a group of its own, inside one group of all of them, without the alignment marks.\n\n\
+                 Placed in Illustrator or InDesign, the whole sheet moves as one at first. Ungroup it, and each logo can be \
+                 moved by itself. Tick As separate files instead for a file for each logo, numbered logo 1, logo 2 and \
+                 so on.",
+            ),
+            change(
+                "The options above Save are sorted",
+                "Make has three buttons: Bleed, Mask and Original. The ones that are lit are made. Under Options are the \
+                 rest: All in one PDF, Each logo in a movable group, Path around the bleed and No empty space around it. \
+                 Ticks that only matter with another one, like Original as separate file, sit indented below it, and \
+                 only show when they do something. Close files when saved moved below the Save button.",
+            ),
+            change(
+                "Bad bleed cards",
+                "The close-ups of the worst streaks lie on top of the left side of the big picture, instead of in a column \
+                 beside it, so the picture has more room. Clicking one still zooms there.\n\n\
+                 The small picture in the top right corner shows the whole file the logo is from, with a box around the \
+                 logo, and a second box for the part the big picture shows when zoomed in.",
+            ),
+            change(
+                "Logos close together are split",
+                "Large logos that stood only a couple of millimetres apart could be taken as one logo, with one Bad bleed \
+                 card for all of them. Now the space a logo may reach across to the next depends on its size: small bits, \
+                 like the dot of an i, still join their logo, while large logos close together each get their own card.",
+            ),
+            change(
+                "Selecting",
+                "Ctrl+Z takes back the last selection, one at a time, while you select several logos. A corner of a \
+                 Lasso drawn by clicks is taken back first.\n\n\
+                 Hold Shift while drawing a rectangle, and dashed lines go out from its four sides across the picture, \
+                 so you can see what it will touch. Before you start, the lines go through the pointer.\n\n\
+                 Drag inside a selection to move it. A click inside it, without moving, selects the logo there instead.",
+            ),
+            change(
+                "The pointer shows what will happen",
+                "A plus beside the pointer when Shift or Ctrl adds to a selection, also over the list of files. A move \
+                 cross over a selection, and arrows over its handles. A closing mark next to the first corner of a Lasso. \
+                 A wand when removing a background.",
+            ),
+            change(
+                "Every page of a PDF gets a picture",
+                "When a PDF with more pages is added, some pages showed Can't be shown, because they use things the app \
+                 can't draw exactly, like some kinds of text or a rotated page. Those pages are now drawn by Windows' own \
+                 PDF reader, only for the picture to choose by. What you add is still drawn exactly, or tells you why it \
+                 can't be.",
+            ),
+            change(
+                "Alignment marks in Illustrator files",
+                "Some Illustrator files draw their registration marks in a special black colour of their own, instead of \
+                 in plain black. Those marks are now found, near the edge of the sheet, so they can be left out like any \
+                 other alignment marks.",
+            ),
+            change(
+                "A separated part goes below its file",
+                "Separate and Separate all put the new files right below the file they came from in the list, instead of \
+                 at the bottom, in every tab.",
+            ),
+            change(
+                "What's new is in the top bar",
+                "Press What's new, next to Settings, to open this list at any time. The text is larger, and the window \
+                 is as tall as the app window allows.",
+            ),
+            change(
+                "Holding Original while panning",
+                "With the Original button held down, dragging the picture kept panning when the pointer left the picture, \
+                 but the original stopped showing. Now it keeps showing until you let go.",
+            ),
+        ],
+    },
+    Release {
         version: "1.11.0",
         hero: "Arm-Fall-Off-Boy",
         date: "15 December 2026",
@@ -266,32 +397,41 @@ pub fn show(ui: &Ui, new: usize) -> bool {
     let room = ui.ctx().content_rect().size();
     let frame = Frame::new().fill(look.panel).stroke(Stroke::new(1.0, look.edge)).inner_margin(Margin::same(20));
     let shown = Modal::new(egui::Id::unique("changelog")).frame(frame).show(ui.ctx(), |ui| {
-        ui.set_width((room.x - 160.0).clamp(360.0, 620.0));
+        ui.set_width((room.x - 120.0).clamp(420.0, 900.0));
+        // Larger than the rest of the app, to read comfortably.
+        let style = ui.style_mut();
+        for (kind, size) in [(egui::TextStyle::Body, 16.5), (egui::TextStyle::Button, 16.5), (egui::TextStyle::Small, 13.5)] {
+            style.text_styles.insert(kind, egui::FontId::proportional(size));
+        }
+        style.spacing.item_spacing.y = 7.0;
+        style.spacing.icon_width = 16.0;
         let mut close = false;
         ui.horizontal(|ui| {
-            ui.label(bold("What's new", 19.0));
+            ui.label(bold("What's new", 28.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                close = ui.add(crate::parts::primary(ui, "Close")).clicked();
+                close = ui.add(crate::parts::primary(ui, "Close").min_size(egui::vec2(110.0, 38.0))).clicked();
             });
         });
         let about = "Every version gets a superhero. The bigger the change, the bigger the hero.";
         ui.label(RichText::new(about).color(look.soft));
-        ui.add_space(8.0);
-        ScrollArea::vertical().max_height((room.y - 200.0).max(200.0)).auto_shrink([false, true]).show(ui, |ui| {
+        ui.add_space(12.0);
+        // As tall as the window allows, also when little is unfolded.
+        let high = (room.y - 190.0).max(240.0);
+        ScrollArea::vertical().max_height(high).min_scrolled_height(high).auto_shrink([false, false]).show(ui, |ui| {
             for (at, release) in ALL.iter().enumerate() {
                 // The version, with its date beside it.
                 let mut title = egui::text::LayoutJob::default();
                 let (style, font, middle) = (ui.style().as_ref(), egui::FontSelection::Default, egui::Align::Center);
-                RichText::new(release.version).strong().size(15.0).append_to(&mut title, style, font.clone(), middle);
-                RichText::new(format!("  {}", release.hero)).strong().size(15.0).color(look.accent).append_to(&mut title, style, font.clone(), middle);
-                RichText::new(format!("    {}", release.date)).color(look.soft).append_to(&mut title, style, font, middle);
+                RichText::new(release.version).strong().size(21.0).append_to(&mut title, style, font.clone(), middle);
+                RichText::new(format!("  {}", release.hero)).strong().size(21.0).color(look.accent).append_to(&mut title, style, font.clone(), middle);
+                RichText::new(format!("    {}", release.date)).size(15.0).color(look.soft).append_to(&mut title, style, font, middle);
                 let header = CollapsingHeader::new(title).id_salt(release.version).default_open(at < new);
                 header.show(ui, |ui| {
                     for (number, one) in release.changes.iter().enumerate() {
                         show_change(ui, release.version, number, one);
                     }
                 });
-                ui.add_space(4.0);
+                ui.add_space(10.0);
             }
         });
         close

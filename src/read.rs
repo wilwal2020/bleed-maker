@@ -1001,7 +1001,17 @@ impl<'a> Painter<'a, '_> {
 
         let max = MARK_MAX_POINTS * (self.dpi / 72.0) as f32;
         let [c, m, y, k] = paint.ink;
-        let is_mark = paint.shade.is_none() && b.width() <= max && b.height() <= max && k > 250.0 && c.min(m).min(y) > 100.0;
+        // The rich black of the sheet template, or a spot colour that looks like a lighter
+        // one, such as the IHT BLACK of the mask.
+        let (least, most) = (c.min(m).min(y), c.max(m).max(y));
+        // Those only close to the edge of the sheet, where marks are.
+        let edge = 3.8 / 2.54 * self.dpi as f32;
+        let near_edge = b.left() < edge || b.top() < edge || b.right() > w - edge || b.bottom() > h - edge;
+        let black = match paint.space {
+            Space::Spot(..) => least > 60.0 && most - least < 40.0 && near_edge,
+            _ => least > 100.0,
+        };
+        let is_mark = paint.shade.is_none() && b.width() <= max && b.height() <= max && k > 250.0 && black;
         self.shapes |= !is_mark && !is_hole;
         let area = [left as usize, top as usize, right as usize, bottom as usize];
         let field = paint.shade.map(|at| self.shades[at].field(area));

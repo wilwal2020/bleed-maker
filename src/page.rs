@@ -39,7 +39,6 @@ pub struct Page {
     /// What is being typed for a colour of a theme.
     typed: Option<(usize, String)>,
     /// The version number was clicked, to see what is new.
-    pub wants_changelog: bool,
     /// Whether to ask if the theme should really go.
     deleting: bool,
     /// For how many frames to scroll to the colours of a theme that was just chosen.
@@ -98,7 +97,6 @@ impl Page {
             typed: None,
             deleting: false,
             scroll: 0,
-            wants_changelog: false,
         }
     }
 
@@ -124,13 +122,7 @@ impl Page {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 close |= ui.add(crate::parts::primary(ui, "Done")).clicked();
                 ui.add_space(12.0);
-                let version = eframe::egui::Button::new(RichText::new(concat!("Bleed Maker ", env!("CARGO_PKG_VERSION"))).weak()).frame(false);
-                let version = ui.add(version).on_hover_cursor(eframe::egui::CursorIcon::PointingHand).on_hover_text("See what's new");
-                if version.hovered() {
-                    let line = version.rect.shrink2(vec2(4.0, 2.0));
-                    ui.painter().hline(line.x_range(), line.bottom(), eframe::egui::Stroke::new(1.0, look::look(ui).soft));
-                }
-                self.wants_changelog |= version.clicked();
+                ui.label(RichText::new(concat!("Bleed Maker ", env!("CARGO_PKG_VERSION"))).weak());
             });
         });
         if let Some(problem) = problem {
@@ -171,6 +163,11 @@ impl Page {
             let about = "They move along while a part of the logo is on the screen, so that you don't have to scroll to them.";
             ui.add(Label::new(RichText::new(about).weak()).wrap());
             self.keys(ui, settings);
+            heading(ui, "Updates");
+            look::tick(ui, &mut settings.look_for_updates, "Look for a new version when Bleed Maker starts");
+            let about = "Asks GitHub which version is the newest. If there is a newer one, a button at the top \
+                         downloads it. Nothing about you or your files is sent.";
+            ui.add(Label::new(RichText::new(about).weak()).wrap());
             heading(ui, "Behind the mask path");
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 18.0;

@@ -11,8 +11,9 @@ use crate::{
     sheet::Sheet,
 };
 
-/// Most pixels across and down. Twice what it takes on an ordinary screen.
-const MOST: [f32; 2] = [96.0, 80.0];
+/// Most pixels across and down: enough for the list, and for the whole sheet in a corner of
+/// a logo in the bar with bad bleed.
+const MOST: [f32; 2] = [320.0, 320.0];
 /// The same for a logo, which is enough for the usual width of the bar.
 const MOST_OF_LOGO: [f32; 2] = [720.0, 720.0];
 /// For a page to choose.
@@ -47,6 +48,14 @@ impl Thumb {
 
     pub fn of_page(sheet: &Sheet) -> Self {
         Self::sample([sheet.width, sheet.height], MOST_OF_PAGE, SAMPLES_OF_LOGO, |at| sheet.visible(at))
+    }
+
+    /// For a page, from red, green, blue and opacity that isn't multiplied in yet.
+    pub fn of_page_pixels(size: [usize; 2], pixels: &[u8]) -> Self {
+        Self::sample(size, MOST_OF_PAGE, SAMPLES_OF_LOGO, |at| {
+            let [r, g, b, a] = std::array::from_fn(|i| u32::from(pixels[at * 4 + i]));
+            [r, g, b].map(|v| ((v * a + 127) / 255) as u8).into_iter().chain([a as u8]).collect::<Vec<_>>().try_into().expect("four")
+        })
     }
 
     pub fn of_logo(sheet: &Sheet) -> Self {
@@ -120,7 +129,7 @@ mod tests {
             let shape = width as f32 / height as f32;
             for thumb in [Thumb::of_sheet(&sheet), Thumb::new(&Preview::new(sheet.clone()))] {
                 let [wide, high] = thumb.size;
-                assert!(wide <= 96 && high <= 80 && (wide as f32 / high as f32 / shape - 1.0).abs() < 0.05);
+                assert!(wide <= 320 && high <= 320 && (wide as f32 / high as f32 / shape - 1.0).abs() < 0.05);
                 let opacity = |x: usize, y: usize| thumb.pixels[(y * wide + x) * 4 + 3];
                 assert_eq!([opacity(1, 1), opacity(wide - 2, high - 2)], [255, 0]);
             }

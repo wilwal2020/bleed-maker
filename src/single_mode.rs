@@ -22,7 +22,7 @@ use crate::{
     fix_controls,
     image_file::{is_image, is_pdf},
     look::{self, bold, choices as choose_one, look, slide, tick},
-    parts::{MERGE_HEIGHT, merge_box, picked_several, 
+    parts::{
         scroll_controls,
         ListOptions, Wishes, put_last,
         Canvas, Checkers, Clearing, Footer, Picked, Progress, Row, Spot, Status, View, WHOLE_SHEET, add_buttons,
@@ -288,6 +288,11 @@ impl SingleMode {
 
     pub fn selected(&self) -> Option<&Path> {
         self.selected.as_deref()
+    }
+
+    /// Puts files that were made of `source` right below it.
+    pub fn put_after(&mut self, files: &[PathBuf], source: &Path) {
+        crate::parts::put_after(&mut self.items, files, source, |item| &item.path);
     }
 
     pub fn add(&mut self, files: Vec<PathBuf>) {
@@ -602,13 +607,12 @@ impl SingleMode {
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
             output: &mut settings.saving.single,
             as_image: None,
-            apart: None,
+            apart: Some((&mut settings.saving.apart_single, &mut settings.saving.apart_single_files)),
             saved: saved.as_deref(),
             this,
         };
-        let merging = picked_several(ui, Mode::Single, &self.marked);
-        let room = (ui.available_height() - footer.height() - if merging { MERGE_HEIGHT } else { 0.0 }).max(60.0);
-        let (mut save_only, mut moved, mut background) = (None, None, false);
+        let room = (ui.available_height() - footer.height()).max(60.0);
+        let (mut save_only, mut moved, mut background, mut merge) = (None, None, false, None);
         let rows = self.items.iter().map(|item| Row {
             path: &item.path,
             status: &item.status,
@@ -636,13 +640,10 @@ impl SingleMode {
                 self.select(path);
                 background = true;
             }
+            Some(Picked::Merge(paths)) => merge = Some(paths),
             Some(Picked::Send(..)) | None => {}
         }
         let trim = footer.output.trim;
-        let (mut merge, mut merge_changed) = (None, false);
-        if picked_several(ui, Mode::Single, &self.marked) && merge_box(ui, self.marked.len(), (&mut settings.merge_gap, &mut settings.merge_way), self.saving, &mut merge_changed) {
-            merge = Some(self.marked.clone());
-        }
         let pressed = footer.show(ui);
         if settings.saving.single.trim != trim {
             self.view = WHOLE_SHEET;
@@ -660,7 +661,7 @@ impl SingleMode {
             let file = self.items[at].path.clone();
             self.save(settings, |item| item.path == file && item.status.can_save());
         }
-        Wishes { keep_settings: pressed.changed || merge_changed, paste, choose, moved, background, merge }
+        Wishes { keep_settings: pressed.changed, paste, choose, moved, background, merge }
     }
 
     /// The sizes of the logo on screen. Gives true when the settings should be kept.

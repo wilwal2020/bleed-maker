@@ -88,8 +88,8 @@ impl App {
     /// Looks for bad bleed in a file there is no room for, and makes its picture for
     /// the list. It is closed again.
     pub fn look_at_next(&mut self) {
-        let unknown = self.items.iter_mut().enumerate().filter(|(_, item)| item.is_unknown());
-        if let Some((_, item)) = unknown.max_by_key(|(at, item)| (item.batch, Reverse(*at))) {
+        if let Some(at) = self.next_in_line(Item::is_unknown) {
+            let item = &mut self.items[at];
             item.stamp = stamp(&item.path);
             item.progress = Progress::new("Checking…", 0.0, 1.0, 2.5);
             self.opening = Some(item.path.clone());
@@ -424,23 +424,18 @@ impl App {
         let picking = self.picking.as_ref().is_some_and(|(file, of)| file == path && of.contains(&logo));
         let mut picked = None;
         let card = item.cards.as_mut()?.get_mut(number)?;
+        let whole_sheet = item.thumb.as_ref();
         let id = card.id();
         let mut pressed = None;
 
         let width = ui.available_width();
         // Close-ups of the worst spots on the left, if they are wanted.
         let close_ups = card.suspect_of(logo).map_or(0, |suspect| suspect.bad.spots.len()).min(self.settings.bad.close_ups);
+        // They lie on top of the big picture, along its left side.
         let side = self.settings.bad.close_up.min(width * 0.45);
-        let room = if close_ups > 0 { width - side - GAP } else { width };
-        let column = close_ups as f32 * (side + GAP) - GAP;
-        let (canvas, column) = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = GAP;
-                let height = (room * card.shape()).max(150.0).max(column);
-                let column = (close_ups > 0).then(|| ui.allocate_exact_size(vec2(side, height), Sense::hover()).0);
-                (Canvas::sized(ui, vec2(room, height)), column)
-            })
-            .inner;
+        let tall = close_ups as f32 * (side + GAP) - GAP;
+        let height = (width * card.shape()).max(150.0).max(if close_ups > 0 { tall + 2.0 * CORNER[1] } else { 0.0 });
+        let canvas = Canvas::sized(ui, vec2(width, height));
         let wheel = match &self.card {
             Some((file, of, tool)) if file == path && *of == id => Some(*tool),
             _ => None,
@@ -456,9 +451,11 @@ impl App {
             let last = sliders.min(canvas.space.bottom()) - CORNER[0] - 2.0 * CORNER[1];
             corners = view.top().min(last).max(corners);
         }
-        // The buttons and sliders go across the whole card, below the close-ups too.
-        let left = column.map_or(canvas.space.left(), |column| column.left());
-        let lowest = column.map_or(canvas.space.bottom(), |column| column.bottom().max(canvas.space.bottom()));
+        let column = (close_ups > 0).then(|| {
+            let top = (corners + CORNER[1]).min(canvas.space.bottom() - CORNER[1] - tall).max(canvas.space.top() + CORNER[1]);
+            Rect::from_min_size(pos2(canvas.space.left() + CORNER[1], top), vec2(side, tall))
+        });
+        let (left, lowest) = (canvas.space.left(), canvas.space.bottom());
         let on_picture = (sliders < lowest).then(|| Rect::from_min_size(pos2(left, sliders), vec2(width, card.below)));
         card.near = ui.clip_rect().expand(1.5 * ui.clip_rect().height()).intersects(canvas.space);
         // What the big picture shows, for the small ones.
@@ -471,13 +468,16 @@ impl App {
             self.checkers.fill(ui, canvas.space);
             let pointer = ui.input(|i| i.pointer.hover_pos());
             let on_sliders = on_picture.is_some_and(|place| pointer.is_some_and(|pointer| place.contains(pointer)));
-            let over = canvas.response.contains_pointer() && !on_sliders;
+            let on_close_ups = column.is_some_and(|column| pointer.is_some_and(|pointer| column.contains(pointer)));
+            let over = canvas.response.contains_pointer() && !on_sliders && !on_close_ups;
             if card.has_picture(wanted) {
                 card.drawn = Some(wanted);
             }
             // Until the right one is ready the last one stays.
             let original = (self.wanted, Side::Original(logo));
-            let wants_original = picking || over && canvas.held(ui, self.settings.original);
+            // A held mouse button stays on this logo while it moves it, also past its edge.
+            let held_here = over || canvas.response.is_pointer_button_down_on() || canvas.response.dragged();
+            let wants_original = picking || held_here && canvas.held(ui, self.settings.original);
             let current = card.has_picture(if wants_original { original } else { wanted });
             let way = if wants_original && current { Some(original) } else { card.drawn };
             let drawn_way = way;
@@ -527,27 +527,40 @@ impl App {
                 self.focus = (!focused).then(|| (path.clone(), id));
                 (self.focus_ready, self.card) = (true, None);
             }
-            // A small picture of the whole logo, that shows it on its sheet.
-            let size = self.settings.bad.whole.min(canvas.space.width() / 2.0);
-            let corner = pos2(canvas.space.right() - CORNER[1] - size, corners + CORNER[1]);
-            let mini = Rect::from_min_size(corner, Vec2::splat(size));
+            // A small picture of the whole sheet the logo is on, with the logo in a box.
+            let sheet = card.shown().logos.sheet_size().map(|v| v.max(1) as f32);
+            let long = self.settings.bad.whole.min(canvas.space.width() / 2.0) * 1.3;
+            let fit = long / sheet[0].max(sheet[1]);
+            let size = vec2(sheet[0], sheet[1]) * fit;
+            let corner = pos2(canvas.space.right() - CORNER[1] - size.x, corners + CORNER[1]);
+            let mini = Rect::from_min_size(corner, size);
             let response = ui.interact(mini, ui.scope_id().with("whole logo"), Sense::click());
             self.checkers.fill(ui, mini);
             let scale = ui.ctx().pixels_per_point();
-            if let Some(shown) = picture_of(card, logo, drawn_way) {
-                let zoom = (mini.size() * scale / shown.size).min_elem() * 0.9;
-                let whole = Spot { centre: mini.center(), middle: shown.size / 2.0, zoom };
-                shown.draw(ui, mini, whole);
-                // The part that the big picture shows.
-                if let Some(main) = main_spot.filter(|_| card.view.zoom.is_some()) {
+            let on_mini = |x: f32, y: f32| mini.min + vec2(x, y) * fit;
+            if let Some(thumb) = whole_sheet {
+                let whole = Rect::from_min_max(egui::Pos2::ZERO, pos2(1.0, 1.0));
+                ui.painter().image(thumb.texture(ui.ctx()).id(), mini, whole, egui::Color32::WHITE);
+            }
+            let painter = ui.painter().with_clip_rect(mini);
+            let [l, t, r, b] = card.shown().logos.area(logo).map(|v| v as f32);
+            let around = Rect::from_min_max(on_mini(l, t), on_mini(r, b)).expand(2.0);
+            painter.rect_stroke(around, 0.0, Stroke::new(1.0, look(ui).edge), StrokeKind::Outside);
+            // The part that the big picture shows.
+            match (main_spot, card.looks_at) {
+                (Some(main), Some((_, at))) if card.view.zoom.is_some() => {
                     let half = canvas.space.size() * scale / main.zoom / 2.0;
-                    let part = Rect::from_min_max(whole.in_window(main.middle - half, scale), whole.in_window(main.middle + half, scale));
-                    ui.painter().with_clip_rect(mini).rect_stroke(part, 0.0, Stroke::new(1.5, chosen), StrokeKind::Inside);
+                    let [a, b] = [main.middle - half + at, main.middle + half + at];
+                    let part = Rect::from_min_max(on_mini(a.x, a.y), on_mini(b.x, b.y)).intersect(around.expand(40.0));
+                    painter.rect_stroke(part, 0.0, Stroke::new(1.5, chosen), StrokeKind::Outside);
+                }
+                _ => {
+                    painter.rect_stroke(around, 0.0, Stroke::new(1.5, chosen), StrokeKind::Outside);
                 }
             }
             let edge = if response.hovered() { Stroke::new(2.0, chosen) } else { Stroke::new(1.0, look(ui).edge) };
             ui.painter().rect_stroke(mini, 0.0, edge, StrokeKind::Inside);
-            let about = "Click to show it on its sheet. Drag its lower left corner to change its size";
+            let about = "The whole sheet, with this logo in a box. Click to show it there. Drag its lower left corner to change its size";
             if response.on_hover_cursor(CursorIcon::PointingHand).on_hover_text(about).clicked() {
                 pressed = Some(Pressed::ShowOnSheet);
             }
@@ -622,7 +635,8 @@ impl App {
         if !tag.is_empty() {
             let painter = outer.painter().with_clip_rect(canvas.space);
             let text = painter.layout_no_wrap(tag.into(), egui::FontId::proportional(12.0), look(outer).on_accent);
-            let at = canvas.space.left_top() + vec2(8.0, 8.0);
+            // Beside the close-ups, if they are there.
+            let at = canvas.space.left_top() + vec2(8.0 + column.map_or(0.0, |column| column.width() + CORNER[1]), 8.0);
             painter.rect_filled(Rect::from_min_size(at, text.size() + vec2(12.0, 6.0)), 0.0, look(outer).accent);
             painter.galley(at + vec2(6.0, 3.0), text, look(outer).on_accent);
         }

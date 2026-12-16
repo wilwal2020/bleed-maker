@@ -21,7 +21,7 @@ use windows::{
         System::{
             Com::{
                 COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize, DVASPECT_CONTENT, FORMATETC, IDataObject,
-                STGMEDIUM, STREAM_SEEK_SET, TYMED, TYMED_HGLOBAL, TYMED_ISTREAM,
+                STGMEDIUM, STREAM_SEEK_SET, StructuredStorage::IStorage, TYMED, TYMED_HGLOBAL, TYMED_ISTORAGE, TYMED_ISTREAM,
             },
             DataExchange::RegisterClipboardFormatW,
             Memory::{GlobalLock, GlobalSize, GlobalUnlock},
@@ -230,7 +230,7 @@ fn fetch(object: &IDataObject) -> Vec<PathBuf> {
 }
 
 fn can_be_used(file: &Path) -> bool {
-    is_image(file) || is_pdf(file)
+    is_image(file) || is_pdf(file) || crate::mail::is_mail(file)
 }
 
 /// Other programs clean up their temporary files, so it takes a copy of those.
@@ -357,9 +357,14 @@ fn plain_name(name: &str) -> String {
 }
 
 fn contents(object: &IDataObject, index: i32, size: Option<usize>) -> Option<Vec<u8>> {
-    let either = TYMED(TYMED_ISTREAM.0 | TYMED_HGLOBAL.0);
+    let either = TYMED(TYMED_ISTREAM.0 | TYMED_HGLOBAL.0 | TYMED_ISTORAGE.0);
     let medium = Medium::get(object, &wanted(kind(CFSTR_FILECONTENTS), index, either))?;
-    let found = if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
+    let found = if medium.0.tymed == TYMED_ISTORAGE.0 as u32 {
+        // Outlook hands over a mail like this.
+        // SAFETY: it says that it is one of these.
+        let storage = unsafe { (*medium.0.u.pstg).as_ref()? };
+        storage_bytes(storage)?
+    } else if medium.0.tymed == TYMED_ISTREAM.0 as u32 {
         // SAFETY: it says that it is one of these, and the length is given along.
         unsafe {
             let stream = (*medium.0.u.pstm).as_ref()?;
@@ -380,6 +385,23 @@ fn contents(object: &IDataObject, index: i32, size: Option<usize>) -> Option<Vec
         medium.read(|bytes| bytes[..size.unwrap_or(bytes.len()).min(bytes.len())].to_vec())?
     };
     (!found.is_empty()).then_some(found)
+}
+
+/// A storage as a file of its own, the way Outlook keeps mails.
+fn storage_bytes(storage: &IStorage) -> Option<Vec<u8>> {
+    use windows::Win32::System::Com::{STGM_CREATE, STGM_READWRITE, STGM_SHARE_EXCLUSIVE, StructuredStorage::StgCreateDocfile};
+    let file = std::env::temp_dir().join(format!("bleed maker mail {} {:?}.msg", std::process::id(), thread::current().id()));
+    // SAFETY: plain calls, with what they need. The new file is closed before it is read.
+    let made = unsafe {
+        StgCreateDocfile(&windows::core::HSTRING::from(file.as_os_str()), STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, None)
+            .and_then(|copy| {
+                storage.CopyTo(None, None, &copy)?;
+                copy.Commit(0)
+            })
+    };
+    let bytes = made.ok().and_then(|()| std::fs::read(&file).ok());
+    let _ = std::fs::remove_file(&file);
+    bytes
 }
 
 /// Stands in for what a mail program or a browser hands over.

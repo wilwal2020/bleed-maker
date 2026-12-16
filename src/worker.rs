@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -50,7 +51,7 @@ pub struct Suspect {
     /// this one.
     pub twin: usize,
     original: Packed,
-    logos: Arc<Logos>,
+    pub logos: Arc<Logos>,
 }
 
 /// How to show one logo.
@@ -137,6 +138,35 @@ pub enum Event {
     Saved(PathBuf, Vec<PathBuf>),
     NotSaved(PathBuf, String),
     SavingDone,
+}
+
+// Memory that was let go is kept by the allocator otherwise, and on a PC with little memory
+// other programs and the next file need it.
+
+/// Whether a large picture was let go since memory was last handed back.
+static LET_GO: AtomicBool = AtomicBool::new(false);
+/// Whether that is being done now.
+static HANDING_BACK: AtomicBool = AtomicBool::new(false);
+
+/// Tells that a large picture was let go.
+pub fn let_go() {
+    LET_GO.store(true, Ordering::Relaxed);
+}
+
+/// Hands memory back next to the window once a large picture was let go. The parallel
+/// threads hold most of it, and asking them takes a moment, so the window doesn't wait.
+pub fn hand_back_if_let_go() {
+    if HANDING_BACK.load(Ordering::Relaxed) || !LET_GO.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    HANDING_BACK.store(true, Ordering::Relaxed);
+    thread::spawn(|| {
+        // SAFETY: only asks the allocator to hand back what it doesn't use.
+        rayon::broadcast(|_| unsafe { libmimalloc_sys::mi_collect(true) });
+        HANDING_BACK.store(false, Ordering::Relaxed);
+    });
+    // What this thread let go itself, which is little and quick.
+    unsafe { libmimalloc_sys::mi_collect(false) };
 }
 
 /// The places to hand out work: for whole files, for the pictures of single logos, and
@@ -376,28 +406,16 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
         mask: mask.as_ref().map(|mask| (Cow::Borrowed(&mask[..]), size)),
         line_up,
     };
-    // Each logo in a file of its own, without the marks of the sheet.
+    // Each logo in a group or a file of its own, without the marks of the sheet.
     let pieces = if saving.apart { pieces_of(sheet) } else { Vec::new() };
-    if pieces.len() > 1 {
+    if pieces.len() > 1 && saving.apart_files {
+        let original = output.original.then(|| opened().preview.sheet());
         let mut new = Vec::new();
-        for (number, area) in pieces.into_iter().enumerate() {
-            let cropped = output.bleed.then(|| without_marks(cut_sheet(sheet, area), sheet, area));
-            let mask = mask.as_ref().map(|mask| {
-                let near = |shape: &&Shape| bounds(std::iter::once(*shape)).is_some_and(|b| overlap(b, area));
-                (Cow::Owned(mask.iter().filter(near).cloned().collect::<Vec<_>>()), size)
-            });
-            let parts = Parts {
-                original: output.original.then(|| Cow::Borrowed(opened().preview.sheet())),
-                art: cropped.as_ref().map(Art::Picture),
-                mask,
-                line_up: LineUp::NOTHING,
-            };
-            let parts = Parts { art: parts.art, ..parts.cropped(area, output) };
-            save_files(&file, &format!(" logo {}", number + 1), saving, output, made, parts, &mut new)?;
-        }
+        save_each(&file, "", saving, output, made, sheet, &pieces, original, mask.as_deref().map(|mask| &mask[..]), &mut new)?;
         return Ok(new);
     }
     let cropped;
+    let mut corner = [0, 0];
     if output.trim
         && let Some(area) = visible_area(sheet)
     {
@@ -405,11 +423,60 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
             cropped = cut_sheet(sheet, area);
             parts.art = Some(Art::Picture(&cropped));
         }
+        corner = [area[0], area[1]];
         parts = Parts { art: parts.art, ..parts.cropped(area, output) };
+    }
+    let group;
+    if pieces.len() > 1
+        && let Some(Art::Picture(whole)) = parts.art
+    {
+        group = write::Group { sheet: whole, pieces: grouped(sheet, &pieces, corner) };
+        parts.art = Some(Art::Grouped(&group));
     }
     let mut new = Vec::new();
     save_files(&file, "", saving, output, made, parts, &mut new)?;
     Ok(new)
+}
+
+/// The logos of a sheet as pictures without the marks, each with its place on the sheet
+/// when it starts at `corner`.
+pub fn grouped(sheet: &Sheet, pieces: &[[usize; 4]], corner: [usize; 2]) -> Vec<(Sheet, [usize; 2])> {
+    let one = |&area: &[usize; 4]| (without_marks(cut_sheet(sheet, area), sheet, area), [area[0].saturating_sub(corner[0]), area[1].saturating_sub(corner[1])]);
+    pieces.par_iter().map(one).collect()
+}
+
+/// Saves each logo of a sheet in files of its own, numbered in reading order. `original` is
+/// of the same size, and the mask belongs to the sheet.
+#[allow(clippy::too_many_arguments)]
+pub fn save_each(
+    file: &Path,
+    label: &str,
+    saving: &Saving,
+    output: Output,
+    made: &mut Made,
+    sheet: &Sheet,
+    pieces: &[[usize; 4]],
+    original: Option<&Sheet>,
+    mask: Option<&[Shape]>,
+    new: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let size = (sheet.width, sheet.height);
+    for (number, &area) in pieces.iter().enumerate() {
+        let cropped = output.bleed.then(|| without_marks(cut_sheet(sheet, area), sheet, area));
+        let mask = mask.map(|mask| {
+            let near = |shape: &&Shape| bounds(std::iter::once(*shape)).is_some_and(|b| overlap(b, area));
+            (Cow::Owned(mask.iter().filter(near).cloned().collect::<Vec<_>>()), size)
+        });
+        let parts = Parts {
+            original: original.filter(|_| output.original).map(Cow::Borrowed),
+            art: cropped.as_ref().map(Art::Picture),
+            mask,
+            line_up: LineUp::NOTHING,
+        };
+        let parts = Parts { art: parts.art, ..parts.cropped(area, output) };
+        save_files(file, &format!("{label} logo {}", number + 1), saving, output, made, parts, new)?;
+    }
+    Ok(())
 }
 
 /// Where the logos on a sheet are, apart from each other and from the marks, in the
@@ -555,10 +622,7 @@ pub fn save_files(
     let Parts { mut original, art, mask, line_up } = parts;
     let one_file = output.one_file();
     // Along the outside of the bleed.
-    let around = art.filter(|_| output.path).map(|art| match art {
-        Art::Picture(sheet) => trace(sheet),
-        Art::Vector(drawing) => trace(&drawing.to_sheet()),
-    });
+    let around = art.filter(|_| output.path).map(|art| trace(&art.sheet()));
     let around = around.as_deref();
     if one_file {
         // From the bottom up.
@@ -617,6 +681,135 @@ pub fn is_ours(file: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Memory in use now and at most so far, in MB.
+    fn memory_now() -> (usize, usize) {
+        use windows::Win32::System::{ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS}, Threading::GetCurrentProcess};
+        let mut counters = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: the struct says how large it is.
+        let _ = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        (counters.PagefileUsage >> 20, counters.PeakPagefileUsage >> 20)
+    }
+
+    /// Set LOOK_IN to a file to see how much memory each step of opening it takes.
+    #[test]
+    #[ignore = "needs a real file"]
+    fn memory_of_a_real_file() {
+        let file = PathBuf::from(std::env::var("LOOK_IN").unwrap());
+        println!("start: {:?}", memory_now());
+        let (before, _) = open(&file, true, false).unwrap();
+        let sheet = before.preview.sheet();
+        println!("opened {}x{}: {:?}", sheet.width, sheet.height, memory_now());
+        let mask = trace(before.preview.sheet());
+        println!("mask: {:?}", memory_now());
+        let after = Preview::new(with_bleed(&before, 3.0, &[]));
+        println!("with bleed: {:?}", memory_now());
+        drop((mask, after, before));
+        println!("all dropped: {:?}", memory_now());
+    }
+
+    /// The same, made on one thread and let go on another, like the app does.
+    #[test]
+    #[ignore = "needs a real file"]
+    fn memory_across_threads() {
+        let file = PathBuf::from(std::env::var("LOOK_IN").unwrap());
+        let (give, made) = std::sync::mpsc::channel();
+        let (poke, poked) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let (before, _) = open(&file, true, false).unwrap();
+            let after = Preview::new(with_bleed(&before, 3.0, &[]));
+            give.send((before, after)).unwrap();
+            poked.recv().unwrap();
+            // SAFETY: only asks the allocator to hand back what it doesn't use.
+            unsafe { libmimalloc_sys::mi_collect(true) };
+        });
+        let pictures = made.recv().unwrap();
+        println!("made: {:?}", memory_now());
+        drop(pictures);
+        println!("dropped here: {:?}", memory_now());
+        let start = std::time::Instant::now();
+        hand_back_if_let_go();
+        println!("the window went on after {:?}", start.elapsed());
+        while HANDING_BACK.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        println!("handed back after {:?}: {:?}", start.elapsed(), memory_now());
+        poke.send(()).unwrap();
+        worker.join().unwrap();
+        println!("handed back by the maker: {:?}", memory_now());
+    }
+
+    /// Set LOOK_IN to a file and LOOK_OUT to a folder to see what is found on a real sheet: a
+    /// small picture with the logos in boxes, and the marks in red.
+    #[test]
+    #[ignore = "needs a real file"]
+    fn look_at_a_real_file() {
+        let file = PathBuf::from(std::env::var("LOOK_IN").unwrap());
+        let start = std::time::Instant::now();
+        let sheet = load(&file, false).unwrap();
+        println!("{}x{} in {:.1?}, {} mark pixels", sheet.width, sheet.height, start.elapsed(), sheet.marks.len());
+        let logos = Arc::new(Logos::find(&sheet));
+        let suspects = suspects(&sheet, &logos);
+        println!("{} logos, {} with bad bleed", logos.count(), suspects.len());
+        for suspect in &suspects {
+            let [l, t, r, b] = suspect.bad.area;
+            println!("  logo {} at {l},{t} {}x{} score {:.0}", suspect.bad.logo, r - l, b - t, suspect.bad.score);
+        }
+        let step = 6;
+        let (w, h) = (sheet.width / step, sheet.height / step);
+        let mut picture = image::RgbImage::new(w as u32, h as u32);
+        for y in 0..h {
+            for x in 0..w {
+                let at = y * step * sheet.width + x * step;
+                let [r, g, b, a] = sheet.visible(at);
+                let mix = |v: u8| ((u32::from(v) * u32::from(a) + 255 * (255 - u32::from(a))) / 255) as u8;
+                picture.put_pixel(x as u32, y as u32, image::Rgb([mix(r), mix(g), mix(b)]));
+            }
+        }
+        for &(at, _) in &sheet.marks {
+            let (x, y) = (at % sheet.width / step, at / sheet.width / step);
+            if x < w && y < h {
+                picture.put_pixel(x as u32, y as u32, image::Rgb([255, 0, 0]));
+            }
+        }
+        for logo in 0..logos.count() {
+            let [l, t, r, b] = logos.area(logo).map(|v| v / step);
+            let colour = if suspects.iter().any(|s| s.bad.logo == logo) { [230, 0, 200] } else { [0, 170, 255] };
+            for x in l..r.min(w) {
+                for y in [t, b.saturating_sub(1)] {
+                    if y < h { picture.put_pixel(x as u32, y as u32, image::Rgb(colour)) }
+                }
+            }
+            for y in t..b.min(h) {
+                for x in [l, r.saturating_sub(1)] {
+                    if x < w { picture.put_pixel(x as u32, y as u32, image::Rgb(colour)) }
+                }
+            }
+        }
+        let name = file.file_stem().unwrap().to_string_lossy().into_owned();
+        let out = PathBuf::from(std::env::var("LOOK_OUT").unwrap());
+        picture.save(out.join(format!("{name}.png"))).unwrap();
+        // Where something is, in black, and what is nearly see-through in grey, for the area
+        // asked for, in full size.
+        if let Ok(area) = std::env::var("LOOK_AREA") {
+            let [l, t, r, b]: [usize; 4] = area.split(',').map(|v| v.parse().unwrap()).collect::<Vec<_>>().try_into().unwrap();
+            let mut map = image::RgbImage::new((r - l) as u32, (b - t) as u32);
+            for y in t..b {
+                for x in l..r {
+                    let p = sheet.pixels[y * sheet.width + x];
+                    let [rr, g, bb, _] = sheet.visible(y * sheet.width + x);
+                    let colour = match p[4] {
+                        0 => [255, 255, 255],
+                        200.. if rr > 235 && g > 235 && bb > 235 => [0, 200, 255],
+                        200.. => [0, 0, 0],
+                        _ => [255, 120, 0],
+                    };
+                    map.put_pixel((x - l) as u32, (y - t) as u32, image::Rgb(colour));
+                }
+            }
+            map.save(out.join(format!("{name} area.png"))).unwrap();
+        }
+    }
 
     #[test]
     fn each_logo_on_a_sheet_is_found_on_its_own() {
@@ -712,7 +905,11 @@ mod tests {
         let [bleed, mask, original] = [0, 1, 2].map(|at| size(&new[at]));
         assert!((bleed.0, bleed.1) == (400, 300) && bleed.2 > 124 * 104 - 200);
         assert_eq!((original, (mask.0, mask.1)), ((400, 300, 8000), (400, 300)));
-        let dots = |file: &Path| size(file).2 > 0 && read_sheet(file, false).unwrap().pixels[0][4] > 0;
+        // In the spot colour of the mask, a corner dot is read as a registration mark.
+        let dots = |file: &Path| {
+            let sheet = read_sheet(file, false).unwrap();
+            sheet.pixels[0][4] > 0 || sheet.marks.iter().any(|&(at, _)| at == 0)
+        };
         assert!(dots(&new[1]));
         // It has no registration marks.
         assert!(!dots(&try_save(all, true)[1]));
@@ -723,7 +920,8 @@ mod tests {
         assert!(trimmed.2.abs_diff(bleed.2) < 80, "{trimmed:?} {bleed:?}");
         assert!((trimmed.0, trimmed.1) == (124, 104) && (mask.0, mask.1) == (124, 104) && original == (100, 80, 8000));
         let sheet = read_sheet(&new[1], false).unwrap();
-        assert_eq!([5, 20, 110, 118].map(|x| sheet.pixels[50 * 124 + x][4] > 0), [false, true, true, false]);
+        let filled = |at: usize| sheet.pixels[at][4] > 0 || sheet.marks.iter().any(|&(mark, _)| mark == at);
+        assert_eq!([5, 20, 110, 118].map(|x| filled(50 * 124 + x)), [false, true, true, false]);
         // In one file they are all as large.
         let new = try_save(Output { together: true, ..cut }, true);
         assert!(new.len() == 1 && size(&new[0]) == trimmed, "{:?}", size(&new[0]));

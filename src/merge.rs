@@ -16,6 +16,8 @@ use crate::{
 /// How the files are laid out.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Arrange {
+    /// Packed as tightly as can be, for the smallest sheet.
+    Packed,
     Row,
     Grid,
     /// In rows, the tallest first, for the smallest sheet.
@@ -23,7 +25,8 @@ pub enum Arrange {
 }
 
 impl Arrange {
-    pub const ALL: [(Self, &str, &str); 3] = [
+    pub const ALL: [(Self, &str, &str); 4] = [
+        (Self::Packed, "Smallest sheet", "Fitted together as tightly as can be, for the smallest sheet"),
         (Self::Row, "In a row", "Side by side, from left to right"),
         (Self::Grid, "Grid", "In rows and columns, in the order of the list"),
         (Self::Tallest, "Tallest first", "In rows, the tallest first, so that the sheet is as small as can be"),
@@ -31,6 +34,7 @@ impl Arrange {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Packed => "packed",
             Self::Row => "row",
             Self::Grid => "grid",
             Self::Tallest => "tallest first",
@@ -38,7 +42,7 @@ impl Arrange {
     }
 
     pub fn from_name(name: &str) -> Option<Self> {
-        [Self::Row, Self::Grid, Self::Tallest].into_iter().find(|way| way.name() == name)
+        [Self::Packed, Self::Row, Self::Grid, Self::Tallest].into_iter().find(|way| way.name() == name)
     }
 }
 
@@ -50,6 +54,7 @@ fn failed(why: impl std::fmt::Display) -> String {
 pub fn arrange(sizes: &[[f64; 2]], way: Arrange, gap: f64) -> Vec<[f64; 2]> {
     let mut places = vec![[0.0; 2]; sizes.len()];
     match way {
+        Arrange::Packed => places = packed(sizes, gap),
         Arrange::Row => {
             let tallest = sizes.iter().map(|s| s[1]).fold(0.0, f64::max);
             let mut x = 0.0;
@@ -97,6 +102,87 @@ pub fn arrange(sizes: &[[f64; 2]], way: Arrange, gap: f64) -> Vec<[f64; 2]> {
     places
 }
 
+/// Places that fit everything into the smallest sheet that is found. Tries rows of many
+/// widths, filled from the top the way a wall is built: each one goes where it ends up highest.
+fn packed(sizes: &[[f64; 2]], gap: f64) -> Vec<[f64; 2]> {
+    if sizes.is_empty() {
+        return Vec::new();
+    }
+    let room: Vec<[f64; 2]> = sizes.iter().map(|s| [s[0] + gap, s[1] + gap]).collect();
+    let widest = room.iter().map(|s| s[0]).fold(0.0, f64::max);
+    let all: f64 = room.iter().map(|s| s[0]).sum();
+    let area: f64 = room.iter().map(|s| s[0] * s[1]).sum();
+    let mut widths: Vec<f64> = (0..=24).map(|step| widest + (all - widest) * f64::from(step) / 24.0).collect();
+    widths.extend([0.8, 0.9, 1.0, 1.1, 1.25, 1.4, 1.6].map(|part| (area.sqrt() * part).max(widest)));
+    let orders: [&dyn Fn(&usize, &usize) -> std::cmp::Ordering; 3] = [
+        &|&a, &b| room[b][1].total_cmp(&room[a][1]).then(room[b][0].total_cmp(&room[a][0])),
+        &|&a, &b| room[b][0].total_cmp(&room[a][0]).then(room[b][1].total_cmp(&room[a][1])),
+        &|&a, &b| (room[b][0] * room[b][1]).total_cmp(&(room[a][0] * room[a][1])),
+    ];
+    let mut best: Option<(f64, Vec<[f64; 2]>)> = None;
+    for order in orders {
+        let mut sorted: Vec<usize> = (0..room.len()).collect();
+        sorted.sort_by(order);
+        for &wide in &widths {
+            let places = wall(&room, &sorted, wide);
+            let right = places.iter().zip(sizes).map(|(p, s)| p[0] + s[0]).fold(0.0, f64::max);
+            let bottom = places.iter().zip(sizes).map(|(p, s)| p[1] + s[1]).fold(0.0, f64::max);
+            // The smallest sheet, and of two about as small the squarer one.
+            let score = right * bottom * (1.0 + 0.001 * (right / bottom).ln().abs());
+            if best.as_ref().is_none_or(|(least, _)| score < *least - 1e-9) {
+                best = Some((score, places));
+            }
+        }
+    }
+    best.map(|(_, places)| places).unwrap_or_default()
+}
+
+/// Fills a sheet this wide from the top, in this order. The top edge of what is there so far
+/// is kept as steps: where each starts, and how low it is.
+fn wall(room: &[[f64; 2]], order: &[usize], wide: f64) -> Vec<[f64; 2]> {
+    let mut steps: Vec<(f64, f64)> = vec![(0.0, 0.0)];
+    let mut places = vec![[0.0; 2]; room.len()];
+    for &at in order {
+        let [w, h] = room[at];
+        let lowest_under = |x: f64, steps: &[(f64, f64)]| {
+            let mut top = 0.0f64;
+            for (i, &(start, y)) in steps.iter().enumerate() {
+                let end = steps.get(i + 1).map_or(f64::INFINITY, |next| next.0);
+                if end > x + 1e-9 && start < x + w - 1e-9 {
+                    top = top.max(y);
+                }
+            }
+            top
+        };
+        let mut found: Option<(f64, f64)> = None;
+        for &(x, _) in &steps {
+            if x + w > wide + 1e-6 && x > 0.0 {
+                continue;
+            }
+            let y = lowest_under(x, &steps);
+            if found.is_none_or(|(_, best)| y < best - 1e-9) {
+                found = Some((x, y));
+            }
+        }
+        let (x, y) = found.unwrap_or((0.0, lowest_under(0.0, &steps)));
+        places[at] = [x, y];
+        // The new step, with what was under it before at its end.
+        let after = lowest_under_point(x + w, &steps);
+        steps.retain(|&(start, _)| start < x - 1e-9 || start > x + w + 1e-9);
+        steps.push((x, y + h));
+        if after.is_some() && !steps.iter().any(|&(start, _)| (start - (x + w)).abs() < 1e-9) {
+            steps.push((x + w, after.unwrap_or(0.0)));
+        }
+        steps.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    places
+}
+
+/// How low the top edge is right at this place, if there is anything there.
+fn lowest_under_point(x: f64, steps: &[(f64, f64)]) -> Option<f64> {
+    steps.iter().rev().find(|&&(start, _)| start <= x + 1e-9).map(|&(_, y)| y)
+}
+
 /// The first page of a file as a PDF of its own, with what was changed in the app.
 fn as_pdf(file: &Path, temporary: &Path) -> Result<Document, String> {
     let edits = edit::of(file);
@@ -131,6 +217,11 @@ fn place_for(first: &Path) -> PathBuf {
 /// Merges the files into a new PDF next to the first one, with `gap` millimetres between them.
 pub fn merge(files: &[PathBuf], way: Arrange, gap: f64) -> Result<PathBuf, String> {
     let first = files.first().ok_or("There are no files to merge")?;
+    merge_into(files, way, gap, &place_for(first))
+}
+
+/// The same into this file, which is replaced.
+pub fn merge_into(files: &[PathBuf], way: Arrange, gap: f64, to: &Path) -> Result<PathBuf, String> {
     let mut out = Document::with_version("1.5");
     let mut parts = Vec::new();
     for (at, file) in files.iter().enumerate() {
@@ -192,9 +283,15 @@ pub fn merge(files: &[PathBuf], way: Arrange, gap: f64) -> Result<PathBuf, Strin
     let catalog = out.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
     out.trailer.set("Root", catalog);
     out.prune_objects();
-    let to = place_for(first);
-    out.save(&to).map_err(failed)?;
-    Ok(to)
+    // Never half a file under the real name.
+    let mut temporary = to.as_os_str().to_owned();
+    temporary.push(".saving");
+    let temporary = PathBuf::from(temporary);
+    let saved = out.save(&temporary).map_err(failed).and_then(|_| std::fs::rename(&temporary, to).map_err(failed));
+    if saved.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    saved.map(|_| to.to_owned())
 }
 
 #[cfg(test)]
@@ -219,6 +316,35 @@ mod tests {
         assert_eq!(arrange(&sizes, Arrange::Row, 10.0)[..2], [[0.0, 15.0], [110.0, 0.0]]);
         // The tallest starts the first row.
         assert_eq!(arrange(&sizes, Arrange::Tallest, 10.0)[1], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_smallest_sheet_has_room_for_all_without_overlapping() {
+        let mut seed = 7u64;
+        let mut next = |most: f64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            20.0 + (seed >> 33) as f64 % most
+        };
+        for count in [2, 5, 13, 30] {
+            let sizes: Vec<[f64; 2]> = (0..count).map(|_| [next(300.0), next(200.0)]).collect();
+            let sheet = |places: &[[f64; 2]]| {
+                let right = places.iter().zip(&sizes).map(|(p, s)| p[0] + s[0]).fold(0.0, f64::max);
+                let bottom = places.iter().zip(&sizes).map(|(p, s)| p[1] + s[1]).fold(0.0, f64::max);
+                right * bottom
+            };
+            let places = arrange(&sizes, Arrange::Packed, 5.0);
+            for (i, (a, sa)) in places.iter().zip(&sizes).enumerate() {
+                assert!(a[0] >= 0.0 && a[1] >= 0.0);
+                for (b, sb) in places.iter().zip(&sizes).skip(i + 1) {
+                    let apart = a[0] + sa[0] + 4.99 <= b[0] || b[0] + sb[0] + 4.99 <= a[0] || a[1] + sa[1] + 4.99 <= b[1] || b[1] + sb[1] + 4.99 <= a[1];
+                    assert!(apart, "{count}: {a:?} {sa:?} and {b:?} {sb:?}");
+                }
+            }
+            let packed = sheet(&places);
+            for way in [Arrange::Tallest, Arrange::Grid, Arrange::Row] {
+                assert!(packed <= sheet(&arrange(&sizes, way, 5.0)) * 1.005, "{count} {way:?}");
+            }
+        }
     }
 
     #[test]

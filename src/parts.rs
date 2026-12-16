@@ -91,43 +91,10 @@ pub struct Wishes {
     pub merge: Option<Vec<PathBuf>>,
 }
 
-/// How tall the merge box is.
-pub const MERGE_HEIGHT: f32 = 150.0;
-
-/// Below the list when several files are selected: merges them into one new file. Gives
-/// true once Merge is pressed. `changed` is set when the settings for it change.
-pub fn merge_box(ui: &mut Ui, count: usize, (gap, way): (&mut f64, &mut crate::merge::Arrange), busy: bool, changed: &mut bool) -> bool {
-    use crate::merge::Arrange;
-    look::divider(ui);
-    ui.add_space(8.0);
-    let text = if busy { "Merging…".to_string() } else { format!("Merge {count} into one") };
-    let about = "Puts the artwork of the selected files side by side in one new PDF";
-    let wide = ui.available_width();
-    let merge = ui.add_enabled(!busy, Button::new(text).min_size(vec2(wide, 30.0))).on_hover_text(about).clicked();
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("Spacing").weak());
-        let gap = egui::DragValue::new(gap).range(0.0..=200.0).speed(0.5).suffix(" mm").max_decimals(1);
-        *changed |= ui.add(gap).on_hover_text("Room between the files").changed();
-    });
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        for (one, name, about) in Arrange::ALL {
-            if ui.selectable_label(*way == one, name).on_hover_text(about).clicked() {
-                *way = one;
-                *changed = true;
-            }
-        }
-    });
-    ui.add(Label::new(RichText::new("Makes a new PDF next to the first file, added to the list").small().weak()).wrap());
-    ui.add_space(4.0);
-    merge
-}
-
 /// Asks for images and PDFs.
 pub fn choose_files(title: &str) -> Option<Vec<PathBuf>> {
-    let kinds: Vec<&str> = KINDS.into_iter().chain(["pdf", "ai"]).collect();
-    crate::icon::dialog().set_title(title).add_filter("Images, PDFs and Illustrator files", &kinds).pick_files()
+    let kinds: Vec<&str> = KINDS.into_iter().chain(["pdf", "ai", "eml", "msg"]).collect();
+    crate::icon::dialog().set_title(title).add_filter("Images, PDFs, Illustrator files and mails", &kinds).pick_files()
 }
 
 /// What was done with the list.
@@ -142,6 +109,8 @@ pub enum Picked {
     Send(Vec<PathBuf>, Mode),
     /// Go to where its background can be removed.
     Background(PathBuf),
+    /// Put them together in one new file.
+    Merge(Vec<PathBuf>),
 }
 
 /// How the list looks, and what can be done with it.
@@ -197,6 +166,12 @@ pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, r
             if response.clicked() {
                 clicked = Some(at);
             }
+            // Ctrl or Shift adds files to those selected.
+            if let Some(pointer) = response.hover_pos()
+                && ui.input(|i| i.modifiers.command || i.modifiers.shift)
+            {
+                crate::editor::Badge::Add.draw(ui, pointer);
+            }
             response.context_menu(|ui| {
                 let these = if is_marked { marked.clone() } else { vec![row.path.to_owned()] };
                 picked = file_menu(ui, options, these, matches!(row.status, Status::Unreadable(_))).or(picked.take());
@@ -223,16 +198,8 @@ pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, r
                 picked = Some(Picked::Select(path));
             }
         }
-        if more || up_to {
-            ui.data_mut(|d| d.insert_temp(egui::Id::unique(("picked by hand", options.mode as u8)), marked.clone()));
-        }
     }
     picked
-}
-
-/// Whether more than one file was selected in the list by hand, and not only added together.
-pub fn picked_several(ui: &Ui, mode: Mode, marked: &[PathBuf]) -> bool {
-    marked.len() > 1 && ui.data(|d| d.get_temp::<Vec<PathBuf>>(egui::Id::unique(("picked by hand", mode as u8)))).is_some_and(|by_hand| by_hand == marked)
 }
 
 /// What can be done with files in the list.
@@ -250,6 +217,10 @@ fn file_menu(ui: &mut Ui, options: &ListOptions, files: Vec<PathBuf>, unreadable
     };
     item(ui, can_save, these("Save only this file", "Save only these # files"), &Picked::Save);
     item(ui, free, these("Remove from the list", "Remove these # from the list"), &Picked::Remove);
+    if count > 1 && matches!(options.mode, Mode::Bleed | Mode::Single) {
+        ui.separator();
+        item(ui, free, format!("Merge these {count} into one"), &Picked::Merge);
+    }
     if count == 1 {
         ui.separator();
         item(ui, !unreadable, "Remove its background".into(), &|files| Picked::Background(files[0].clone()));
@@ -275,6 +246,18 @@ fn file_menu(ui: &mut Ui, options: &ListOptions, files: Vec<PathBuf>, unreadable
 pub fn put_last<T>(items: &mut Vec<T>, files: &[PathBuf], path: impl Fn(&T) -> &PathBuf) -> Vec<PathBuf> {
     items.sort_by_key(|item| files.iter().position(|file| file == path(item)).map_or(0, |at| at + 1));
     files.iter().filter(|file| is_image(file) || is_pdf(file)).cloned().collect()
+}
+
+/// Moves these files to right below `source`, in their order, for files that were made of it.
+pub fn put_after<T>(items: &mut Vec<T>, files: &[PathBuf], source: &Path, path: impl Fn(&T) -> &PathBuf) {
+    let (mut made, rest): (Vec<T>, Vec<T>) = std::mem::take(items).into_iter().partition(|item| files.contains(path(item)));
+    made.sort_by_key(|item| files.iter().position(|file| file == path(item)));
+    let at = rest.iter().position(|item| path(item) == source).map_or(rest.len(), |at| at + 1);
+    let mut rest = rest;
+    let tail = rest.split_off(at);
+    rest.extend(made);
+    rest.extend(tail);
+    *items = rest;
 }
 
 /// Room for the picture of a file, and where the text beside it starts.
@@ -419,8 +402,8 @@ pub struct Footer<'a> {
     pub output: &'a mut Output,
     /// Whether vector artwork is saved as an image.
     pub as_image: Option<&'a mut bool>,
-    /// Whether each logo of a sheet gets a file of its own, when adding bleed.
-    pub apart: Option<&'a mut bool>,
+    /// Whether each logo of a sheet gets a group of its own, and whether a file instead.
+    pub apart: Option<(&'a mut bool, &'a mut bool)>,
     /// The last file that was made.
     pub saved: Option<&'a Path>,
     /// Whether the file on the screen can be saved by itself.
@@ -444,20 +427,41 @@ pub const PASTE_HINT: &str = "A copied image, or files copied in a folder. Ctrl+
 const LINE: f32 = 30.0;
 const THIN: f32 = 24.0;
 const GAP: f32 = 8.0;
+/// The small headings, and the buttons for what to make.
+const HEAD: f32 = 16.0;
+const CHIP: f32 = 30.0;
+/// How far a tick that belongs to the one above it is moved in.
+const INDENT: f32 = 26.0;
 
 impl Footer<'_> {
+    /// Whether the tick for the original in a file of its own is shown, as it only
+    /// does something with All in one.
+    fn shows_original_apart(&self) -> bool {
+        self.output.original && self.output.together && self.output.more_than_one()
+    }
+
     pub fn height(&self) -> f32 {
-        let lines = 6.0 + f32::from(self.as_image.is_some()) + f32::from(self.apart.is_some());
-        42.0 + lines * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP) + 20.0
+        let ticks = 4.0
+            + f32::from(self.shows_original_apart())
+            + f32::from(self.as_image.is_some())
+            + 2.0 * f32::from(self.apart.is_some());
+        let top = 2.0 * (HEAD + GAP) + CHIP + GAP + 6.0;
+        42.0 + GAP + top + ticks * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP) + 24.0
     }
 
     pub fn show(mut self, ui: &mut Ui) -> Pressed {
         let mut pressed = Pressed::default();
+        let original_apart = self.shows_original_apart();
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let wide = ui.available_width();
             let line = |ui: &mut Ui, height: f32, content: &mut dyn FnMut(&mut Ui)| {
                 let layout = Layout::left_to_right(Align::Center);
                 ui.allocate_ui_with_layout(vec2(wide, height), layout, |ui| content(ui));
+            };
+            let heading = |ui: &mut Ui, text: &str| {
+                line(ui, HEAD, &mut |ui| {
+                    ui.label(RichText::new(text).size(12.0).weak());
+                });
             };
             let text = match (self.saving, self.waiting) {
                 (true, _) => "Saving…".to_string(),
@@ -466,6 +470,13 @@ impl Footer<'_> {
             };
             ui.spacing_mut().item_spacing.y = GAP;
             let ready = !self.saving && self.output.any() && self.waiting > 0;
+            let free = !self.saving;
+            let (before, output) = (*self.output, &mut *self.output);
+            // Bottom up, so from the last line to the first. About saving, so below the button.
+            line(ui, THIN, &mut |ui| {
+                let about = "Takes files off the list once they are saved. One that couldn't be saved stays";
+                tick(ui, &mut output.close, "Close files when saved").on_hover_text(about);
+            });
             line(ui, 42.0, &mut |ui| {
                 // With more files, the one on the screen can be saved by itself beside them.
                 let alone = self.waiting > 1 && !self.saving;
@@ -478,60 +489,10 @@ impl Footer<'_> {
                     pressed.save_this = ui.add_enabled(ready && self.this, button).on_hover_text(about).clicked();
                 }
             });
-            ui.add_space(2.0);
-            let (before, output) = (*self.output, &mut *self.output);
-            line(ui, THIN, &mut |ui| {
-                let about = "Takes files off the list once they are saved. One that couldn't be saved stays";
-                tick(ui, &mut output.close, "Close files when saved").on_hover_text(about);
-            });
-            line(ui, THIN, &mut |ui| {
-                let about = "The page ends right at the artwork and its bleed, instead of where the file ends";
-                ui.add_enabled_ui(!self.saving, |ui| tick(ui, &mut output.trim, "No empty space around it")).inner.on_hover_text(about);
-            });
-            line(ui, THIN, &mut |ui| {
-                let about = "Puts a clipping path along the outside of the bleed. The mask keeps its own path, without bleed";
-                ui.add_enabled_ui(!self.saving && output.bleed, |ui| tick(ui, &mut output.path, "Path around the bleed"))
-                    .inner
-                    .on_hover_text(about)
-                    .on_disabled_hover_text("For when Bleed file is ticked");
-            });
-            line(ui, THIN, &mut |ui| {
-                let about = "Leaves the original out of the PDF with the others, and saves it as its own PDF";
-                let on = !self.saving && output.original && output.together && output.more_than_one();
-                ui.add_enabled_ui(on, |ui| tick(ui, &mut output.original_apart, "Original as separate file"))
-                    .inner
-                    .on_hover_text(about)
-                    .on_disabled_hover_text("For when both Original file and All in one are ticked");
-            });
-            line(ui, THIN, &mut |ui| {
-                ui.spacing_mut().item_spacing.x = 16.0;
-                let about = "The artwork without bleed, in the same size";
-                ui.add_enabled_ui(!self.saving, |ui| tick(ui, &mut output.original, "Original file")).inner.on_hover_text(about);
-                let about = "One PDF with a layer for each: the original at the bottom, then the artwork with bleed, and the mask path on top";
-                ui.add_enabled_ui(!self.saving && output.more_than_one(), |ui| tick(ui, &mut output.together, "All in one"))
-                    .inner
-                    .on_hover_text(about)
-                    .on_disabled_hover_text("For when more than one of the files is ticked");
-            });
-            line(ui, THIN, &mut |ui| {
-                ui.add_enabled_ui(!self.saving, |ui| {
-                    ui.spacing_mut().item_spacing.x = 16.0;
-                    tick(ui, &mut output.bleed, "Bleed file");
-                    tick(ui, &mut output.mask, "Mask file");
-                });
-            });
-            if let Some(apart) = &mut self.apart {
-                let was = **apart;
-                line(ui, THIN, &mut |ui| {
-                    let about = "Every logo on the sheet is saved in a file of its own, without the alignment marks";
-                    ui.add_enabled_ui(!self.saving, |ui| tick(ui, apart, "Each logo as its own file")).inner.on_hover_text(about);
-                });
-                pressed.changed |= was != **apart;
-                pressed.again |= was != **apart;
-            }
+            ui.add_space(6.0);
             if let Some(as_image) = &mut self.as_image {
                 let was = **as_image;
-                let on = !self.saving && output.bleed;
+                let on = free && output.bleed;
                 line(ui, THIN, &mut |ui| {
                     ui.label("Save as");
                     ui.add_enabled_ui(on, |ui| {
@@ -543,6 +504,69 @@ impl Footer<'_> {
                 pressed.changed |= was != **as_image;
                 pressed.again |= was != **as_image;
             }
+            line(ui, THIN, &mut |ui| {
+                let about = "The page ends right at the artwork and its bleed, instead of where the file ends";
+                ui.add_enabled_ui(free, |ui| tick(ui, &mut output.trim, "No empty space around it")).inner.on_hover_text(about);
+            });
+            line(ui, THIN, &mut |ui| {
+                let about = "Puts a clipping path along the outside of the bleed. The mask keeps its own path, without bleed";
+                ui.add_enabled_ui(free && output.bleed, |ui| tick(ui, &mut output.path, "Path around the bleed"))
+                    .inner
+                    .on_hover_text(about)
+                    .on_disabled_hover_text("For when Bleed is chosen above");
+            });
+            if let Some((apart, files)) = &mut self.apart {
+                let was = (**apart, **files);
+                line(ui, THIN, &mut |ui| {
+                    ui.add_space(INDENT);
+                    let about = "Every logo gets a file of its own instead, numbered logo 1, logo 2 and so on";
+                    ui.add_enabled_ui(free && **apart, |ui| tick(ui, files, "As separate files instead"))
+                        .inner
+                        .on_hover_text(about)
+                        .on_disabled_hover_text("For when Each logo in a movable group is ticked");
+                });
+                line(ui, THIN, &mut |ui| {
+                    let about = "Every logo on the sheet is a group of its own, and all of them are grouped together, without \
+                                 the alignment marks. In another program the whole sheet moves at first; ungroup it to move \
+                                 the logos one by one";
+                    ui.add_enabled_ui(free, |ui| tick(ui, apart, "Each logo in a movable group")).inner.on_hover_text(about);
+                });
+                let now = (**apart, **files);
+                pressed.changed |= was != now;
+                pressed.again |= was != now;
+            }
+            if original_apart {
+                line(ui, THIN, &mut |ui| {
+                    ui.add_space(INDENT);
+                    let about = "Leaves the original out of the PDF with the others, and saves it as its own PDF";
+                    ui.add_enabled_ui(free, |ui| tick(ui, &mut output.original_apart, "Original as separate file")).inner.on_hover_text(about);
+                });
+            }
+            line(ui, THIN, &mut |ui| {
+                let about = "One PDF with a layer for each: the original at the bottom, then the artwork with bleed, and the mask path on top";
+                ui.add_enabled_ui(free && output.more_than_one(), |ui| tick(ui, &mut output.together, "All in one PDF, as layers"))
+                    .inner
+                    .on_hover_text(about)
+                    .on_disabled_hover_text("For when more than one of Bleed, Mask and Original is chosen");
+            });
+            heading(ui, "Options");
+            line(ui, CHIP, &mut |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let size = vec2((wide - 12.0) / 3.0, CHIP);
+                ui.add_enabled_ui(free, |ui| {
+                    let chips: [(&mut bool, &str, &str); 3] = [
+                        (&mut output.bleed, "Bleed", "The artwork with bleed"),
+                        (&mut output.mask, "Mask", "A file with only the mask path"),
+                        (&mut output.original, "Original", "The artwork without bleed, in the same size"),
+                    ];
+                    for (on, name, about) in chips {
+                        if look::choice_sized(ui, name, *on, size).on_hover_text(about).clicked() {
+                            *on = !*on;
+                        }
+                    }
+                });
+            });
+            heading(ui, "Make");
             pressed.changed |= before != *output;
             pressed.again |= output.bleed && !before.bleed
                 || output.mask && !before.mask
@@ -648,9 +672,11 @@ fn about_drop(files: &[PathBuf]) -> (String, String, bool) {
         // A browser only tells once it is let go.
         return ("Drop to add this file".into(), String::new(), true);
     }
-    let usable: Vec<&PathBuf> = files.iter().filter(|file| is_image(file) || is_pdf(file)).collect();
+    let usable: Vec<&PathBuf> = files.iter().filter(|file| is_image(file) || is_pdf(file) || crate::mail::is_mail(file)).collect();
+    let mails = usable.iter().filter(|file| crate::mail::is_mail(file)).count();
     let title = match usable.len() {
-        0 => return ("This can't be added".into(), "Only PDFs and images".into(), false),
+        0 => return ("This can't be added".into(), "Only PDFs, images and mails".into(), false),
+        1 if mails == 1 => "Drop to see what is in this mail".into(),
         1 => "Drop to add this file".into(),
         n => format!("Drop to add {n} files"),
     };

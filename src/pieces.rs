@@ -41,15 +41,62 @@ pub fn show_pages(file: &Path, mut show: impl FnMut(u32, Option<Thumb>) -> bool)
     let Ok(doc) = pdf::open(file) else { return };
     for page in doc.get_pages().into_keys() {
         let drawn = crate::worker::unless_it_breaks(|| draw_page(&doc, Some(page), false, SMALL, &Edits::default(), false));
-        let thumb = drawn.ok().map(|drawn| {
-            let mut sheet = drawn.sheet;
-            crate::bleed::paint_marks(&mut sheet);
-            Thumb::of_page(&sheet)
-        });
+        let thumb = match drawn {
+            Ok(drawn) => {
+                let mut sheet = drawn.sheet;
+                crate::bleed::paint_marks(&mut sheet);
+                Some(Thumb::of_page(&sheet))
+            }
+            // Only to choose by, so it need not be exact.
+            Err(_) => drawn_by_windows(file, page),
+        };
         if !show(page, thumb) {
             return;
         }
     }
+}
+
+/// A page drawn by Windows, which shows more than can be drawn exactly here, but only
+/// on screen.
+fn drawn_by_windows(file: &Path, page: u32) -> Option<Thumb> {
+    use windows::{
+        Data::Pdf::{PdfDocument, PdfPageRenderOptions},
+        Storage::{
+            StorageFile,
+            Streams::{DataReader, InMemoryRandomAccessStream},
+        },
+        Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
+        core::HSTRING,
+    };
+    /// Pixels on the long side, more than are shown so that it is smooth.
+    const LONG: f64 = 560.0;
+    let whole = std::path::absolute(file).ok()?;
+    // SAFETY: undone below, on the same thread.
+    let ready = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let drawn = (|| -> windows::core::Result<image::RgbaImage> {
+        let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(whole.as_os_str()))?.join()?;
+        let doc = PdfDocument::LoadFromFileAsync(&file)?.join()?;
+        let page = doc.GetPage(page.saturating_sub(1))?;
+        let size = page.Size()?;
+        let scale = LONG / f64::from(size.Width.max(size.Height)).max(1.0);
+        let options = PdfPageRenderOptions::new()?;
+        options.SetDestinationWidth((f64::from(size.Width) * scale).round().max(1.0) as u32)?;
+        options.SetDestinationHeight((f64::from(size.Height) * scale).round().max(1.0) as u32)?;
+        let stream = InMemoryRandomAccessStream::new()?;
+        page.RenderWithOptionsToStreamAsync(&stream, &options)?.join()?;
+        let length = stream.Size()? as u32;
+        let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0)?)?;
+        reader.LoadAsync(length)?.join()?;
+        let mut bytes = vec![0; length as usize];
+        reader.ReadBytes(&mut bytes)?;
+        image::load_from_memory(&bytes).map(|picture| picture.to_rgba8()).map_err(|_| windows::core::Error::empty())
+    })();
+    if ready {
+        // SAFETY: it was started above.
+        unsafe { CoUninitialize() };
+    }
+    let picture = drawn.ok()?;
+    Some(Thumb::of_page_pixels([picture.width() as usize, picture.height() as usize], picture.as_raw()))
 }
 
 /// Each of these pages as a file of its own.
@@ -319,5 +366,44 @@ mod tests {
         let filled = drawn.sheet.pixels.iter().filter(|pixel| pixel[4] > 200).count();
         assert!(filled.abs_diff(125 * 125) < 600, "{filled}");
         [file, piece, second].iter().for_each(|file| std::fs::remove_file(file).unwrap());
+    }
+}
+
+#[cfg(test)]
+mod every_page {
+    /// Draws each page of the PDFs in LOOK_IN, a folder, and tells which can't be drawn.
+    #[test]
+    #[ignore = "needs real files"]
+    fn every_page_can_be_shown() {
+        let Ok(folder) = std::env::var("LOOK_IN") else { return };
+        for file in std::fs::read_dir(folder).unwrap().flatten().map(|entry| entry.path()) {
+            if !crate::image_file::is_pdf(&file) {
+                continue;
+            }
+            let pages = super::count_pages(&file);
+            let start = std::time::Instant::now();
+            let doc = crate::pdf::open(&file);
+            let Ok(doc) = doc else {
+                println!("{}: can't open: {:?}", file.display(), doc.err());
+                continue;
+            };
+            for page in doc.get_pages().into_keys() {
+                let drawn = crate::worker::unless_it_breaks(|| super::draw_page(&doc, Some(page), false, 36.0, &crate::edit::Edits::default(), false));
+                if drawn.is_err() && super::drawn_by_windows(&file, page).is_none() {
+                    println!("{} page {page} can't be shown", file.display());
+                }
+            }
+            if let Ok(out) = std::env::var("LOOK_OUT")
+                && let Some(thumb) = super::drawn_by_windows(&file, 1)
+            {
+                let size = thumb.size();
+                let mut picture = image::RgbaImage::new(size.x as u32, size.y as u32);
+                for (x, y, pixel) in picture.enumerate_pixels_mut() {
+                    pixel.0 = thumb.pixel(x as usize, y as usize);
+                }
+                picture.save(format!("{out}/{}.png", file.file_stem().unwrap().to_string_lossy())).unwrap();
+            }
+            println!("{}: {pages} pages in {:.1?}", file.file_name().unwrap().to_string_lossy(), start.elapsed());
+        }
     }
 }

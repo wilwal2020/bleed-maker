@@ -118,13 +118,33 @@ fn pictures(sheet: &Sheet, opacity_at: usize) -> [Vec<u8>; 2] {
 pub enum Art<'a> {
     Picture(&'a Sheet),
     Vector(&'a Drawing),
+    /// Each logo as a picture of its own, in a group of its own, and all of them in one
+    /// group.
+    Grouped(&'a Group<'a>),
+}
+
+/// The logos of a sheet, each with its place on it.
+pub struct Group<'a> {
+    pub sheet: &'a Sheet,
+    pub pieces: Vec<(Sheet, [usize; 2])>,
+}
+
+impl Art<'_> {
+    /// All of it as one picture or drawing.
+    pub fn sheet(&self) -> std::borrow::Cow<'_, Sheet> {
+        match self {
+            Art::Picture(sheet) => std::borrow::Cow::Borrowed(*sheet),
+            Art::Grouped(group) => std::borrow::Cow::Borrowed(group.sheet),
+            Art::Vector(drawing) => std::borrow::Cow::Owned(drawing.to_sheet()),
+        }
+    }
 }
 
 /// Saves the artwork on its own. `around` is the path to put around it, if it gets one.
 pub fn save_art(art: Art, around: Option<&[Shape]>, to: &Path) -> std::io::Result<()> {
     match art {
         Art::Picture(sheet) => save_picture(sheet, around, DPI, SIGNATURE, to),
-        Art::Vector(_) => save_layers(&[("Artwork", art)], around, None, SIGNATURE, to),
+        Art::Vector(_) | Art::Grouped(_) => save_layers(&[("Artwork", art)], around, None, SIGNATURE, to),
     }
 }
 
@@ -145,6 +165,7 @@ fn save_layers(
 ) -> std::io::Result<()> {
     let (w, h) = match arts[0].1 {
         Art::Picture(sheet) => (sheet.width, sheet.height),
+        Art::Grouped(group) => (group.sheet.width, group.sheet.height),
         Art::Vector(drawing) => (drawing.width, drawing.height),
     };
     let (wide, high) = (points(w), points(h));
@@ -194,6 +215,40 @@ fn save_layers(
                     spaces += &format!(" /Default{name} [/ICCBased {profile} 0 R]");
                 }
                 filled.push((opacity_at, opacity));
+            }
+            Art::Grouped(group) => {
+                if let Some(profile) = group.sheet.profile.as_ref().filter(|_| spaces.is_empty()) {
+                    let (name, channels) = colours(group.sheet);
+                    let profile = add(stream(&format!("/N {channels}"), profile));
+                    spaces += &format!(" /Default{name} [/ICCBased {profile} 0 R]");
+                }
+                let own = if spaces.is_empty() { String::new() } else { format!(" /ColorSpace <<{spaces} >>") };
+                let (mut forms, mut inside) = (String::new(), String::new());
+                for (n, (piece, [x, y])) in group.pieces.iter().enumerate() {
+                    let opacity_at = add(Vec::new());
+                    let [inks, opacity] = pictures(piece, opacity_at);
+                    let inks = add(inks);
+                    filled.push((opacity_at, opacity));
+                    let (left, bottom) = (points(*x), high - points(y + piece.height));
+                    let (wide, tall) = (points(piece.width), points(piece.height));
+                    // A box around it as well, which programs such as Illustrator keep as a group.
+                    let content = format!(
+                        "q\n{left:.6} {bottom:.6} {wide:.6} {tall:.6} re W n\n{wide:.6} 0 0 {tall:.6} {left:.6} {bottom:.6} cm\n/Im0 Do\nQ\n"
+                    );
+                    let head = format!(
+                        "/Type /XObject /Subtype /Form /BBox [{left:.6} {bottom:.6} {:.6} {:.6}] /Resources << /XObject << /Im0 {inks} 0 R >>{own} >>",
+                        left + wide,
+                        bottom + tall
+                    );
+                    let form = add(stream(&head, content.as_bytes()));
+                    forms += &format!(" /L{n} {form} 0 R");
+                    inside += &format!("/L{n} Do\n");
+                }
+                let content = format!("q\n0 0 {wide:.6} {high:.6} re W n\n{inside}Q\n");
+                let head = format!("/Type /XObject /Subtype /Form /BBox [0 0 {wide:.6} {high:.6}] /Resources << /XObject <<{forms} >>{own} >>");
+                let all = add(stream(&head, content.as_bytes()));
+                pictures_used += &format!(" /Im{i} {all} 0 R");
+                page += &format!("q\n/Im{i} Do\nQ\n");
             }
             Art::Vector(drawing) => {
                 for layer in &drawing.layers {
@@ -490,6 +545,35 @@ mod tests {
             assert!(!inks.rgb && (inks.pixels == sheet.pixels) != rgb);
             std::fs::remove_file(&file).unwrap();
         }
+    }
+
+    #[test]
+    fn each_logo_can_be_a_group_of_its_own() {
+        let mut sheet = Sheet::new(400, 300);
+        for (i, p) in sheet.pixels.iter_mut().enumerate() {
+            let (x, y) = (i % 400, i / 400);
+            if (20..150).contains(&x) && (30..200).contains(&y) || (220..380).contains(&x) && (100..280).contains(&y) {
+                *p = [(x % 251) as u8, (y % 241) as u8, 40, 10, 255];
+            }
+        }
+        sheet.profile = Some(vec![1, 2, 3]);
+        let pieces = crate::worker::pieces_of(&sheet);
+        assert_eq!(pieces.len(), 2);
+        let group = Group { sheet: &sheet, pieces: crate::worker::grouped(&sheet, &pieces, [0, 0]) };
+        let file = std::env::temp_dir().join(format!("bleed-maker-grouped-{}.pdf", std::process::id()));
+        for together in [false, true] {
+            match together {
+                false => save_art(Art::Grouped(&group), None, &file).unwrap(),
+                true => save_together(&[("Artwork", Art::Grouped(&group))], None, Some((&[], LineUp::NOTHING)), &file).unwrap(),
+            }
+            let back = read_sheet(&file, false).unwrap();
+            assert_eq!((back.width, back.height, &back.profile), (400, 300, &sheet.profile));
+            assert!(back.pixels == sheet.pixels);
+            // One group for all of them, and one for each.
+            let bytes = std::fs::read(&file).unwrap();
+            assert_eq!(String::from_utf8_lossy(&bytes).matches("/Subtype /Form").count(), 3);
+        }
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
