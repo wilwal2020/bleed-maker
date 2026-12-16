@@ -1503,6 +1503,47 @@ pub mod tests {
     }
 
     #[test]
+    fn lab_yellow_stays_yellow() {
+        let mut doc = Document::with_version("1.4");
+        let numbers = |v: &[f64]| Object::Array(v.iter().map(|&v| Object::Real(v)).collect());
+        let lab = Object::Array(vec!["Lab".into(), dictionary! { "WhitePoint" => numbers(&[0.9642, 1.0, 0.8249]), "Range" => numbers(&[-128.0, 127.0, -128.0, 127.0]) }.into()]);
+        // Pantone yellow as Illustrator saves it: a spot ink shown as Lab.
+        let tint = dictionary! { "FunctionType" => 2, "Domain" => numbers(&[0.0, 1.0]), "C0" => numbers(&[100.0, 0.0, 0.0]), "C1" => numbers(&[89.0, -5.0, 93.0]), "N" => 1 };
+        let spot = Object::Array(vec!["Separation".into(), "PANTONE Yellow C".into(), lab.clone(), tint.clone().into()]);
+        let inks = Object::Array(vec!["DeviceN".into(), vec!["PANTONE Yellow C".into()].into(), lab.clone(), tint.clone().into()]);
+        // A Lab picture, as Photoshop saves it, with and without its levels.
+        let pixels = vec![227u8, 123, 221, 227, 123, 221];
+        let picture = |decode: bool| {
+            let mut dict = dictionary! { "Subtype" => "Image", "Width" => 2, "Height" => 1, "BitsPerComponent" => 8, "ColorSpace" => lab.clone() };
+            if decode {
+                dict.set("Decode", numbers(&[0.0, 100.0, -128.0, 127.0, -128.0, 127.0]));
+            }
+            Stream::new(dict, pixels.clone())
+        };
+        let with_levels = doc.add_object(picture(true));
+        let without = doc.add_object(picture(false));
+        let fade = dictionary! { "FunctionType" => 2, "Domain" => numbers(&[0.0, 1.0]), "C0" => numbers(&[89.0, -5.0, 93.0]), "C1" => numbers(&[89.0, -5.0, 93.0]), "N" => 1 };
+        let shading = dictionary! { "ShadingType" => 2, "ColorSpace" => lab.clone(), "Coords" => numbers(&[0.0, 0.0, 100.0, 0.0]), "Function" => fade, "Extend" => vec![true.into(), true.into()] };
+        let resources = dictionary! {
+            "ColorSpace" => dictionary! { "L" => lab, "S" => spot, "N" => inks },
+            "XObject" => dictionary! { "A" => with_levels, "B" => without },
+            "Shading" => dictionary! { "G" => shading },
+        };
+        let content = "/L cs 89 -5 93 sc 0 0 10 80 re f /S cs 1 scn 10 0 10 80 re f /N cs 1 scn 20 0 10 80 re f \
+                       q 10 0 0 80 30 0 cm /A Do Q q 10 0 0 80 40 0 cm /B Do Q q 50 0 10 80 re W n /G sh Q";
+        page_with(resources, content, &mut doc);
+        // Measured colour is for print: it becomes CMYK also when RGB is kept.
+        for keep_rgb in [false, true] {
+            let drawn = draw_page(&doc, None, keep_rgb, 72.0, &Edits::default(), false).unwrap();
+            assert!(!drawn.sheet.rgb);
+            for x in [5, 15, 25, 35, 45, 55] {
+                let [c, m, y, k, opacity] = drawn.sheet.pixels[40 * drawn.sheet.width + x];
+                assert!(c < 10 && m < 30 && y > 225 && k == 0 && opacity == 255, "at {x}: {:?}", [c, m, y, k]);
+            }
+        }
+    }
+
+    #[test]
     fn a_colour_can_be_changed_into_another() {
         let mut doc = Document::with_version("1.4");
         // Yellow letters on a black box, the way a white one is sent to be seen.

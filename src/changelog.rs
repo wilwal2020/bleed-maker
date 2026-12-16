@@ -30,6 +30,21 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.13.1",
+        hero: "Color Kid",
+        date: "16 December 2026",
+        changes: &[
+            change(
+                "Lab colours become CMYK",
+                "Lab colour, like Pantone colours from Illustrator and pictures in Photoshop's Lab mode, is now turned \
+                 straight into CMYK, the same way everywhere in the file. It also becomes CMYK when Keep as RGB is chosen \
+                 in Settings, as Lab is meant for print.",
+            ),
+            plain("Lab pictures in a PDF that leave out their own levels have the right colours"),
+            plain("Lab TIFF files from Photoshop can be opened"),
+        ],
+    },
+    Release {
         version: "1.13.0",
         hero: "Storm",
         date: "16 December 2026",

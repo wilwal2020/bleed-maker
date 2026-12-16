@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "bleed-maker"
-version = "1.13.0"
+version = "1.13.1"
 dependencies = [
  "arboard",
  "base64 0.22.1",

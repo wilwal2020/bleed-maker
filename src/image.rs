@@ -377,8 +377,9 @@ fn load_channels(doc: &Document, stream: &Stream, rgb: bool) -> Result<Raw> {
         .map(|i| match (&space, &decode) {
             (_, Some(d)) if d.len() >= 2 * components => [d[2 * i], d[2 * i + 1]],
             (ColourSpace::Indexed { .. }, _) => [0.0, ((1u32 << bits) - 1) as f64],
+            // Without levels of its own, a picture uses those of its kind of colour.
             (ColourSpace::Lab { .. }, _) if i == 0 => [0.0, 100.0],
-            (ColourSpace::Lab { .. }, _) => [-100.0, 100.0],
+            (ColourSpace::Lab { range, .. }, _) => [range[2 * i - 2], range[2 * i - 1]],
             _ => [0.0, 1.0],
         })
         .collect();

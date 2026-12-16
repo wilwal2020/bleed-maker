@@ -104,6 +104,9 @@ pub fn open_plain(file: &Path) -> Result<Opened, String> {
         }
         return Ok(Opened { pixels, inks: false, opacity: None, dpi: real_dpi(dpi), profile: None });
     }
+    if let Some(opened) = lab_tiff(&bytes) {
+        return opened;
+    }
     let reader = || ImageReader::new(Cursor::new(&bytes)).with_guessed_format().map_err(|e| failed(e.to_string()));
     let (w, h) = reader()?.into_dimensions().map_err(|e| failed(e.to_string()))?;
     if u64::from(w) * u64::from(h) > MOST {
@@ -174,6 +177,84 @@ fn tiff_inks(bytes: &[u8]) -> Option<Vec<u8>> {
         tiff::decoder::DecodingResult::U8(inks) => Some(inks),
         _ => None,
     }
+}
+
+/// Where the TIFF tag that tells the kind of colour has its value, and that value. Lab is
+/// stored in two ways that differ only in how the colour axes are stored, and the reader
+/// only knows one of them.
+fn tiff_colour_kind(bytes: &[u8]) -> Option<(usize, u16)> {
+    let little = match bytes.get(..4)? {
+        [b'I', b'I', 42, 0] => true,
+        [b'M', b'M', 0, 42] => false,
+        _ => return None,
+    };
+    let two = |at: usize| bytes.get(at..at + 2).map(|b| if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) });
+    let four = |at: usize| bytes.get(at..at + 4).map(|b| {
+        let b = [b[0], b[1], b[2], b[3]];
+        if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
+    });
+    let first = four(4)? as usize;
+    (0..usize::from(two(first)?)).map(|i| first + 2 + i * 12).find(|&entry| two(entry) == Some(262)).and_then(|entry| Some((entry + 8, two(entry + 8)?)))
+}
+
+/// A Lab TIFF, as Photoshop saves it, turned into inks: measured colour is meant for print.
+fn lab_tiff(bytes: &[u8]) -> Option<Result<Opened, String>> {
+    const CIE_LAB: u16 = 8;
+    const ICC_LAB: u16 = 9;
+    let (at, kind) = tiff_colour_kind(bytes)?;
+    if kind != CIE_LAB && kind != ICC_LAB {
+        return None;
+    }
+    let failed = |why: String| Some(Err(format!("Can't open this Lab image ({why})")));
+    // Told it is RGB, the reader gives the three values of each pixel as they are stored.
+    const RGB: u16 = 2;
+    let mut readable = bytes.to_vec();
+    let little = bytes[0] == b'I';
+    readable[at..at + 2].copy_from_slice(&if little { RGB.to_le_bytes() } else { RGB.to_be_bytes() });
+    let mut decoder = match tiff::decoder::Decoder::new(Cursor::new(&readable)) {
+        Ok(decoder) => decoder.with_limits(tiff::decoder::Limits::unlimited()),
+        Err(why) => return failed(why.to_string()),
+    };
+    let (w, h) = decoder.dimensions().ok()?;
+    if u64::from(w) * u64::from(h) > MOST {
+        return Some(Err(format!("This image is too large ({w} x {h} pixels)")));
+    }
+    // Lightness from 0 to 100, and the axes from about -128 to 127.
+    let signed = kind == CIE_LAB;
+    let values: Vec<[f64; 3]> = match decoder.read_image() {
+        Ok(tiff::decoder::DecodingResult::U8(data)) if data.len() >= w as usize * h as usize * 3 => data
+            .par_chunks_exact(3)
+            .map(|p| {
+                let axis = |v: u8| if signed { f64::from(v as i8) } else { f64::from(v) - 128.0 };
+                [f64::from(p[0]) / 255.0 * 100.0, axis(p[1]), axis(p[2])]
+            })
+            .collect(),
+        Ok(tiff::decoder::DecodingResult::U16(data)) if data.len() >= w as usize * h as usize * 3 => data
+            .par_chunks_exact(3)
+            .map(|p| {
+                let axis = |v: u16| if signed { f64::from(v as i16) / 256.0 } else { (f64::from(v) - 32768.0) / 256.0 };
+                [f64::from(p[0]) / 65535.0 * 100.0, axis(p[1]), axis(p[2])]
+            })
+            .collect(),
+        Ok(_) => return failed("an unusual number of bits per colour, or a layer of see-through".into()),
+        Err(why) => return failed(why.to_string()),
+    };
+    let ink = |[l, a, b]: [f64; 3]| ink_from_rgb(crate::space::lab_to_rgb(l, a, b, [0.9642, 1.0, 0.8249]).map(|v| v as f32));
+    let mut inks = vec![0; w as usize * h as usize * 4];
+    inks.par_chunks_mut(4 * w as usize).zip(values.par_chunks(w as usize)).for_each(|(to, from)| {
+        // Areas of one colour are worked out once.
+        let mut last = None;
+        for (to, &lab) in to.chunks_exact_mut(4).zip(from) {
+            let found = match last {
+                Some((was, found)) if was == lab => found,
+                _ => ink(lab),
+            };
+            last = Some((lab, found));
+            to.copy_from_slice(&found);
+        }
+    });
+    let pixels = RgbaImage::from_raw(w, h, inks).expect("the size was worked out from it");
+    Some(Ok(Opened { pixels, inks: true, opacity: None, dpi: real_dpi(dpi(&readable)), profile: None }))
 }
 
 /// Images from a screen say 72 or 96, which means nothing on paper. They are
@@ -365,6 +446,49 @@ impl Opened {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A TIFF of 4 by 2 pixels of one colour, with this kind of colour.
+    fn tiff_of(kind: u16, pixel: &[u8], bits: u16) -> Vec<u8> {
+        let (w, h) = (4u16, 2u16);
+        let data = pixel.repeat(usize::from(w * h));
+        let tags: [(u16, u16, u32); 10] = [(256, 3, w.into()), (257, 3, h.into()), (258, 3, 0), (259, 3, 1), (262, 3, kind.into()), (273, 4, 0), (277, 3, 3), (278, 3, h.into()), (279, 4, data.len() as u32), (284, 3, 1)];
+        let bits_at = 8 + 2 + 12 * tags.len() as u32 + 4;
+        let mut out = b"II*\0".to_vec();
+        out.extend(8u32.to_le_bytes());
+        out.extend((tags.len() as u16).to_le_bytes());
+        for (tag, kind, value) in tags {
+            let (count, value) = match tag {
+                258 => (3u32, bits_at),
+                273 => (1, bits_at + 6),
+                _ => (1, value),
+            };
+            out.extend(tag.to_le_bytes());
+            out.extend(kind.to_le_bytes());
+            out.extend(count.to_le_bytes());
+            out.extend(value.to_le_bytes());
+        }
+        out.extend(0u32.to_le_bytes());
+        out.extend([bits, bits, bits].iter().flat_map(|b| b.to_le_bytes()));
+        out.extend(data);
+        out
+    }
+
+    #[test]
+    fn lab_images_become_inks() {
+        // Yellow: lightness 89, a -5 and b 93, in both ways Lab is stored, and with 16 bits.
+        let files = [
+            tiff_of(8, &[227, (-5i8) as u8, 93], 8),
+            tiff_of(9, &[227, 123, 221], 8),
+            tiff_of(8, &[227, 227, (-5i16 * 256) as u16 as u8, ((-5i16 * 256) as u16 >> 8) as u8, 0, 93], 16),
+        ];
+        for bytes in files {
+            let opened = lab_tiff(&bytes).unwrap().unwrap();
+            let [c, m, y, k] = opened.pixels.get_pixel(1, 1).0;
+            assert!(opened.inks && c < 10 && m < 30 && y > 225 && k == 0, "{:?}", [c, m, y, k]);
+        }
+        // Other TIFFs are left to the usual reader.
+        assert!(lab_tiff(&tiff_of(2, &[255, 255, 0], 8)).is_none());
+    }
 
     #[test]
     fn the_resolution_is_found() {

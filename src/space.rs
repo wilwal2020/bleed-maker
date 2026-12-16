@@ -30,7 +30,8 @@ impl Base {
 
 pub enum ColourSpace {
     Plain(Base),
-    /// Lightness and two colour axes, with the white it is measured against.
+    /// Lightness and two colour axes, with the white it is measured against. Measured colour
+    /// is meant for print, so it becomes CMYK, also when RGB is kept.
     Lab { white: [f64; 3], range: [f64; 4] },
     /// A list of colours, picked by number.
     Indexed { base: Arc<ColourSpace>, colours: Vec<[f64; 4]> },
@@ -150,7 +151,7 @@ impl ColourSpace {
     pub fn base(&self) -> Base {
         match self {
             Self::Plain(base) => *base,
-            Self::Lab { .. } => Base::Rgb,
+            Self::Lab { .. } => Base::Cmyk,
             Self::Indexed { base, .. } => base.base(),
             Self::Inks { alternate, .. } => alternate.base(),
         }
@@ -169,8 +170,8 @@ impl ColourSpace {
             Self::Plain(base) => std::array::from_fn(|i| if i < base.channels() { value(i).clamp(0.0, 1.0) } else { 0.0 }),
             Self::Lab { white, range } => {
                 let (l, a, b) = (value(0).clamp(0.0, 100.0), value(1).clamp(range[0], range[1]), value(2).clamp(range[2], range[3]));
-                let [r, g, b] = lab_to_rgb(l, a, b, *white);
-                [r, g, b, 0.0]
+                let rgb = lab_to_rgb(l, a, b, *white).map(|v| v as f32);
+                crate::vector::ink_from_rgb(rgb).map(|v| f64::from(v) / 255.0)
             }
             Self::Indexed { base, colours } => {
                 let at = (value(0).round().max(0.0) as usize).min(colours.len().saturating_sub(1));
@@ -186,7 +187,7 @@ impl ColourSpace {
 }
 
 /// Measured colour to the usual red, green and blue of screens.
-fn lab_to_rgb(l: f64, a: f64, b: f64, white: [f64; 3]) -> [f64; 3] {
+pub fn lab_to_rgb(l: f64, a: f64, b: f64, white: [f64; 3]) -> [f64; 3] {
     let y = (l + 16.0) / 116.0;
     let (x, z) = (y + a / 500.0, y - b / 200.0);
     let back = |t: f64| if t > 6.0 / 29.0 { t * t * t } else { 3.0 * (6.0_f64 / 29.0).powi(2) * (t - 4.0 / 29.0) };
