@@ -30,6 +30,17 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.14.2",
+        hero: "Jubilee",
+        date: "17 December 2026",
+        changes: &[change(
+            "The mask has the same alignment marks as the artwork",
+            "The alignment marks are in the mask exactly when they are in the artwork with bleed. Before, the mask \
+             could miss them with Keep vector, and the artwork missed them with each logo in a group, so the print \
+             machine couldn't line the two up. Marks that are taken off stay off both, as they did before 1.14.1.",
+        )],
+    },
+    Release {
         version: "1.14.1",
         hero: "Wasp",
         date: "17 December 2026",

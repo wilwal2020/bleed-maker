@@ -221,7 +221,7 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
             Ok((mut drawn, true)) => {
                 drawn.found_marks = !drawn.sheet.marks.is_empty();
                 if edits.no_marks {
-                    leave_out_marks(&mut drawn.sheet);
+                    drawn.sheet.marks.clear();
                 }
                 return Ok(drawn);
             }
@@ -235,14 +235,9 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
     }
     drawn.found_marks = !drawn.sheet.marks.is_empty();
     if edits.no_marks {
-        leave_out_marks(&mut drawn.sheet);
+        drawn.sheet.marks.clear();
     }
     Ok(drawn)
-}
-
-/// Takes the marks off, but remembers where they were for the mask.
-fn leave_out_marks(sheet: &mut Sheet) {
-    sheet.left_out_marks = std::mem::take(&mut sheet.marks).into_iter().map(|(at, _)| at).collect();
 }
 
 fn bad(e: lopdf::Error) -> String {

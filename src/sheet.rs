@@ -22,9 +22,6 @@ pub struct Sheet {
     pub marks: Vec<(usize, Pixel)>,
     /// What was under each mark, while the marks are painted on.
     pub under_marks: Vec<Pixel>,
-    /// Where registration marks were that are left out. The mask still gets them, as the
-    /// print machine lines the mask up with the print by them.
-    pub left_out_marks: Vec<usize>,
     /// Whether its colours are red, green and blue, and stay that way.
     pub rgb: bool,
     /// Colour profile to pass on to the finished file, if there was one.
@@ -34,7 +31,7 @@ pub struct Sheet {
 impl Sheet {
     pub fn new(width: usize, height: usize) -> Self {
         let pixels = vec![[0; 5]; width * height];
-        Self { width, height, pixels, marks: Vec::new(), under_marks: Vec::new(), left_out_marks: Vec::new(), rgb: false, profile: None }
+        Self { width, height, pixels, marks: Vec::new(), under_marks: Vec::new(), rgb: false, profile: None }
     }
 
     /// An empty one for a part of this sheet, with the same kind of colours.

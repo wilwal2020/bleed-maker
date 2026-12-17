@@ -202,7 +202,7 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> Workers {
                     tell(Event::Before(file.clone(), before.clone(), bad));
                     let made = unless_it_breaks(|| {
                         if mask.is_none() {
-                            tell(Event::Mask(file.clone(), Arc::new(mask_of(before.preview.sheet()))));
+                            tell(Event::Mask(file.clone(), Arc::new(trace(before.preview.sheet()))));
                         }
                         Ok(Preview::new(with_bleed(&before, bleed, &fixes)))
                     });
@@ -363,29 +363,6 @@ fn cut_out(suspect: &Suspect, corner: [usize; 2], original: &Sheet, bleed: f32, 
     CutOut { corner, size, small, whole: whole.then(|| Arc::new(Preview::new(sheet))) }
 }
 
-/// The mask of a sheet: around everything on it, and the registration marks that are left
-/// out, as the print machine lines the mask up with the print by them.
-pub fn mask_of(sheet: &Sheet) -> Vec<Shape> {
-    if sheet.left_out_marks.is_empty() {
-        return trace(sheet);
-    }
-    let mut marked = vec![false; sheet.pixels.len()];
-    for &at in &sheet.left_out_marks {
-        marked[at] = true;
-    }
-    crate::trace::trace_values(sheet.width, sheet.height, |at| if marked[at] { 255 } else { sheet.pixels[at][4] })
-}
-
-/// What is kept of a sheet without the empty space around it. With a mask, that is as far
-/// as the marks that are left out, so that the mask has room for them.
-fn saved_area(sheet: &Sheet, output: Output) -> Option<[usize; 4]> {
-    let marks = sheet.left_out_marks.iter().filter(|_| output.mask).map(|&at| {
-        let (x, y) = (at % sheet.width, at / sheet.width);
-        [x, y, x + 1, y + 1]
-    });
-    visible_area(sheet).into_iter().chain(marks).reduce(crate::single::around_both)
-}
-
 fn with_bleed(before: &Original, bleed: f32, fixes: &[Fix]) -> Sheet {
     let mut sheet = before.preview.sheet().clone();
     lift_marks(&mut sheet);
@@ -425,8 +402,8 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
         after => after,
     };
     let sheet = after.as_ref().filter(|_| output.bleed).unwrap_or_else(|| &opened().preview).sheet();
-    let has_marks = !sheet.marks.is_empty() || !sheet.left_out_marks.is_empty();
-    let mask = output.mask.then(|| mask.unwrap_or_else(|| Arc::new(mask_of(opened().preview.sheet()))));
+    let has_marks = !sheet.marks.is_empty();
+    let mask = output.mask.then(|| mask.unwrap_or_else(|| Arc::new(trace(opened().preview.sheet()))));
     let size = (sheet.width, sheet.height);
     let line_up = if has_marks || !saving.line_up.only_marked { saving.line_up } else { LineUp::NOTHING };
     let mut parts = Parts {
@@ -455,7 +432,7 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
     let cropped;
     let mut corner = [0, 0];
     if output.trim
-        && let Some(area) = saved_area(sheet, output)
+        && let Some(area) = visible_area(sheet)
     {
         if output.bleed {
             cropped = cut_sheet(sheet, area);
@@ -478,9 +455,60 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
 
 /// The logos of a sheet as pictures without the marks, each with its place on the sheet
 /// when it starts at `corner`.
+/// The marks go in groups of their own, as the mask has them too.
 pub fn grouped(sheet: &Sheet, pieces: &[[usize; 4]], corner: [usize; 2]) -> Vec<(Sheet, [usize; 2])> {
-    let one = |&area: &[usize; 4]| (without_marks(cut_sheet(sheet, area), sheet, area), [area[0].saturating_sub(corner[0]), area[1].saturating_sub(corner[1])]);
-    pieces.par_iter().map(one).collect()
+    let place = |area: [usize; 4]| [area[0].saturating_sub(corner[0]), area[1].saturating_sub(corner[1])];
+    let one = |&area: &[usize; 4]| (without_marks(cut_sheet(sheet, area), sheet, area), place(area));
+    let mut all: Vec<_> = pieces.par_iter().map(one).collect();
+    all.extend(mark_areas(sheet).into_iter().map(|area| (only_marks(sheet, area), place(area))));
+    all
+}
+
+/// Where the registration marks are, each group of marks that are close together apart.
+fn mark_areas(sheet: &Sheet) -> Vec<[usize; 4]> {
+    const NEAR: usize = 16;
+    let wide = sheet.width.div_ceil(NEAR);
+    let mut cells: HashMap<usize, [usize; 4]> = HashMap::new();
+    for &(at, _) in &sheet.marks {
+        let (x, y) = (at % sheet.width, at / sheet.width);
+        let cell = cells.entry(y / NEAR * wide + x / NEAR).or_insert([x, y, x + 1, y + 1]);
+        *cell = crate::single::around_both(*cell, [x, y, x + 1, y + 1]);
+    }
+    // Cells that touch, also on a corner, are one group.
+    let mut areas = Vec::new();
+    while let Some(&start) = cells.keys().next() {
+        let mut area = cells.remove(&start).expect("just found");
+        let mut todo = vec![start];
+        while let Some(cell) = todo.pop() {
+            let (cx, cy) = ((cell % wide) as i64, (cell / wide) as i64);
+            for (dx, dy) in [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)] {
+                let (nx, ny) = (cx + dx, cy + dy);
+                if nx < 0 || ny < 0 || nx >= wide as i64 {
+                    continue;
+                }
+                let next = ny as usize * wide + nx as usize;
+                if let Some(more) = cells.remove(&next) {
+                    area = crate::single::around_both(area, more);
+                    todo.push(next);
+                }
+            }
+        }
+        areas.push(area);
+    }
+    areas.sort_unstable();
+    areas
+}
+
+/// The marks in a part of a sheet, as they are painted on it, and nothing else.
+fn only_marks(sheet: &Sheet, [left, top, right, bottom]: [usize; 4]) -> Sheet {
+    let mut part = sheet.part(right - left, bottom - top);
+    for &(at, _) in &sheet.marks {
+        let (x, y) = (at % sheet.width, at / sheet.width);
+        if (left..right).contains(&x) && (top..bottom).contains(&y) {
+            part.pixels[(y - top) * part.width + x - left] = sheet.pixels[at];
+        }
+    }
+    part
 }
 
 /// Saves each logo of a sheet in files of its own, numbered in reading order. `original` is
@@ -1037,22 +1065,28 @@ mod tests {
     }
 
     #[test]
-    fn left_out_marks_stay_in_the_mask() {
+    fn grouped_logos_keep_the_marks_like_the_mask() {
         let mut sheet = Sheet::new(400, 300);
-        for y in 100..180 {
-            sheet.pixels[y * 400 + 150..][..100].fill([0, 250, 0, 0, 255]);
-        }
-        // A mark in the corner, taken off the artwork.
-        sheet.left_out_marks = (2..14).flat_map(|y| (2..14).map(move |x| y * 400 + x)).collect();
-        let mask = mask_of(&sheet);
-        assert_eq!(mask.len(), 2);
-        assert!(mask.iter().any(|shape| crate::vector::bounds(std::iter::once(shape)).is_some_and(|b| b[0] <= 2 && b[2] >= 13)));
-        // Without empty space, the mask still reaches the mark, and the artwork is as large.
-        let with_mask = Output { trim: true, ..Output::BOTH };
-        assert_eq!(saved_area(&sheet, with_mask), Some([2, 2, 250, 180]));
-        assert_eq!(saved_area(&sheet, Output { mask: false, ..with_mask }), Some([150, 100, 250, 180]));
-        sheet.left_out_marks.clear();
-        assert_eq!(mask_of(&sheet).len(), 1);
+        let mut fill = |[l, t, r, b]: [usize; 4]| {
+            for y in t..b {
+                sheet.pixels[y * 400 + l..y * 400 + r].fill([0, 250, 0, 0, 255]);
+            }
+        };
+        fill([100, 100, 180, 160]);
+        fill([220, 100, 300, 160]);
+        // A cross in two corners, and a dot just next to the top one.
+        let cross = |x: usize, y: usize| (0..9).flat_map(move |i| [(y + 4) * 400 + x + i, (y + i) * 400 + x + 4]);
+        sheet.marks = cross(2, 2).chain(cross(389, 289)).chain([16 * 400 + 16]).map(|at| (at, [0, 0, 0, 255, 255])).collect();
+        crate::bleed::paint_marks(&mut sheet);
+        assert_eq!(mark_areas(&sheet), [[2, 2, 17, 17], [389, 289, 398, 298]]);
+        let pieces = grouped(&sheet, &pieces_of(&sheet), [0, 0]);
+        assert_eq!(pieces.len(), 4);
+        let (top, at) = &pieces[2];
+        assert_eq!(*at, [2, 2]);
+        assert_eq!(top.pixels[4 * top.width][4], 255);
+        assert_eq!(top.pixels.iter().filter(|p| p[4] > 0).count(), 18);
+        // The logos have no marks in them.
+        assert!(pieces[..2].iter().all(|(piece, _)| piece.pixels.iter().all(|p| p[1] == 250 || p[4] == 0)));
     }
 
     /// Takes this app's signature out of a file, without moving anything.
