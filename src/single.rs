@@ -16,7 +16,7 @@ use crate::{
     read::draw_sheet,
     settings::{MOST_SIZES, NewLogos},
     sheet::{DPI, Pixel, Sheet},
-    trace::trace,
+    trace::trace_mask,
     worker::{Mask, is_ours, pixels},
 };
 
@@ -283,7 +283,7 @@ pub struct Placed {
 impl Placed {
     pub fn new(source: &Source, choices: &Choices) -> Result<Self, String> {
         let (sheet, logo) = source.place(choices)?;
-        let (mask, logos) = rayon::join(|| Arc::new(trace(&sheet)), || Logos::find(&sheet));
+        let (mask, logos) = rayon::join(|| Arc::new(trace_mask(&sheet)), || Logos::find(&sheet));
         Ok(Self { size: choices.size, trim: choices.trim, sheet, logo, mask, logos })
     }
 

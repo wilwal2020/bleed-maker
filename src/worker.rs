@@ -28,7 +28,7 @@ use crate::{
     sheet::{DPI, Sheet},
     single::{cut as cut_sheet, visible_area},
     thumb::Thumb,
-    trace::{Shape, trace},
+    trace::{Shape, trace, trace_mask},
     twins::twins,
     vector::{bounds, shifted},
     write::{self, Art},
@@ -202,7 +202,7 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> Workers {
                     tell(Event::Before(file.clone(), before.clone(), bad));
                     let made = unless_it_breaks(|| {
                         if mask.is_none() {
-                            tell(Event::Mask(file.clone(), Arc::new(trace(before.preview.sheet()))));
+                            tell(Event::Mask(file.clone(), Arc::new(trace_mask(before.preview.sheet()))));
                         }
                         Ok(Preview::new(with_bleed(&before, bleed, &fixes)))
                     });
@@ -403,7 +403,7 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
     };
     let sheet = after.as_ref().filter(|_| output.bleed).unwrap_or_else(|| &opened().preview).sheet();
     let has_marks = !sheet.marks.is_empty();
-    let mask = output.mask.then(|| mask.unwrap_or_else(|| Arc::new(trace(opened().preview.sheet()))));
+    let mask = output.mask.then(|| mask.unwrap_or_else(|| Arc::new(trace_mask(opened().preview.sheet()))));
     let size = (sheet.width, sheet.height);
     let line_up = if has_marks || !saving.line_up.only_marked { saving.line_up } else { LineUp::NOTHING };
     let mut parts = Parts {

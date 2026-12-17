@@ -32,6 +32,11 @@ const DIRECTION: f64 = 9.0;
 /// Looks further than that where the edge is this jagged.
 const STEPPED: f64 = 0.12;
 
+/// Holes in a mask narrower than this many pixels are filled: 0.5 mm. Thinner gaps
+/// between parts of a picture can't be printed as holes in the underbase, and only
+/// leave specks and slivers in it.
+const NARROWEST_HOLE: f64 = 6.0;
+
 /// How many points are worth another thread.
 const MANY: usize = 256;
 
@@ -48,6 +53,62 @@ pub enum Segment {
 pub struct Shape {
     pub start: Point,
     pub segments: Vec<Segment>,
+}
+
+/// The outline of the artwork for a mask: as `trace`, without the narrow holes.
+pub fn trace_mask(sheet: &Sheet) -> Vec<Shape> {
+    without_narrow_holes(trace(sheet))
+}
+
+/// Leaves out holes that are narrower than `NARROWEST_HOLE` everywhere, and whatever is
+/// inside them.
+fn without_narrow_holes(shapes: Vec<Shape>) -> Vec<Shape> {
+    let areas: Vec<f64> = shapes.iter().map(signed_area).collect();
+    // The largest is never a hole, so holes go the other way round.
+    let Some(&outer) = areas.iter().max_by(|a, b| a.abs().total_cmp(&b.abs())) else { return shapes };
+    let filled: Vec<([f32; 4], f64)> = shapes
+        .par_iter()
+        .zip(&areas)
+        .filter(|(_, area)| area.signum() != outer.signum())
+        .filter_map(|(shape, area)| is_narrow(shape).map(|around| (around, area.abs())))
+        .collect();
+    let gone = |shape: &Shape, area: f64| {
+        let Some(path) = crate::vector::path(std::slice::from_ref(shape)) else { return false };
+        let b = path.bounds();
+        filled.iter().any(|&([l, t, r, bottom], hole)| area <= hole && b.left() >= l && b.top() >= t && b.right() <= r && b.bottom() <= bottom)
+    };
+    shapes.into_iter().zip(areas).filter(|(shape, area)| !gone(shape, area.abs())).map(|(shape, _)| shape).collect()
+}
+
+/// About how much a shape surrounds, by its corners, positive or negative by which way
+/// round it goes.
+fn signed_area(shape: &Shape) -> f64 {
+    let ends = shape.segments.iter().map(|segment| match *segment {
+        Segment::Line(to) | Segment::Curve(_, _, to) => to,
+    });
+    let points: Vec<Point> = std::iter::once(shape.start).chain(ends).collect();
+    area(&points)
+}
+
+/// The box around a shape, if nowhere in it is there room for a circle of
+/// `NARROWEST_HOLE` across.
+fn is_narrow(shape: &Shape) -> Option<[f32; 4]> {
+    let path = crate::vector::path(std::slice::from_ref(shape))?;
+    let b = path.bounds();
+    let around = [b.left(), b.top(), b.right(), b.bottom()];
+    let reach = (NARROWEST_HOLE / 2.0) as i64;
+    if f64::from(b.width().min(b.height())) < NARROWEST_HOLE {
+        return Some(around);
+    }
+    let (w, h) = (b.width().ceil() as u32 + 2, b.height().ceil() as u32 + 2);
+    let mut inside = tiny_skia::Mask::new(w, h)?;
+    let place = tiny_skia::Transform::from_translate(1.0 - b.left(), 1.0 - b.top());
+    inside.fill_path(&path, tiny_skia::FillRule::Winding, false, place);
+    let (w, h, data) = (i64::from(w), i64::from(h), inside.data());
+    let at = |x: i64, y: i64| x >= 0 && y >= 0 && x < w && y < h && data[(y * w + x) as usize] > 127;
+    let disk: Vec<(i64, i64)> = (-reach..=reach).flat_map(|dy| (-reach..=reach).map(move |dx| (dx, dy))).filter(|(dx, dy)| dx * dx + dy * dy <= reach * reach).collect();
+    let room = (0..h).any(|y| (0..w).any(|x| disk.iter().all(|&(dx, dy)| at(x + dx, y + dy))));
+    (!room).then_some(around)
 }
 
 pub fn trace(sheet: &Sheet) -> Vec<Shape> {
@@ -772,5 +833,24 @@ mod tests {
         sheet.pixels[200 * 10 + 10][4] = 255; // one dot outside
         sheet.pixels[200 * 100 + 100][4] = 0; // one hole inside
         assert_eq!(trace(&sheet).len(), 1);
+    }
+
+    #[test]
+    fn narrow_holes_are_left_out_of_a_mask() {
+        // A square with a hairline gap, a small round hole that is narrow too, a wide hole,
+        // and a dot inside that.
+        let mut sheet = drawn(|x, y| {
+            let solid = (20.0..180.0).contains(&x) && (20.0..180.0).contains(&y);
+            let gap = (40.0..120.0).contains(&x) && (50.0..53.0).contains(&y);
+            let narrow = (x - 60.0).hypot(y - 140.0) < 2.5;
+            let wide = (x - 130.0).hypot(y - 130.0) < 20.0 && (x - 130.0).hypot(y - 130.0) > 4.0;
+            solid && !gap && !narrow && !wide
+        });
+        sheet.pixels[200 * 10 + 10][4] = 0;
+        assert_eq!(trace(&sheet).len(), 5);
+        let mask = trace_mask(&sheet);
+        assert_eq!(mask.len(), 3);
+        let boxes: Vec<[usize; 4]> = mask.iter().map(|shape| crate::vector::bounds(std::iter::once(shape)).unwrap()).collect();
+        assert!(boxes.iter().any(|b| b[0] >= 105 && b[2] <= 155), "{boxes:?}");
     }
 }

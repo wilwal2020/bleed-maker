@@ -30,6 +30,17 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.14.3",
+        hero: "Rocket Raccoon",
+        date: "17 December 2026",
+        changes: &[change(
+            "No more specks in the mask",
+            "Pictures with thin see-through gaps between their parts gave the mask hundreds of small holes and slivers, \
+             so the underbase got specks and small fields inside the logo. Holes narrower than 0.5 mm are now filled \
+             in the mask, as they can't be printed anyway. Wider holes, like the inside of a letter, stay as they are.",
+        )],
+    },
+    Release {
         version: "1.14.2",
         hero: "Jubilee",
         date: "17 December 2026",
