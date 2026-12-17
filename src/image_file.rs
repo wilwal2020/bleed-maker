@@ -258,9 +258,9 @@ fn lab_tiff(bytes: &[u8]) -> Option<Result<Opened, String>> {
 }
 
 /// Images from a screen say 72 or 96, which means nothing on paper. They are
-/// printed like everything else.
+/// printed like everything else. A small logo that was upscaled can have very many.
 fn real_dpi(found: Option<f64>) -> f64 {
-    found.filter(|dpi| (149.0..=2500.0).contains(dpi)).unwrap_or(DPI)
+    found.filter(|dpi| (149.0..=20_000.0).contains(dpi)).unwrap_or(DPI)
 }
 
 /// The pixels per inch that an image says it has.
@@ -348,7 +348,7 @@ impl Opened {
             true => screen(colour),
             false => std::array::from_fn(|i| f32::from(colour[i])),
         };
-        edit::cut(w as usize, &mut colours, &mut opacity, seen, &edits.cut, 1.0);
+        edit::cut(w as usize, &mut colours, None, &mut opacity, seen, &edits.cut, 1.0);
         if inks {
             self.opacity = GrayImage::from_raw(w, h, opacity);
         } else {

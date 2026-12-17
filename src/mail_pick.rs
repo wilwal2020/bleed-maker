@@ -418,7 +418,7 @@ impl Open {
                         ui.horizontal_wrapped(|ui| {
                             for (number, suggestion) in suggestions.into_iter().enumerate() {
                                 let (target, about) = match &suggestion {
-                                    Suggestion::Single { sizes, .. } => (Target::Single(sizes.clone()), "Brings it in to Single logo, with these sizes"),
+                                    Suggestion::Single { sizes, .. } => (Target::Single(sizes.clone()), "Brings it in to Add bleed as a single logo, with these sizes"),
                                     Suggestion::Bleed { .. } => (Target::Bleed, "Brings it in to Add bleed"),
                                 };
                                 let file = match &suggestion {

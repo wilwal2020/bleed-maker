@@ -163,6 +163,11 @@ impl Page {
             let about = "They move along while a part of the logo is on the screen, so that you don't have to scroll to them.";
             ui.add(Label::new(RichText::new(about).weak()).wrap());
             self.keys(ui, settings);
+            heading(ui, "Files that are removed");
+            look::tick(ui, &mut settings.remember_removed, "Remember what was done to them");
+            let about = "When a file you removed from the list is added again, it keeps its crop, background, colours \
+                         and groups. When this is off, it starts afresh.";
+            ui.add(Label::new(RichText::new(about).weak()).wrap());
             heading(ui, "Updates");
             look::tick(ui, &mut settings.look_for_updates, "Look for a new version when Bleed Maker starts");
             let about = "Asks GitHub which version is the newest. If there is a newer one, a button at the top \

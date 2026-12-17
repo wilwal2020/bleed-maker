@@ -25,15 +25,17 @@ use crate::{
     parts::{
         scroll_controls,
         ListOptions, Wishes, put_last,
-        Canvas, Checkers, Clearing, Footer, Picked, Progress, Row, Spot, Status, View, WHOLE_SHEET, add_buttons,
-        hint, list, list_header, status_line, view_buttons, warning_colour, count_saved,
+        Canvas, Checkers, Footer, Picked, Pressed, Progress, Row, Spot, Status, View, WHOLE_SHEET,
+        hint, list, status_line, view_buttons, warning_colour, count_saved,
     },
     picture::{Picture, draw_path},
     preview::Look,
     outline::Solid,
     settings::{Behind, Hold, MOST_SIZES, NewSize, Settings},
     sheet::DPI,
-    single::{Choices, Made, Size, Source, WIDEST, short},
+    single::{Choices, Extra, Made, Size, Source, WIDEST, short},
+    lasso::{self, Lasso, new_lasso, on_logo as on_logo_box},
+    worker::Suspect,
     single_worker::{self, Command, Event, ToSave, largest_of},
     thumb::Thumb,
 };
@@ -59,6 +61,17 @@ struct Item {
     progress: Option<Progress>,
     /// When it was last looked at.
     used: u64,
+    /// Parts that were drawn around, and parts of the logo with settings of their own,
+    /// for every size.
+    extra: Extra,
+    /// The size and room around it that those parts belong to: the largest.
+    parts_of: Option<(Size, bool)>,
+    /// What the logos with bad bleed were looked for on: the largest size, with or
+    /// without room around it.
+    bad: Option<(Size, bool)>,
+    /// What was found there, until the bar takes it: the logos, a small picture of the
+    /// size and where the logo is on it.
+    found: Option<(Vec<Suspect>, Thumb, [usize; 4])>,
 }
 
 /// One of the sizes.
@@ -84,6 +97,8 @@ struct Slot {
     like: Option<Size>,
     /// The size it had before it kept the size of the logo in its file, to go back to.
     kept: Option<Size>,
+    /// What tells apart the lassos and parts with settings of their own.
+    extra: u64,
 }
 
 struct Outcome {
@@ -96,15 +111,18 @@ const KEEP_OTHER: usize = 12_000_000;
 
 impl Slot {
     fn new(number: u64, size: Size, fix: Fix) -> Self {
-        Self { number, size, made: None, other: None, failed: None, fix, back: false, found: None, outline: None, original: false, like: None, kept: None }
+        Self { number, size, made: None, other: None, failed: None, fix, back: false, found: None, outline: None, original: false, like: None, kept: None, extra: 0 }
     }
 
     fn choices(&self, trim: bool) -> Choices {
-        Choices { size: self.size, fix: if self.back { Fix::nothing(0) } else { self.fix }, trim, like: self.like }
+        match self.back {
+            true => Choices { size: self.size, fix: Fix::nothing(0), trim, like: self.like, extra: 0 },
+            false => Choices { size: self.size, fix: self.fix, trim, like: self.like, extra: self.extra },
+        }
     }
 
     fn is_fixed(&self) -> bool {
-        self.fix != Fix::nothing(0)
+        self.fix != Fix::nothing(0) || self.extra != 0
     }
 
     fn is_found(&self) -> bool {
@@ -143,7 +161,7 @@ impl Slot {
 
 impl Item {
     fn new(path: PathBuf, status: Status) -> Self {
-        Self { path, status, source: None, photo: None, thumb: None, slots: Vec::new(), progress: None, used: 0 }
+        Self { path, status, source: None, photo: None, thumb: None, slots: Vec::new(), progress: None, used: 0, extra: Extra::default(), parts_of: None, bad: None, found: None }
     }
 
     fn is_broken(&self) -> bool {
@@ -180,6 +198,9 @@ pub struct SingleMode {
     marked: Vec<PathBuf>,
     /// The size that was clicked, and what the mouse wheel changes for that.
     picked: Option<u64>,
+    /// A part of the logo that was clicked, as a part of the largest size, to give it
+    /// settings of its own at every size.
+    part: Option<usize>,
     wheel: Option<Tool>,
     notches: f32,
     /// The size that is being fixed, or waits for that.
@@ -188,6 +209,15 @@ pub struct SingleMode {
     picking: Option<u64>,
     /// What is held down to see a size without its fix.
     held: Option<Held>,
+    /// Whether dragging draws around a part, which then gets an outline of one colour.
+    lassoing: bool,
+    /// The lasso whose colour is picked from the picture.
+    lasso_pick: Option<usize>,
+    /// The size that is being drawn on, and the corners so far.
+    drawing: Option<(u64, Vec<[f32; 2]>)>,
+    /// The room for one size in the window, for how close to zoom to a close-up.
+    room: Vec2,
+    /// Close-ups of bad bleed: of which result, and the pictures.
     /// Whether changes go to every size from now on, once that was ticked or unticked.
     pub every_size: Option<bool>,
     /// Something to say for a moment.
@@ -205,8 +235,8 @@ pub struct SingleMode {
     lines: Vec<f32>,
     clock: u64,
     /// How the sizes of a file were before a change, for Ctrl+Z: the latest last.
-    history: Vec<(u64, PathBuf, Vec<Kept>)>,
-    known: std::collections::BTreeMap<PathBuf, Vec<Kept>>,
+    history: Vec<(u64, PathBuf, Before)>,
+    known: std::collections::BTreeMap<PathBuf, Before>,
     /// Sizes that files are to start with, once they are open.
     wished: std::collections::HashMap<PathBuf, Vec<crate::mail_sum::Wish>>,
 }
@@ -214,6 +244,8 @@ pub struct SingleMode {
 /// What Ctrl+Z brings back of a size: its number, size, fix and whether it is as large
 /// as in its file.
 type Kept = (u64, Size, Fix, bool);
+/// The sizes of a file, and its lassos and parts with settings of their own.
+type Before = (Vec<Kept>, Extra);
 
 impl SingleMode {
     pub fn new(ctx: &egui::Context) -> Self {
@@ -226,11 +258,16 @@ impl SingleMode {
             selected: None,
             marked: Vec::new(),
             picked: None,
+            part: None,
             wheel: None,
             notches: 0.0,
             fixing: None,
             picking: None,
             held: None,
+            lassoing: false,
+            lasso_pick: None,
+            drawing: None,
+            room: Vec2::splat(600.0),
             every_size: None,
             message: None,
             busy: None,
@@ -251,10 +288,19 @@ impl SingleMode {
         self.items.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Whether this file is in the list.
+    pub fn has(&self, file: &Path) -> bool {
+        self.items.iter().any(|item| item.path == file)
+    }
+
     /// Remembers how the sizes were, if they were changed since the last look.
     pub fn note_changes(&mut self) {
         for item in self.items.iter().filter(|item| !item.slots.is_empty()) {
-            let now: Vec<Kept> = item.slots.iter().map(|slot| (slot.number, slot.size, slot.fix, slot.original)).collect();
+            let now: Before = (item.slots.iter().map(|slot| (slot.number, slot.size, slot.fix, slot.original)).collect(), item.extra.clone());
             let known = self.known.entry(item.path.clone()).or_insert_with(|| now.clone());
             if *known != now {
                 let before = std::mem::replace(known, now);
@@ -274,9 +320,10 @@ impl SingleMode {
 
     /// Goes back to how the sizes of a file were before the last change.
     pub fn undo(&mut self) {
-        while let Some((_, path, kept)) = self.history.pop() {
+        while let Some((_, path, (kept, extra))) = self.history.pop() {
             let Some(at) = self.items.iter().position(|item| item.path == path && !item.slots.is_empty()) else { continue };
             let item = &mut self.items[at];
+            item.extra.clone_from(&extra);
             let mut slots = Vec::new();
             for &(number, size, fix, original) in &kept {
                 let mut slot = match item.slots.iter().position(|slot| slot.number == number) {
@@ -287,7 +334,7 @@ impl SingleMode {
                 slots.push(slot);
             }
             item.slots = slots;
-            self.known.insert(path.clone(), kept);
+            self.known.insert(path.clone(), (kept, extra));
             if self.picked.is_some_and(|picked| !self.items[at].slots.iter().any(|slot| slot.number == picked)) {
                 self.picked = self.items[at].slots.first().map(|slot| slot.number);
             }
@@ -386,8 +433,15 @@ impl SingleMode {
         for item in &mut self.items {
             // Smaller sizes get bleed that looks like that of the largest.
             let largest = item.source.as_ref().and_then(|source| largest_of(source, item.slots.iter().map(|slot| slot.size)));
+            // Parts of another size are other parts.
+            let of = largest.map(|size| (size, trim));
+            if item.parts_of != of {
+                item.extra.parts.clear();
+                item.parts_of = of;
+            }
+            let extra = item.extra.key();
             for slot in &mut item.slots {
-                slot.like = largest;
+                (slot.like, slot.extra) = (largest, extra);
             }
         }
         for slot in self.items.iter_mut().flat_map(|item| &mut item.slots) {
@@ -400,15 +454,21 @@ impl SingleMode {
             let item = &self.items[at];
             let (file, source) = (item.path.clone(), item.source.clone()?);
             if let Some(slot) = item.slots.iter().find(|slot| !slot.ready(trim)) {
-                return Some((at, Command::Make { file, number: slot.number, source, choices: slot.choices(trim) }));
+                let extra = Arc::new(if slot.back { Extra::default() } else { item.extra.clone() });
+                return Some((at, Command::Make { file, number: slot.number, source, choices: slot.choices(trim), extra }));
             }
             // Then whatever its buttons are waiting for.
             let unknown = |slot: &&Slot| slot.fix.solid.is_some_and(|solid| solid.colour.is_none()) && slot.outline.is_none();
             if let Some(slot) = item.slots.iter().find(unknown) {
                 return Some((at, Command::Outline { file, number: slot.number, source, choices: slot.choices(trim) }));
             }
-            let slot = item.slots.iter().find(|slot| Some(slot.number) == self.fixing)?;
-            Some((at, Command::AutoFix { file, number: slot.number, source, choices: slot.choices(trim) }))
+            if let Some(slot) = item.slots.iter().find(|slot| Some(slot.number) == self.fixing) {
+                return Some((at, Command::AutoFix { file, number: slot.number, source, choices: slot.choices(trim) }));
+            }
+            // The worst spots, once they are shown.
+            let largest = largest_slot(&item.slots)?;
+            let known = item.bad == Some((largest.size, trim));
+            (settings.bad.single && !known).then(|| (at, Command::FindBad { file, source, choices: largest.choices(trim) }))
         });
         let (at, command) = match to_make {
             Some(found) => found,
@@ -501,6 +561,14 @@ impl SingleMode {
                 }
                 return;
             }
+            Event::Bad(path, size, suspects, thumb, logo) => {
+                self.busy = None;
+                if let Some(item) = self.items.iter_mut().find(|item| item.path == path) {
+                    item.bad = Some((size, settings.saving.single.trim));
+                    item.found = Some((suspects, thumb, logo));
+                }
+                return;
+            }
             Event::Outline(path, number, colour) => {
                 self.busy = None;
                 if let Some(item) = self.items.iter_mut().find(|item| item.path == path)
@@ -582,6 +650,7 @@ impl SingleMode {
         for slot in &mut item.slots {
             (slot.outline, slot.found, slot.failed, slot.back) = (None, None, None, false);
         }
+        item.bad = None;
         (item.progress, item.thumb) = (None, None);
         item.status = Status::Waiting;
         if self.selected.as_deref() == Some(file) {
@@ -604,6 +673,7 @@ impl SingleMode {
             source: item.source.clone(),
             sizes: item.slots.iter().map(|s| (s.size, s.fix, s.made.as_ref().map(|outcome| outcome.made.clone()))).collect(),
             new: settings.new_logos,
+            extra: Arc::new(item.extra.clone()),
         });
         let files = files.collect();
         self.saving = true;
@@ -626,80 +696,104 @@ impl SingleMode {
     // --------------------------------------------------------------- screens
 
     /// The list of logos and what to save.
-    pub fn side(&mut self, ui: &mut Ui, settings: &mut Settings) -> Wishes {
-        let [choose, paste] = add_buttons(ui);
-        match list_header(ui, self.items.iter().map(|item| &item.status), &mut self.clearing, self.saving) {
-            Some(Clearing::All) => {
-                self.items.clear();
-                (self.selected, self.clearing, self.view) = (None, false, WHOLE_SHEET);
-                self.closed = None;
-            }
-            Some(Clearing::Saved) => self.take_off(|item| matches!(item.status, Status::Saved(_))),
-            None => {}
-        }
+    /// How many files there are, and how they are.
+    pub fn statuses(&self) -> impl Iterator<Item = &Status> {
+        self.items.iter().map(|item| &item.status)
+    }
 
+    pub fn clear_all(&mut self) {
+        self.items.clear();
+        (self.selected, self.clearing, self.view) = (None, false, WHOLE_SHEET);
+        self.closed = None;
+    }
+
+    pub fn clear_saved(&mut self) {
+        self.take_off(|item| matches!(item.status, Status::Saved(_)));
+    }
+
+    /// Adds files from the other list, without showing them instead of the one on screen.
+    pub fn add_quietly(&mut self, files: Vec<PathBuf>) {
+        let (selected, marked) = (self.selected.clone(), self.marked.clone());
+        self.add(files);
+        if let Some(path) = selected {
+            self.select(path);
+            self.marked = marked;
+        }
+    }
+
+    /// What is saved, and how.
+    pub fn footer<'a>(&'a self, settings: &'a mut Settings) -> Footer<'a> {
         let saved = self.items.iter().rev().find_map(|item| match &item.status {
-            Status::Saved(made) => made.first().cloned(),
+            Status::Saved(made) => made.first().map(PathBuf::as_path),
             _ => None,
         });
-        let saved = saved.or_else(|| self.closed.clone());
-        let this = self.place().is_some_and(|at| self.items[at].status.can_save());
-        let footer = Footer {
+        Footer {
             saving: self.saving,
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
             output: &mut settings.saving.single,
             as_image: None,
             apart: Some((&mut settings.saving.apart_single, &mut settings.saving.apart_single_files)),
-            saved: saved.as_deref(),
-            this,
+            saved: saved.or(self.closed.as_deref()),
+            this: self.place().is_some_and(|at| self.items[at].status.can_save()),
             hidden: &mut settings.hide_saving[1],
-            marks: None,
+            bleed: None,
             keep_vector: None,
-        };
-        let room = (ui.available_height() - footer.height()).max(60.0);
-        let (mut save_only, mut moved, mut background, mut merge) = (None, None, false, None);
+        }
+    }
+
+    /// The list of files. `shown` is whether the file on the screen is one of these.
+    pub fn list(&mut self, ui: &mut Ui, settings: &Settings, height: f32, shown: bool) -> Option<Picked> {
         let rows = self.items.iter().map(|item| Row {
             path: &item.path,
             status: &item.status,
             progress: item.progress.as_ref(),
-            chosen: self.selected.as_ref() == Some(&item.path),
+            chosen: shown && self.selected.as_ref() == Some(&item.path),
             ready: item.is_broken() || !item.slots.is_empty(),
             thumb: item.thumb.as_ref(),
         });
         let options = ListOptions {
-            height: room,
+            height,
             backdrop: settings.backdrop,
             mode: Mode::Single,
             saving: self.saving,
-            can_save: footer.output.any(),
+            can_save: settings.saving.single.any(),
         };
-        match list(ui, &options, &mut self.marked, rows) {
+        let mut none = Vec::new();
+        let marked = if shown { &mut self.marked } else { &mut none };
+        list(ui, &options, marked, rows)
+    }
+
+    /// Does what was picked in the list.
+    pub fn picked(&mut self, picked: Option<Picked>, settings: &Settings) -> Wishes {
+        let mut wishes = Wishes::default();
+        match picked {
             Some(Picked::Select(path)) => self.select(path),
-            Some(Picked::Save(paths)) => save_only = Some(paths),
+            Some(Picked::Save(paths)) => self.save(settings, |item| paths.contains(&item.path) && !item.is_broken()),
             Some(Picked::Remove(paths)) => self.take_off(|item| paths.contains(&item.path)),
             Some(Picked::Move(paths, mode)) => {
                 self.take_off(|item| paths.contains(&item.path));
-                moved = Some((paths, mode));
+                wishes.moved = Some((paths, mode));
             }
             Some(Picked::Background(path)) => {
                 self.select(path);
-                background = true;
+                wishes.background = true;
             }
-            Some(Picked::Merge(paths)) => merge = Some(paths),
+            Some(Picked::Merge(paths)) => wishes.merge = Some(paths),
             Some(Picked::Reorder(paths, before)) => crate::parts::reorder(&mut self.items, &paths, before.as_deref(), |item| &item.path),
             Some(Picked::Send(..)) | None => {}
         }
-        let trim = footer.output.trim;
-        let pressed = footer.show(ui);
-        if settings.saving.single.trim != trim {
+        wishes
+    }
+
+    /// Does what the buttons below the list ask. Gives true when the settings should be kept.
+    pub fn pressed(&mut self, pressed: &Pressed, trim_before: bool, settings: &Settings) -> bool {
+        if settings.saving.single.trim != trim_before {
             self.view = WHOLE_SHEET;
         }
         if pressed.again {
             self.save_again();
         }
-        if let Some(paths) = save_only {
-            self.save(settings, |item| paths.contains(&item.path) && !item.is_broken());
-        } else if pressed.save {
+        if pressed.save {
             self.save(settings, |item| item.status.can_save());
         } else if pressed.save_this
             && let Some(at) = self.place()
@@ -707,7 +801,7 @@ impl SingleMode {
             let file = self.items[at].path.clone();
             self.save(settings, |item| item.path == file && item.status.can_save());
         }
-        Wishes { keep_settings: pressed.changed, paste, choose, moved, background, merge }
+        pressed.changed
     }
 
     /// The sizes of the logo on screen. Gives true when the settings should be kept.
@@ -825,7 +919,9 @@ impl SingleMode {
     }
 
     pub fn preview(&mut self, ui: &mut Ui, settings: &Settings, checkers: &mut Checkers) {
-        let (canvas, below) = Canvas::board(ui);
+        let (mut canvas, below) = Canvas::board(ui);
+        // Dragging draws around a part instead of moving the view.
+        canvas.drags = !self.lassoing;
         // Only worth showing when it takes a while.
         let busy = self.busy.is_some_and(|since| since.elapsed() > Duration::from_millis(300));
         if self.busy.is_some() && !busy {
@@ -838,8 +934,11 @@ impl SingleMode {
         });
         let saying = match (self.picking, self.picked, self.wheel) {
             (Some(_), ..) => PICK_A_COLOUR.to_owned(),
+            (None, Some(_), _) if self.lassoing => lasso::HINT.into(),
             (None, Some(_), Some(tool)) => format!("Scroll to change {}, Escape when done", tool.name()),
-            (None, None, _) if self.shown == Shown::Bleed && on_screen.is_some() => "Click the logo to fix its bleed".into(),
+            (None, None, _) if self.shown == Shown::Bleed && on_screen.is_some() => {
+                "Click a part of the logo to fix the bleed of that part, or beside it for the whole logo".into()
+            }
             _ => String::new(),
         };
         status_line(ui, below, |ui| {
@@ -851,8 +950,15 @@ impl SingleMode {
             }
         });
         let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if escape && self.picking.take().is_none() {
+        if escape && self.picking.take().is_none() && !std::mem::take(&mut self.lassoing) {
             (self.picked, self.wheel) = (None, None);
+        }
+        // Without a size to fix there is no button for it.
+        if self.picked.is_none() || self.shown != Shown::Bleed {
+            (self.lassoing, self.drawing) = (false, None);
+        }
+        if !self.lassoing {
+            self.lasso_pick = None;
         }
         if self.saving {
             self.let_go();
@@ -961,6 +1067,19 @@ impl SingleMode {
                 ui.painter().rect_stroke(space, 0.0, edge, egui::StrokeKind::Inside);
             }
         }
+        let pixels = ui.ctx().pixels_per_point();
+        self.room = below_name(strips[0].intersect(spaces[0])).size();
+        if shown == Shown::Bleed {
+            for (_, strip, _, place, logo) in &places {
+                let painter = ui.painter().with_clip_rect(*strip);
+                for lasso in &item.extra.lassos {
+                    lasso::draw(ui, &painter, &in_window(&lasso.points, place, *logo, pixels), self.lassoing);
+                }
+                if let Some((_, points)) = &self.drawing {
+                    lasso::draw_unfinished(ui, &painter, in_window(points, place, *logo, pixels));
+                }
+            }
+        }
         if divided {
             for strip in &strips[1..] {
                 draw_line(ui, strip.left(), canvas.space);
@@ -1001,17 +1120,113 @@ impl SingleMode {
             return canvas.show_cursor(CursorIcon::Grab);
         }
         let over = over.map(|(number, ..)| *number);
-        if clicked.is_some() {
-            (self.picked, self.wheel) = (over, None);
+        if self.lassoing {
+            let response = &canvas.response;
+            let under = |at: Pos2| places.iter().find(|(_, strip, ..)| strip.contains(at));
+            let at = response.interact_pointer_pos().or(pointer);
+            if response.drag_started()
+                && !canvas.is_moving(ui)
+                && let Some(at) = at
+                && let Some((number, _, _, place, logo)) = under(at)
+            {
+                self.drawing = Some((*number, vec![on_logo(at, place, *logo, pixels)]));
+            }
+            if let Some((number, points)) = &mut self.drawing
+                && response.dragged()
+                && let Some(at) = at
+                && let Some((.., place, logo)) = places.iter().find(|(other, ..)| other == number)
+            {
+                // Only corners that are far enough apart on the screen.
+                let last = in_window(&points[points.len() - 1..], place, *logo, pixels)[0];
+                if last.distance(at) >= 3.0 {
+                    points.push(on_logo(at, place, *logo, pixels));
+                }
+            }
+            if !response.dragged()
+                && let Some((_, points)) = self.drawing.take()
+            {
+                let [left, top, right, bottom] = Lasso::around(&points);
+                if points.len() >= 3 && (right - left) * (bottom - top) > 1e-5 {
+                    let colour = source.edge_colour(&points);
+                    item.extra.lassos.push(new_lasso(points, colour, Vec::new()));
+                    if settings.saving.single.bleed {
+                        item.status.save_again();
+                    }
+                }
+            }
+            if !self.saving && self.drawing.is_none() {
+                // A colour clicked on any size, for a lasso that waits for one: that of the
+                // pixel in the file that is there.
+                let colour_at = |pointer: Pos2| {
+                    let (.., place, logo) = places.iter().find(|(_, strip, ..)| strip.contains(pointer))?;
+                    let at = place.on_sheet(pointer, pixels);
+                    let [left, top, right, _] = source.logo.map(|v| v as f32);
+                    let times = (right - left) / (logo[2] - logo[0]).max(1) as f32;
+                    let own = vec2(left, top) + (at - vec2(logo[0] as f32, logo[1] as f32)) * times;
+                    let sheet = source.preview.sheet();
+                    let inside = own.x >= 0.0 && own.y >= 0.0 && own.x < sheet.width as f32 && own.y < sheet.height as f32;
+                    inside.then(|| plain_colour(sheet.visible(own.y as usize * sheet.width + own.x as usize))).flatten()
+                };
+                let mut changed = lasso::pick_colour(ui, &mut self.lasso_pick, &mut item.extra.lassos, clicked.map(colour_at));
+                // The settings of each, beside it on the size that is being fixed.
+                let place = places.iter().find(|(number, ..)| Some(*number) == self.picked).or(places.first());
+                if let Some((_, strip, _, place, logo)) = place {
+                    changed |= lasso::settings(
+                        ui,
+                        "single",
+                        canvas.space.intersect(*strip),
+                        &mut item.extra.lassos,
+                        &mut self.lasso_pick,
+                        |lasso| in_window(&lasso.points, place, *logo, pixels),
+                        |lasso| source.edge_colour(&lasso.points),
+                    );
+                }
+                if changed && settings.saving.single.bleed {
+                    item.status.save_again();
+                }
+            }
         }
-        canvas.show_cursor(if over.is_some() { CursorIcon::PointingHand } else { CursorIcon::Grab });
+        if clicked.is_some() && (over.is_some() || !self.lassoing) {
+            // A part of a logo that has more than one, or else the whole logo.
+            let part = clicked.filter(|_| !self.lassoing).and_then(|pointer| part_at(&item.slots, &places, pointer, pixels));
+            (self.picked, self.wheel, self.part) = (over, None, part.map(|(_, large)| large));
+        }
+        let hovered = pointer.filter(|_| !self.lassoing).and_then(|pointer| part_at(&item.slots, &places, pointer, pixels));
+        canvas.show_cursor(match () {
+            () if self.lassoing => CursorIcon::Crosshair,
+            () if over.is_some() => CursorIcon::PointingHand,
+            () => CursorIcon::Grab,
+        });
         let [chosen, pointed_at] = look::on_backdrop(ui, settings.backdrop);
-        for (number, strip, area, ..) in &places {
+        for (number, strip, area, place, _) in &places {
             let painter = ui.painter().with_clip_rect(*strip);
-            if Some(*number) == self.picked {
+            if Some(*number) == self.picked && self.part.is_none() {
                 look::corners(&painter, area.expand(6.0), 12.0, Stroke::new(2.0, chosen));
-            } else if Some(*number) == over {
+            } else if Some(*number) == over && hovered.is_none() {
                 look::corners(&painter, area.expand(6.0), 12.0, Stroke::new(1.5, pointed_at));
+            }
+            // The part that was clicked, on every size, and the one under the pointer.
+            let made = item.slots.iter().find(|slot| slot.number == *number).and_then(|slot| slot.made.as_ref());
+            let Some(made) = made.map(|outcome| &outcome.made) else { continue };
+            let boxes = |large: usize| {
+                let own = made.to_largest.iter().enumerate().filter(move |(_, to)| **to == Some(large));
+                own.map(|(logo, _)| {
+                    let [left, top, right, bottom] = made.logos.area(logo).map(|v| v as f32);
+                    Rect::from_min_max(place.in_window(vec2(left, top), pixels), place.in_window(vec2(right, bottom), pixels))
+                })
+            };
+            if let Some(part) = self.part {
+                for around in boxes(part) {
+                    look::corners(&painter, around.expand(4.0), 10.0, Stroke::new(2.0, chosen));
+                }
+            }
+            if let Some((hovered_on, large)) = hovered
+                && hovered_on == *number
+                && Some(large) != self.part
+            {
+                for around in boxes(large) {
+                    look::corners(&painter, around.expand(4.0), 10.0, Stroke::new(1.5, pointed_at));
+                }
             }
         }
         self.change_fix(ui, &canvas, settings, over);
@@ -1019,6 +1234,12 @@ impl SingleMode {
 
     /// The bar with what can be done for the size that was clicked, and the keys for that.
     fn change_fix(&mut self, ui: &mut Ui, canvas: &Canvas, settings: &Settings, over: Option<u64>) {
+        if self.picked.is_none() {
+            self.part = None;
+        }
+        if let Some(part) = self.part {
+            return self.change_part(ui, canvas, settings, part);
+        }
         let Some(at) = self.place() else { return };
         let item = &mut self.items[at];
         let Some(number) = over.or(self.picked) else { return };
@@ -1073,7 +1294,7 @@ impl SingleMode {
                 name(ui, settings.before);
             });
             ui.add_space(4.0);
-            let after = fix_controls(ui, after, settings, self.wheel, None, slot.outline, &mut pick);
+            let after = fix_controls(ui, after, settings, self.wheel, None, slot.outline, &mut pick, Some(&mut self.lassoing));
             if sizes > 1 {
                 ui.add_space(4.0);
                 tick(ui, &mut every, "Change the bleed of every size").on_hover_text("What is changed here is done to the other sizes too");
@@ -1114,6 +1335,63 @@ impl SingleMode {
         }
     }
 
+    /// The bar for one part of the logo, which gets settings of its own at every size,
+    /// counted in pixels of the largest size like those of the whole logo.
+    fn change_part(&mut self, ui: &mut Ui, canvas: &Canvas, settings: &Settings, part: usize) {
+        let Some(at) = self.place() else { return };
+        let item = &mut self.items[at];
+        let Some(largest) = largest_slot(&item.slots) else { return };
+        let whole = Fix { logo: part, lasso: 0, ..largest.fix };
+        let before = item.extra.parts.iter().find(|fix| fix.logo == part).copied().unwrap_or(whole);
+        let mut after = before;
+        if let Some(tool) = Tool::ALL.into_iter().find(|tool| canvas.pressed(ui, tool.key(settings))) {
+            if after.solid.is_some() {
+                self.message = Some(SOLID_IS_ON.into());
+            } else {
+                let again = self.wheel == Some(tool);
+                if tool.is_on(&after) == again {
+                    tool.switch(&mut after, !again);
+                }
+                (self.wheel, self.notches) = ((!again).then_some(tool), 0.0);
+            }
+        }
+        if let Some(tool) = self.wheel {
+            self.notches += canvas.notches(ui);
+            tool.turn(&mut after, &mut self.notches);
+        }
+        let (mut pick, mut same) = (false, false);
+        let own = before != whole;
+        let after = canvas.bar(ui, |ui| {
+            ui.horizontal(|ui| {
+                let count = item.slots.iter().find_map(|slot| slot.made.as_ref()).map_or(0, |outcome| outcome.made.logos.count());
+                ui.label(RichText::new(format!("Part {} of {count}, at every size", part + 1)).weak());
+                ui.add_space(8.0);
+                let about = "Takes away what is set for this part, so that it gets the settings of the whole logo again";
+                same = ui.add_enabled(own, Button::new("Same as the whole logo")).on_hover_text(about).clicked();
+            });
+            ui.add_space(4.0);
+            fix_controls(ui, after, settings, self.wheel, None, None, &mut pick, None)
+        });
+        if pick {
+            self.message = Some("Pick the colour of an outline on the whole logo, beside the parts".into());
+        }
+        self.wheel = self.wheel.filter(|tool| tool.is_on(&after) && after.solid.is_none());
+        let now = if same { whole } else { Fix { logo: part, lasso: 0, ..after } };
+        if now == before {
+            return;
+        }
+        item.extra.parts.retain(|fix| fix.logo != part);
+        // The same as the whole logo is no setting of its own.
+        if now != whole {
+            item.extra.parts.push(now);
+        }
+        item.extra.parts.sort_by_key(|fix| fix.logo);
+        if settings.saving.single.bleed {
+            item.status.save_again();
+        }
+        ui.ctx().request_repaint();
+    }
+
     /// Goes back to how it is now once this is let go.
     pub fn stop_looking_back(&mut self, ui: &Ui, settings: &Settings) {
         if self.held.take_if(|held| !held.is_held(ui, settings)).is_some() {
@@ -1122,7 +1400,107 @@ impl SingleMode {
     }
 }
 
+/// The size and part of the logo under the pointer, as a part of the largest size, when
+/// the logo has more than one part.
+fn part_at(slots: &[Slot], places: &[(u64, Rect, Rect, Spot, [usize; 4])], pointer: Pos2, pixels: f32) -> Option<(u64, usize)> {
+    let (number, .., place, _) = places.iter().find(|(_, strip, area, ..)| strip.intersect(*area).contains(pointer))?;
+    let made = &slots.iter().find(|slot| slot.number == *number)?.made.as_ref()?.made;
+    if made.logos.count() < 2 {
+        return None;
+    }
+    let at = place.on_sheet(pointer, pixels);
+    let own = made.logos.near(at.x, at.y)?;
+    Some((*number, made.to_largest.get(own).copied().flatten()?))
+}
+
+// ------------------------------------------------------------------ bad bleed
+
+/// The size whose bleed the others get theirs from: the largest.
+fn largest_slot(slots: &[Slot]) -> Option<&Slot> {
+    match slots.iter().find_map(|slot| slot.like) {
+        Some(like) => slots.iter().find(|slot| slot.size == like),
+        None => slots.first(),
+    }
+}
+
+/// What the bar with bad bleed needs of the logo on screen.
+pub struct ForBar {
+    pub file: PathBuf,
+    /// The largest size, whose bleed the bar shows, with or without room around it.
+    pub size: Size,
+    pub trim: bool,
+    /// What is done to the whole logo at that size.
+    pub fix: Fix,
+    pub extra: Extra,
+    /// Whether it is being looked into.
+    pub checking: bool,
+}
+
+impl SingleMode {
+    /// The logo on screen, for the bar with bad bleed.
+    pub fn for_bar(&self, trim: bool) -> Option<ForBar> {
+        let item = &self.items[self.place()?];
+        let largest = largest_slot(&item.slots)?;
+        let checking = item.bad != Some((largest.size, trim));
+        let (file, extra) = (item.path.clone(), item.extra.clone());
+        Some(ForBar { file, size: largest.size, trim, fix: largest.fix, extra, checking })
+    }
+
+    /// The logos with bad bleed that were found on screen, once.
+    pub fn take_found(&mut self) -> Option<(Vec<Suspect>, Thumb, [usize; 4])> {
+        let at = self.place()?;
+        self.items[at].found.take()
+    }
+
+    /// What was changed in the bar.
+    pub fn change_from_bar(&mut self, file: &Path, mut extra: Extra, settings: &Settings) {
+        let Some(item) = self.items.iter_mut().find(|item| item.path == file) else { return };
+        // A new lasso gets the colour that most of its edge has.
+        if let Some(source) = &item.source {
+            for lasso in extra.lassos.iter_mut().filter(|lasso| lasso.solid.colour.is_none()) {
+                lasso.solid.colour = source.edge_colour(&lasso.points);
+            }
+        }
+        if item.extra != extra {
+            item.extra = extra;
+            if settings.saving.single.bleed {
+                item.status.save_again();
+            }
+        }
+    }
+
+    /// Shows a part of the largest size up close. `logo` is where the logo is on it.
+    pub fn zoom_to(&mut self, area: [usize; 4], logo: [usize; 4], pixels: f32) {
+        let Some(at) = self.place() else { return };
+        let item = &self.items[at];
+        let Some(outcome) = largest_slot(&item.slots).and_then(|slot| slot.made.as_ref()) else { return };
+        let made = &outcome.made;
+        let [ll, lt, lr, lb] = logo.map(|v| v as f32);
+        let [ml, mt, mr, mb] = made.logo.map(|v| v as f32);
+        let times = (mr - ml) / (lr - ll).max(1.0);
+        let to = |x: f32, y: f32| vec2(ml + (x - ll) * times, mt + (y - lt) * (mb - mt) / (lb - lt).max(1.0));
+        let [left, top, right, bottom] = area.map(|v| v as f32);
+        let middle = to((left + right) / 2.0, (top + bottom) / 2.0);
+        let span = (right - left).max(bottom - top) * times * 1.6;
+        let room = self.room.min_elem().max(100.0) * pixels;
+        let scale = scale_of(made);
+        self.view = View { middle: (middle - middle_of(made)) * scale, zoom: Some(room / span.max(20.0) / scale) };
+    }
+}
+
 // ---------------------------------------------------------------------- view
+
+/// Where corners of a lasso are in the window, on a size whose logo is here.
+fn in_window(points: &[[f32; 2]], place: &Spot, logo: [usize; 4], pixels: f32) -> Vec<Pos2> {
+    on_logo_box(points, logo).into_iter().map(|[x, y]| place.in_window(vec2(x, y), pixels)).collect()
+}
+
+/// The corner of a lasso that is at this place in the window.
+fn on_logo(at: Pos2, place: &Spot, logo: [usize; 4], pixels: f32) -> [f32; 2] {
+    let on = place.on_sheet(at, pixels);
+    let [left, top, right, bottom] = logo.map(|v| v as f32);
+    [(on.x - left) / (right - left).max(1.0), (on.y - top) / (bottom - top).max(1.0)]
+}
 
 fn middle_of(made: &Made) -> Vec2 {
     let [left, top, right, bottom] = made.logo.map(|v| v as f32);

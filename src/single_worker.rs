@@ -13,17 +13,20 @@ use std::{
 use crate::{
     bleed::Fix,
     settings::{LineUp, NewLogos, Saving},
-    single::{Choices, Made, Placed, Size, Source, cut, make},
-    worker::{self, Parts, save_files, unless_it_breaks},
+    single::{Choices, Extra, Made, Placed, Size, Source, cut, make},
+    thumb::Thumb,
+    worker::{self, Parts, Suspect, save_files, unless_it_breaks},
     write::{Art, Group},
 };
 
 pub enum Command {
     Open { file: PathBuf, keep_rgb: bool },
     /// Make one size, which has this number.
-    Make { file: PathBuf, number: u64, source: Arc<Source>, choices: Choices },
+    Make { file: PathBuf, number: u64, source: Arc<Source>, choices: Choices, extra: Arc<Extra> },
     /// Find the settings that make the bleed of this one better.
     AutoFix { file: PathBuf, number: u64, source: Arc<Source>, choices: Choices },
+    /// Find the parts with bad bleed on this size, the largest.
+    FindBad { file: PathBuf, source: Arc<Source>, choices: Choices },
     /// Find the colour that most of its edge has.
     Outline { file: PathBuf, number: u64, source: Arc<Source>, choices: Choices },
     Save { files: Vec<ToSave>, saving: Saving },
@@ -61,12 +64,12 @@ impl Last {
     }
 
     /// Made like the largest size, if it isn't that.
-    fn make(&mut self, file: &Path, source: Arc<Source>, choices: &Choices) -> Result<Made, String> {
-        let Some(largest) = choices.of_largest() else { return Ok(self.get(file, source, choices)?.make(choices)) };
+    fn make(&mut self, file: &Path, source: Arc<Source>, choices: &Choices, extra: &Extra) -> Result<Made, String> {
+        let Some(largest) = choices.of_largest() else { return Ok(self.get(file, source, choices)?.make(choices, extra)) };
         self.find(file, &source, choices)?;
         self.find(file, &source, &largest)?;
         let [own, large] = [0, 1].map(|at| &self.0[at].2);
-        Ok(own.make_like(large, choices))
+        Ok(own.make_like(large, choices, extra))
     }
 
     fn make_room(&mut self) {
@@ -87,6 +90,7 @@ pub struct ToSave {
     pub sizes: Vec<(Size, Fix, Option<Made>)>,
     /// For when there are no sizes yet.
     pub new: NewLogos,
+    pub extra: Arc<Extra>,
 }
 
 pub enum Event {
@@ -96,6 +100,9 @@ pub enum Event {
     /// Nothing if there are no streaks.
     AutoFix(PathBuf, u64, Option<Fix>),
     Outline(PathBuf, u64, [u8; 3]),
+    /// The parts with bad bleed on a size, a small picture of the size, and where the
+    /// logo is on it.
+    Bad(PathBuf, Size, Vec<Suspect>, Thumb, [usize; 4]),
     Saving(PathBuf),
     Saved(PathBuf, Vec<PathBuf>),
     NotSaved(PathBuf, String),
@@ -117,15 +124,27 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
                     Ok(source) => tell(Event::Opened(file, Arc::new(source))),
                     Err(why) => tell(Event::Unreadable(file, why)),
                 },
-                Command::Make { file, number, source, choices } => {
-                    let result = unless_it_breaks(|| last.make(&file, source, &choices));
+                Command::Make { file, number, source, choices, extra } => {
+                    let result = unless_it_breaks(|| last.make(&file, source, &choices, &extra));
                     last.make_room();
                     tell(Event::Made(file, number, result));
                 }
                 Command::AutoFix { file, number, source, choices } => {
-                    let found = unless_it_breaks(|| Ok(last.get(&file, source, &choices)?.auto_fix()));
+                    // Found on the largest size, as what is done at the edge counts in its pixels.
+                    let on = choices.of_largest().unwrap_or(choices);
+                    let found = unless_it_breaks(|| Ok(last.get(&file, source, &on)?.auto_fix()));
                     last.make_room();
                     tell(Event::AutoFix(file, number, found.unwrap_or(None)));
+                }
+                Command::FindBad { file, source, choices } => {
+                    let found = unless_it_breaks(|| {
+                        let placed = last.get(&file, source, &choices)?;
+                        Ok((placed.suspects(), placed.logo()))
+                    });
+                    last.make_room();
+                    if let Ok(((suspects, thumb), logo)) = found {
+                        tell(Event::Bad(file, choices.size, suspects, thumb, logo));
+                    }
                 }
                 Command::Outline { file, number, source, choices } => {
                     let found = unless_it_breaks(|| Ok(last.get(&file, source, &choices)?.outline()));
@@ -151,7 +170,7 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
 }
 
 fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<PathBuf>, String> {
-    let ToSave { file, source, mut sizes, new: start } = todo;
+    let ToSave { file, source, mut sizes, new: start, extra } = todo;
     let output = saving.single;
     let open = |file: &Path| Source::open(file, saving.keep_rgb).map(Arc::new);
     let source = source.map_or_else(|| open(&file), Ok)?;
@@ -161,8 +180,8 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
     let mut new = Vec::new();
     let largest = largest_of(&source, sizes.iter().map(|(size, ..)| *size));
     for (size, fix, ready) in sizes {
-        let choices = Choices { size, fix, trim: output.trim, like: largest };
-        let result = ready.filter(|ready| ready.choices == choices).map_or_else(|| make(&source, &choices), Ok)?;
+        let choices = Choices { size, fix, trim: output.trim, like: largest, extra: extra.key() };
+        let result = ready.filter(|ready| ready.choices == choices).map_or_else(|| make(&source, &choices, &extra), Ok)?;
         let original = match output.original {
             true => {
                 let (sheet, logo) = source.place(&choices)?;
@@ -175,7 +194,10 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
         let sheet = result.after.sheet();
         let label = format!(" {}", size.name());
         // Each logo in a group or a file of its own.
-        let pieces = if saving.apart_single { worker::pieces_of(sheet) } else { Vec::new() };
+        let pieces: Vec<worker::Piece> = match saving.apart_single {
+            true => worker::pieces_of(sheet).into_iter().map(worker::Piece::one).collect(),
+            false => Vec::new(),
+        };
         if pieces.len() > 1 && saving.apart_single_files {
             let original = original.as_ref().filter(|original| (original.width, original.height) == (sheet.width, sheet.height));
             let mask = output.mask.then_some(&result.mask[..]);
@@ -231,6 +253,7 @@ mod tests {
                 source: None,
                 sizes: sizes.to_vec(),
                 new: NewLogos::default(),
+                extra: Arc::new(Extra::default()),
             };
             let files = save(todo, saving, &mut made).unwrap();
             files.iter().map(|to| crate::parts::file_name(to)).collect::<Vec<_>>()

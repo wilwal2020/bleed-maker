@@ -29,11 +29,13 @@ pub struct Edits {
     pub no_bleed: Vec<Vec<[f32; 2]>>,
     /// Colours of shapes that are changed into others: from and to.
     pub recolour: Vec<([u8; 4], [u8; 4])>,
+    /// Everything is white but the marks: shapes, colour blends and pictures.
+    pub white: bool,
 }
 
 impl Edits {
     pub fn is_empty(&self) -> bool {
-        self.hidden.is_empty() && self.holes.is_empty() && self.cut.points.is_empty() && self.erased.is_empty() && !self.no_marks && self.no_bleed.is_empty() && self.recolour.is_empty()
+        self.hidden.is_empty() && self.holes.is_empty() && self.cut.points.is_empty() && self.erased.is_empty() && !self.no_marks && self.no_bleed.is_empty() && self.recolour.is_empty() && !self.white
     }
 }
 
@@ -206,6 +208,11 @@ pub fn found_marks(file: &Path, found: bool) {
     MARKS.lock().unwrap_or_else(|broken| broken.into_inner()).insert(file.to_owned(), found);
 }
 
+/// Whether the file has registration marks, once that is known.
+pub fn marks_known(file: &Path) -> Option<bool> {
+    MARKS.lock().unwrap_or_else(|broken| broken.into_inner()).get(file).copied()
+}
+
 pub fn has_marks(file: &Path) -> bool {
     MARKS.lock().unwrap_or_else(|broken| broken.into_inner()).get(file).copied().unwrap_or(false)
 }
@@ -216,6 +223,11 @@ pub fn take_marks(file: &Path, away: bool) -> bool {
 }
 
 /// Gives true if that changes anything.
+/// Forgets what was done to this file.
+pub fn forget(file: &Path) {
+    all().remove(file);
+}
+
 pub fn set(file: &Path, edits: Edits) -> bool {
     let changed = of(file) != edits;
     all().insert(file.to_owned(), edits);
@@ -233,12 +245,15 @@ pub type Colour = [u8; 4];
 
 /// Makes the background see-through. `seen` tells how a colour looks on screen, and
 /// `scale` is how many pixels there are for each of the picture the sizes are meant for.
-pub fn cut(wide: usize, colours: &mut [Colour], opacity: &mut [u8], seen: impl Fn(Colour) -> [f32; 3] + Sync, cut: &Cut, scale: f32) {
+/// `judge` has the colours that tell what is background, if those are not the ones the
+/// pixels end up with, as when colours were changed into others.
+pub fn cut(wide: usize, colours: &mut [Colour], judge: Option<&[Colour]>, opacity: &mut [u8], seen: impl Fn(Colour) -> [f32; 3] + Sync, cut: &Cut, scale: f32) {
     let high = colours.len() / wide.max(1);
     if cut.points.is_empty() || high == 0 {
         return;
     }
-    let (gone, behind) = background(wide, colours, opacity, &seen, cut);
+    let judge = judge.filter(|judge| judge.len() == colours.len());
+    let (gone, behind) = background(wide, judge.unwrap_or(colours), colours, opacity, &seen, cut);
     let is_in = |x: isize, y: isize| x >= 0 && y >= 0 && x < wide as isize && y < high as isize;
     let around = |at: usize| {
         let (x, y) = ((at % wide) as isize, (at / wide) as isize);
@@ -424,7 +439,9 @@ fn shave(wide: usize, opacity: &mut [u8], much: f32) {
 
 /// Which pixels belong to the background: the number of the click it goes with, or zero.
 /// And the colour there, for each of those.
-fn background(wide: usize, colours: &[Colour], opacity: &[u8], seen: &(impl Fn(Colour) -> [f32; 3] + Sync), cut: &Cut) -> (Vec<u8>, Vec<[f32; 3]>) {
+/// What is background: like where it was clicked in `colours`. Also how that looks in
+/// `shown`, the colours the pixels have.
+fn background(wide: usize, colours: &[Colour], shown: &[Colour], opacity: &[u8], seen: &(impl Fn(Colour) -> [f32; 3] + Sync), cut: &Cut) -> (Vec<u8>, Vec<[f32; 3]>) {
     let high = colours.len() / wide;
     let (mut gone, mut behind) = (vec![0_u8; colours.len()], Vec::new());
     let much = cut.tolerance / 100.0 * 255.0 + 0.5;
@@ -438,12 +455,13 @@ fn background(wide: usize, colours: &[Colour], opacity: &[u8], seen: &(impl Fn(C
         let place = |v: f32, size: usize| ((v * size as f32) as usize).min(size - 1);
         let (x, y) = (place(x, wide), place(y, high));
         // One pixel can be off, so its neighbours count as well.
-        let (mut sum, mut count) = ([0.0; 3], 0.0);
+        let (mut sum, mut looks, mut count) = ([0.0; 3], [0.0; 3], 0.0);
         for y in y.saturating_sub(1)..(y + 2).min(high) {
             for x in x.saturating_sub(1)..(x + 2).min(wide) {
                 let at = y * wide + x;
                 if opacity[at] > 0 {
                     sum.iter_mut().zip(seen(colours[at])).for_each(|(sum, v)| *sum += v);
+                    looks.iter_mut().zip(seen(shown[at])).for_each(|(sum, v)| *sum += v);
                     count += 1.0;
                 }
             }
@@ -452,7 +470,7 @@ fn background(wide: usize, colours: &[Colour], opacity: &[u8], seen: &(impl Fn(C
             continue;
         }
         let like = sum.map(|v| v / count);
-        behind.push(like);
+        behind.push(looks.map(|v| v / count));
         let number = behind.len() as u8;
         let fits = |at: usize| {
             inside.as_ref().is_none_or(|inside| inside[at]) && opacity[at] > 0 && seen(colours[at]).iter().zip(like).all(|(a, b)| (a - b).abs() <= much)
@@ -500,7 +518,7 @@ pub fn click_at(wide: usize, colours: &[Colour], opacity: &[u8], seen: impl Fn(C
     (0..all.points.len()).find(|&i| {
         let within = all.within.get(i).cloned().into_iter().collect();
         let one = Cut { points: vec![all.points[i]], within, ..all.clone() };
-        background(wide, colours, opacity, &seen, &one).0[at] > 0
+        background(wide, colours, colours, opacity, &seen, &one).0[at] > 0
     })
 }
 
@@ -564,7 +582,7 @@ mod tests {
         let (colours, opacity) = ring(200);
         let try_it = |one: &Cut| {
             let (mut colours, mut opacity) = (colours.clone(), opacity.clone());
-            cut(200, &mut colours, &mut opacity, seen, one, 1.0);
+            cut(200, &mut colours, None, &mut opacity, seen, one, 1.0);
             (colours, opacity)
         };
         let corner = Cut { points: vec![[0.01, 0.01]], ..Cut::default() };

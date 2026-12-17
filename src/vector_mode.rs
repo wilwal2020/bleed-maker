@@ -179,6 +179,11 @@ impl VectorMode {
         self.items.is_empty()
     }
 
+    /// Whether this file is in the list.
+    pub fn has(&self, file: &Path) -> bool {
+        self.items.iter().any(|item| item.path == file)
+    }
+
     pub fn selected(&self) -> Option<&Path> {
         self.selected.as_deref()
     }
@@ -445,7 +450,7 @@ impl VectorMode {
             saved: saved.as_deref(),
             this,
             hidden: &mut settings.hide_saving[2],
-            marks: None,
+            bleed: None,
             keep_vector: None,
         };
         let room = (ui.available_height() - footer.height()).max(60.0);

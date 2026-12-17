@@ -338,6 +338,11 @@ impl AiMode {
         self.items.is_empty()
     }
 
+    /// Whether this file is in the list.
+    pub fn has(&self, file: &Path) -> bool {
+        self.items.iter().any(|item| item.path == file)
+    }
+
     pub fn selected(&self) -> Option<&Path> {
         self.selected.as_deref()
     }
@@ -1198,7 +1203,8 @@ fn file_menu(ui: &mut Ui, item: &Item, busy: bool) -> Option<Menu> {
         picked = Some(Menu::Show(item.path.clone()));
     }
     ui.separator();
-    for (mode, name) in Mode::ALL.into_iter().filter(|(mode, _)| *mode != Mode::Ai) {
+    // Add bleed sorts files by their alignment marks itself.
+    for (mode, name) in Mode::ALL.into_iter().filter(|(mode, _)| !matches!(mode, Mode::Ai | Mode::Single)) {
         if ui.add_enabled(usable, Button::new(format!("Use in {name}"))).clicked() {
             // The other modes take the picture a vector was traced from, and trace it themselves.
             let file = if is_svg(&item.path) { item.path.with_extension("png") } else { item.path.clone() };

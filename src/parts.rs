@@ -265,7 +265,8 @@ pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, r
 /// Files dragged in the list: a line where they would go, or the tab they would go to.
 fn drag_files(ui: &Ui, rows: &[Row], places: &[Rect], list: Rect, moved: Dragged) -> Option<Picked> {
     let pointer = ui.input(|i| i.pointer.latest_pos())?;
-    let tab = tab_at(ui.ctx(), pointer).filter(|mode| *mode != moved.from);
+    // Add bleed's two lists are one tab.
+    let tab = tab_at(ui.ctx(), pointer).filter(|mode| *mode != moved.from && !(*mode == Mode::Bleed && moved.from == Mode::Single));
     // The row it would go before.
     let before = places.iter().position(|place| pointer.y < place.center().y);
     let let_go = ui.input(|i| !i.pointer.any_down());
@@ -307,6 +308,72 @@ fn drag_files(ui: &Ui, rows: &[Row], places: &[Rect], list: Rect, moved: Dragged
     None
 }
 
+/// Where files can be moved from a list, and what that is called. Add bleed sorts files by
+/// their alignment marks itself, so it is only one place from elsewhere.
+pub fn move_to(from: Mode) -> Vec<(Mode, &'static str)> {
+    let names = Mode::ALL.into_iter().filter(|(mode, _)| *mode != from);
+    let names = names.filter(|(mode, _)| *mode != Mode::Single || from == Mode::Bleed);
+    let names = names.map(|(mode, name)| match (from, mode) {
+        (Mode::Bleed, Mode::Single) => (mode, "the list without marks"),
+        (Mode::Single, Mode::Bleed) => (mode, "the list with marks"),
+        _ => (mode, name),
+    });
+    names.collect()
+}
+
+/// The list of files with alignment marks beside the one of files without, each with its
+/// own scrolling. `side` draws one, given its height and whether it is the left one. The
+/// other one than `left_on` says is greyed out, as Save doesn't save its files.
+pub fn two_lists<A>(ui: &mut Ui, height: f32, counts: [usize; 2], left_on: bool, mut side: impl FnMut(&mut Ui, f32, bool) -> A) -> (A, A) {
+    let (wide, gap) = (ui.available_width(), 10.0);
+    let half = ((wide - gap) / 2.0).floor();
+    let room = (height - HEAD - GAP).max(40.0);
+    let whole = ui.allocate_ui_with_layout(vec2(wide, height), Layout::left_to_right(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let a = ui
+            .push_id("with marks", |ui| {
+                ui.allocate_ui_with_layout(vec2(half, height), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(half);
+                    if !left_on {
+                        ui.multiply_opacity(ASLEEP);
+                    }
+                    heading_of(ui, half, "With marks", counts[0]);
+                    side(ui, room, true)
+                })
+                .inner
+            })
+            .inner;
+        let b = ui
+            .push_id("without marks", |ui| {
+                ui.allocate_ui_with_layout(vec2(half, height), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(half);
+                    if left_on {
+                        ui.multiply_opacity(ASLEEP);
+                    }
+                    heading_of(ui, half, "Without marks", counts[1]);
+                    side(ui, room, false)
+                })
+                .inner
+            })
+            .inner;
+        (a, b)
+    });
+    let line = whole.response.rect;
+    let x = line.left() + half + gap / 2.0;
+    ui.painter().vline(x, line.y_range(), Stroke::new(1.0, look(ui).line));
+    whole.inner
+}
+
+/// How much of the list that isn't used shows.
+const ASLEEP: f32 = 0.4;
+
+fn heading_of(ui: &mut Ui, wide: f32, name: &str, count: usize) {
+    ui.allocate_ui_with_layout(vec2(wide, HEAD), Layout::left_to_right(Align::Center), |ui| {
+        ui.label(RichText::new(name).size(12.0).weak());
+        ui.label(RichText::new(count.to_string()).size(12.0).color(look(ui).soft));
+    });
+}
+
 /// What can be done with files in the list.
 fn file_menu(ui: &mut Ui, options: &ListOptions, files: Vec<PathBuf>, unreadable: bool) -> Option<Picked> {
     ui.set_min_width(190.0);
@@ -331,14 +398,15 @@ fn file_menu(ui: &mut Ui, options: &ListOptions, files: Vec<PathBuf>, unreadable
         item(ui, !unreadable, "Remove its background".into(), &|files| Picked::Background(files[0].clone()));
     }
     ui.separator();
-    let others = || Mode::ALL.into_iter().filter(|(mode, _)| *mode != options.mode);
-    for (mode, name) in others() {
-        let text = format!("{} to {name}", these("Move file", "Move # files"));
+    for (mode, name) in move_to(options.mode) {
+        // Beside sending the vector, it is the file that was opened that moves.
+        let (one, more) = if options.mode == Mode::Vector { ("Move original", "Move # originals") } else { ("Move file", "Move # files") };
+        let text = format!("{} to {name}", these(one, more));
         item(ui, free, text, &|files| Picked::Move(files, mode));
     }
     if options.mode == Mode::Vector {
         ui.separator();
-        for (mode, name) in others() {
+        for (mode, name) in move_to(options.mode) {
             let text = format!("{} to {name}", these("Send vector", "Send # vectors"));
             item(ui, free && !unreadable, text, &|files| Picked::Send(files, mode));
         }
@@ -515,9 +583,8 @@ pub struct Footer<'a> {
     pub this: bool,
     /// Only the buttons that save are shown, and a line to show the rest again.
     pub hidden: &'a mut bool,
-    /// Whether files with alignment marks have settings of their own, and whether the file
-    /// on the screen has them, so that it can be changed.
-    pub marks: Option<(&'a mut bool, bool)>,
+    /// The bleed in millimetres, for files with alignment marks, which all get the same.
+    pub bleed: Option<&'a mut f32>,
     /// Whether vector artwork stays vector, with the bleed below it as a picture.
     pub keep_vector: Option<&'a mut bool>,
 }
@@ -531,8 +598,8 @@ pub struct Pressed {
     pub changed: bool,
     /// What was saved before isn't all that is wanted now.
     pub again: bool,
-    /// The tick for the settings of files with alignment marks was changed.
-    pub marks: bool,
+    /// The bleed is being dragged, so it isn't used yet.
+    pub bleed_dragged: bool,
 }
 
 /// For the buttons that paste.
@@ -557,16 +624,16 @@ impl Footer<'_> {
     pub fn height(&self) -> f32 {
         let saved = f32::from(self.saved.is_some()) * (LINE + GAP);
         if *self.hidden {
-            return 42.0 + GAP + HEAD + GAP + 6.0 + saved + 24.0;
+            return 42.0 + GAP + HEAD + GAP + THIN + GAP + 6.0 + saved + 24.0;
         }
+        let bleed = f32::from(self.bleed.is_some()) * (BLEED_FIELD + GAP);
         let ticks = 4.0
-            + f32::from(self.marks.is_some())
             + f32::from(self.keep_vector.is_some())
             + f32::from(self.shows_original_apart())
             + f32::from(self.as_image.is_some())
             + 2.0 * f32::from(self.apart.is_some());
         let top = 2.0 * (HEAD + GAP) + CHIP + GAP + 6.0;
-        42.0 + GAP + top + ticks * (THIN + GAP) + saved + 24.0
+        42.0 + GAP + top + bleed + ticks * (THIN + GAP) + saved + 24.0
     }
 
     pub fn show(mut self, ui: &mut Ui) -> Pressed {
@@ -593,26 +660,12 @@ impl Footer<'_> {
             let free = !self.saving;
             let (before, output) = (*self.output, &mut *self.output);
             let hidden = *self.hidden;
-            // Bottom up, so from the last line to the first. About saving, so below the button.
-            if let Some((on, can)) = self.marks.as_mut().filter(|_| !hidden) {
-                let was = **on;
-                line(ui, THIN, &mut |ui| {
-                    let about = "Ticking it keeps the settings above for files with alignment marks, also the bleed width and \
-                                 whether the marks are removed. Other files keep their own settings. Untick it to use the same \
-                                 settings for every file again";
-                    ui.add_enabled_ui(*can, |ui| tick(ui, on, "Own settings for files with alignment marks"))
-                        .inner
-                        .on_hover_text(about)
-                        .on_disabled_hover_text("For when the file on the screen has alignment marks");
-                });
-                pressed.marks |= was != **on;
-            }
-            if !hidden {
-                line(ui, THIN, &mut |ui| {
-                    let about = "Takes files off the list once they are saved. One that couldn't be saved stays";
-                    tick(ui, &mut output.close, "Close files when saved").on_hover_text(about);
-                });
-            }
+            // Bottom up, so from the last line to the first. About saving, so below the button,
+            // and there also when the rest is hidden.
+            line(ui, THIN, &mut |ui| {
+                let about = "Takes files off the list once they are saved. One that couldn't be saved stays";
+                tick(ui, &mut output.close, "Close files when saved").on_hover_text(about);
+            });
             line(ui, 42.0, &mut |ui| {
                 // With more files, the one on the screen can be saved by itself beside them.
                 let alone = self.waiting > 1 && !self.saving;
@@ -634,7 +687,12 @@ impl Footer<'_> {
                         }
                     });
                 }
-                let made: Vec<&str> = [(output.bleed, "Bleed"), (output.mask, "Mask"), (output.original, "Original")]
+                // With the width of the bleed, where every file gets the same.
+                let bleed = match &self.bleed {
+                    Some(width) => format!("Bleed {width:.1} mm"),
+                    None => "Bleed".to_owned(),
+                };
+                let made: Vec<&str> = [(output.bleed, bleed.as_str()), (output.mask, "Mask"), (output.original, "Original")]
                     .into_iter()
                     .filter_map(|(on, name)| on.then_some(name))
                     .collect();
@@ -744,12 +802,20 @@ impl Footer<'_> {
             line(ui, HEAD, &mut |ui| {
                 ui.label(RichText::new("Make").size(12.0).weak());
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if show_or_hide(ui, "Hide", "Hides these settings, and keeps the buttons that save. Each way of working remembers it").clicked() {
+                    if show_or_hide(ui, "Hide", "Hides these settings, and keeps the buttons that save. Each list remembers it").clicked() {
                         *self.hidden = true;
                         pressed.changed = true;
                     }
                 });
             });
+            if let Some(width) = &mut self.bleed {
+                ui.add_space(GAP);
+                let field = ui.allocate_ui_with_layout(vec2(wide, BLEED_FIELD), Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    bleed_field(ui, width, free)
+                });
+                pressed.bleed_dragged = field.inner.dragged();
+            }
             pressed.changed |= before != *output;
             pressed.again |= output.bleed && !before.bleed
                 || output.mask && !before.mask
@@ -794,6 +860,9 @@ pub fn add_buttons(ui: &mut Ui) -> [bool; 2] {
 }
 
 /// The width of the bleed, in millimetres: a number to type, and a slider.
+/// How tall the bleed width with its slider is.
+const BLEED_FIELD: f32 = 52.0;
+
 pub fn bleed_field(ui: &mut Ui, bleed: &mut f32, enabled: bool) -> Response {
     ui.add_enabled_ui(enabled, |ui| {
         let (size, layout) = (vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center));
@@ -1120,7 +1189,9 @@ impl Canvas {
                 view.zoom = Some(zoom);
             }
         }
-        if response.dragged() && (self.drags || self.is_moving(ui)) {
+        // Only the left button can be taken for something else.
+        let other_button = !response.dragged_by(egui::PointerButton::Primary);
+        if response.dragged() && (self.drags || self.is_moving(ui) || other_button) {
             middle -= response.drag_delta() * scale / zoom;
             view.zoom = Some(zoom);
             // Keep drawing without waiting for the next mouse message.

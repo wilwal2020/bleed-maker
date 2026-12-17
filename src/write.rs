@@ -658,6 +658,7 @@ mod tests {
         sheet.profile = Some(vec![1, 2, 3]);
         let pieces = crate::worker::pieces_of(&sheet);
         assert_eq!(pieces.len(), 2);
+        let pieces: Vec<_> = pieces.into_iter().map(crate::worker::Piece::one).collect();
         let group = Group { sheet: &sheet, pieces: crate::worker::grouped(&sheet, &pieces, [0, 0]) };
         let file = std::env::temp_dir().join(format!("bleed-maker-grouped-{}.pdf", std::process::id()));
         for together in [false, true] {

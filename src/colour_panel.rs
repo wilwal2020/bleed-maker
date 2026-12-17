@@ -23,7 +23,7 @@ pub struct ColourPanel {
     /// The colour that is being changed.
     picked: Option<[u8; 4]>,
     /// Changes that are made once the colour is let go.
-    waiting: Option<Vec<([u8; 4], [u8; 4])>>,
+    waiting: Option<(Vec<([u8; 4], [u8; 4])>, bool)>,
 }
 
 impl ColourPanel {
@@ -42,20 +42,19 @@ impl ColourPanel {
             return false;
         };
         let edits = edit::of(file);
-        let mut recolour = self.waiting.clone().unwrap_or_else(|| edits.recolour.clone());
+        let (mut recolour, mut white) = self.waiting.clone().unwrap_or_else(|| (edits.recolour.clone(), edits.white));
         let total: usize = found.all.iter().map(|(_, count)| count).sum::<usize>().max(1);
         let shown = if self.all { found.all.len() } else { found.all.len().min(TOP) };
         ui.label(RichText::new(format!("The {shown} most used of {}", found.all.len())).weak());
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
-            let white = all_white(&found);
-            let is_white = recolour.len() == white.len() && white.iter().all(|change| recolour.contains(change));
-            let make = ui.add_enabled(!is_white, egui::Button::new("Make all white").small());
-            if make.on_hover_text("Turns every colour in this file white, for logos that should all be white").clicked() {
-                recolour = white;
+            let make = ui.add_enabled(!white, egui::Button::new("Make all white").small());
+            let about = "Turns everything in this file white, also colour blends and pictures, for logos that should all be white";
+            if make.on_hover_text(about).clicked() {
+                (white, recolour) = (true, Vec::new());
             }
-            if !recolour.is_empty() && ui.small_button("All as in the file").clicked() {
-                recolour.clear();
+            if (white || !recolour.is_empty()) && ui.small_button("All as in the file").clicked() {
+                (white, recolour) = (false, Vec::new());
             }
         });
         ui.add_space(6.0);
@@ -69,7 +68,7 @@ impl ColourPanel {
         };
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             for (number, &(ink, count)) in found.all.iter().take(shown).enumerate() {
-                let now = recolour.iter().find(|(from, _)| *from == ink).map(|(_, to)| *to);
+                let now = if white { Some(WHITE) } else { recolour.iter().find(|(from, _)| *from == ink).map(|(_, to)| *to) };
                 let picked = self.picked == Some(ink);
                 let row = ui.horizontal(|ui| {
                     swatch(ui, on_screen(ink));
@@ -109,6 +108,10 @@ impl ColourPanel {
                     if now.is_some() && ui.small_button("As in the file").clicked() {
                         recolour.retain(|(from, _)| *from != ink);
                     }
+                    if new.is_some() && white {
+                        // One of them changed again: the rest stay white.
+                        (white, recolour) = (false, all_white(&found));
+                    }
                     if let Some(new) = new {
                         recolour.retain(|(from, _)| *from != ink);
                         if new != ink {
@@ -125,20 +128,20 @@ impl ColourPanel {
                 }
             }
             ui.add_space(8.0);
-            let about = "Changes every shape in this colour. Pictures inside the file keep their colours";
+            let about = "Changes every shape in this colour. Pictures inside the file keep their colours, unless all is made white";
             ui.add(Label::new(RichText::new(about).small().weak()).wrap());
         });
-        if recolour == edits.recolour {
+        if recolour == edits.recolour && white == edits.white {
             self.waiting = None;
             return false;
         }
         // Not for every step of a colour that is being dragged.
         if ui.input(|i| i.pointer.any_down()) {
-            self.waiting = Some(recolour);
+            self.waiting = Some((recolour, white));
             return false;
         }
         self.waiting = None;
-        edit::set(file, Edits { recolour, ..edits })
+        edit::set(file, Edits { recolour, white, ..edits })
     }
 }
 

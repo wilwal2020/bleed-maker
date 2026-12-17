@@ -198,11 +198,14 @@ pub struct Fix {
     pub even: Option<f32>,
     /// An outline of one colour. The other two do nothing as long as it has that.
     pub solid: Option<Solid>,
+    /// What tells apart the lassos on the logo, nothing for none. Only for knowing when
+    /// it looks different: the lassos themselves are passed along by themselves.
+    pub lasso: u64,
 }
 
 impl Fix {
     pub fn nothing(logo: usize) -> Self {
-        Self { logo, clean: 0, skip: 0, even: None, solid: None }
+        Self { logo, clean: 0, skip: 0, even: None, solid: None, lasso: 0 }
     }
 }
 
@@ -299,6 +302,63 @@ pub fn outline_colour(sheet: &Sheet, corner: [usize; 2], logos: &Logos, logo: us
     let is_own = |p: &RingPixel| logos.of(p.x as usize + left, p.y as usize + top) == Some(logo);
     let own: Vec<Ink> = ring.pixels.iter().zip(inks).filter(|(p, _)| is_own(p)).map(|(_, ink)| ink).collect();
     part.seen(outline::most_common(&own)).map(|v| v.round().clamp(0.0, 255.0) as u8)
+}
+
+/// The colour that most of the edge has in an area, counting only where `inside` says
+/// so. Nothing if there is no edge there. Only the outer edge counts, unless there is
+/// none: small holes and specks inside a logo can have more edge than the logo itself.
+pub fn edge_colour_in(sheet: &Sheet, area: [usize; 4], inside: impl Fn(usize, usize) -> bool) -> Option<[u8; 3]> {
+    let ([left, top], mut part) = cut(sheet, [0, 0], area, CONTEXT);
+    lift_marks(&mut part);
+    let shape = find_shape(&part);
+    let outside = outside_of(&shape, part.width);
+    // The shape without its holes, so that only its outer edge is there.
+    let filled: Vec<bool> = outside.iter().map(|out| !out).collect();
+    let colour_of = |shape: &[bool]| {
+        let ring = find_ring(&part, shape);
+        let inks = edge_colours(&part, shape, &ring);
+        let own: Vec<Ink> = ring.pixels.iter().zip(inks).filter(|(p, _)| inside(p.x as usize + left, p.y as usize + top)).map(|(_, ink)| ink).collect();
+        (!own.is_empty()).then(|| part.seen(outline::most_common(&own)).map(|v| v.round().clamp(0.0, 255.0) as u8))
+    };
+    colour_of(&filled).or_else(|| colour_of(&shape))
+}
+
+/// What is not in the shape and can be reached from the sides without crossing it: all
+/// that is empty, but for holes.
+pub fn outside_of(shape: &[bool], w: usize) -> Vec<bool> {
+    let h = shape.len() / w.max(1);
+    let mut outside = vec![false; shape.len()];
+    let mut next: Vec<usize> = Vec::new();
+    let reach = |at: usize, outside: &mut Vec<bool>, next: &mut Vec<usize>| {
+        if !shape[at] && !outside[at] {
+            outside[at] = true;
+            next.push(at);
+        }
+    };
+    for x in 0..w {
+        reach(x, &mut outside, &mut next);
+        reach((h - 1) * w + x, &mut outside, &mut next);
+    }
+    for y in 0..h {
+        reach(y * w, &mut outside, &mut next);
+        reach(y * w + w - 1, &mut outside, &mut next);
+    }
+    while let Some(at) = next.pop() {
+        let (x, y) = (at % w, at / w);
+        if x > 0 {
+            reach(at - 1, &mut outside, &mut next);
+        }
+        if x + 1 < w {
+            reach(at + 1, &mut outside, &mut next);
+        }
+        if y > 0 {
+            reach(at - w, &mut outside, &mut next);
+        }
+        if y + 1 < h {
+            reach(at + w, &mut outside, &mut next);
+        }
+    }
+    outside
 }
 
 /// A copy of an area with this much room around it, and where it starts.

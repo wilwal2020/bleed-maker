@@ -17,7 +17,7 @@ use crate::{
 };
 
 /// From how many pixels of streaks in one spot it is clear that the bleed is bad.
-const CLEAR: f32 = 26.5;
+pub const CLEAR: f32 = 26.5;
 /// How many pixels the logos that are out of view may have, apart from their small
 /// pictures.
 const KEEP: f32 = 20e6;
@@ -278,7 +278,7 @@ impl App {
     /// they can be switched to, and then those further down, so that they are there
     /// before they come into view.
     pub fn make_card(&mut self) {
-        if !self.settings.bad.shown || self.cutting {
+        if !self.bar_is_shown() || self.cutting {
             return;
         }
         let (bleed_of, idle) = (self.bleeds(), self.opening.is_none());
@@ -313,8 +313,12 @@ impl App {
             card.awaited = Some((bleed, side));
         }
         let (file, suspect) = (item.path.clone(), card.shown().clone());
+        let lassos = match side {
+            Side::Bleed(fix) => item.lassos_on(fix),
+            Side::Original(_) => Vec::new(),
+        };
         self.cutting = true;
-        let _ = self.cuts.send(ForLogo::CutOut { file, bleed, suspect, side, whole });
+        let _ = self.cuts.send(ForLogo::CutOut { file, bleed, suspect, side, whole, lassos });
     }
 
     /// Drops every pixel of the logos that were out of view longest, if there are many.

@@ -116,7 +116,8 @@ fn join(a: [usize; 4], b: [usize; 4]) -> [usize; 4] {
 /// set apart at the usual number.
 pub fn draw_sheet(file: &Path, keep_rgb: bool, dpi: f64) -> Result<Drawn> {
     let edits = edit::of(file);
-    let mut drawn = draw_page(&pdf::open(file)?, None, keep_rgb, dpi, &edits, false)?;
+    let doc = pdf::open(file)?;
+    let mut drawn = draw_page(&doc, None, keep_rgb, dpi, &edits, false)?;
     edit::found_marks(file, drawn.found_marks);
     edit::found_colours(file, drawn.colours.clone());
     if edits.hidden.is_empty()
@@ -125,12 +126,46 @@ pub fn draw_sheet(file: &Path, keep_rgb: bool, dpi: f64) -> Result<Drawn> {
     {
         edit::found_background(file, parts.background([drawn.sheet.width, drawn.sheet.height]));
     }
-    cut_sheet(&mut drawn.sheet, &edits, dpi / DPI);
+    let judge = judge(&doc, None, keep_rgb, dpi, &edits);
+    cut_sheet_by(&mut drawn.sheet, judge.as_ref(), &edits, dpi / DPI);
     Ok(drawn)
+}
+
+/// The page with its own colours, to tell its background by, if colours were changed into
+/// others and the background was clicked: a logo made white is no background, also when
+/// that is white.
+pub fn judge(doc: &Document, page: Option<u32>, keep_rgb: bool, dpi: f64, edits: &Edits) -> Option<Sheet> {
+    if edits.recolour.is_empty() && !edits.white || edits.cut.points.is_empty() {
+        return None;
+    }
+    let own = Edits { recolour: Vec::new(), white: false, ..edits.clone() };
+    draw_page(doc, page, keep_rgb, dpi, &own, false).ok().map(|drawn| drawn.sheet)
 }
 
 /// Makes the background of a sheet see-through, if it was clicked.
 pub fn cut_sheet(sheet: &mut Sheet, edits: &Edits, scale: f64) {
+    cut_sheet_by(sheet, None, edits, scale);
+}
+
+/// Changes the colours of what is shown as the colour edits want, pixel by pixel, for a
+/// sheet that was drawn without them. Marks are kept apart, so they stay as they are.
+pub fn colour_pixels(sheet: &mut Sheet, edits: &Edits) {
+    if edits.recolour.is_empty() && !edits.white {
+        return;
+    }
+    for pixel in sheet.pixels.iter_mut().filter(|pixel| pixel[4] > 0) {
+        let ink = [pixel[0], pixel[1], pixel[2], pixel[3]].map(f32::from);
+        let new = if edits.white { Some([0.0; 4]) } else { edit::recoloured(&edits.recolour, ink) };
+        if let Some(new) = new {
+            for (at, value) in new.into_iter().enumerate() {
+                pixel[at] = value.round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// The same, telling the background by the colours of `judge` if there is one.
+pub fn cut_sheet_by(sheet: &mut Sheet, judge: Option<&Sheet>, edits: &Edits, scale: f64) {
     if let Some(gone) = edit::erased(sheet.width, sheet.height, &edits.erased) {
         sheet.pixels.par_iter_mut().zip(gone).filter(|(_, gone)| *gone).for_each(|(pixel, _)| *pixel = [0; 5]);
     }
@@ -139,7 +174,8 @@ pub fn cut_sheet(sheet: &mut Sheet, edits: &Edits, scale: f64) {
     }
     let mut colours: Vec<[u8; 4]> = sheet.pixels.par_iter().map(|&[c, m, y, k, _]| [c, m, y, k]).collect();
     let mut opacity: Vec<u8> = sheet.pixels.par_iter().map(|pixel| pixel[4]).collect();
-    edit::cut(sheet.width, &mut colours, &mut opacity, |ink| sheet.seen(ink), &edits.cut, scale as f32);
+    let judge: Option<Vec<[u8; 4]>> = judge.map(|judge| judge.pixels.par_iter().map(|&[c, m, y, k, _]| [c, m, y, k]).collect());
+    edit::cut(sheet.width, &mut colours, judge.as_deref(), &mut opacity, |ink| sheet.seen(ink), &edits.cut, scale as f32);
     let new = colours.into_par_iter().zip(opacity);
     sheet.pixels.par_iter_mut().zip(new).for_each(|(pixel, ([c, m, y, k], opacity))| {
         *pixel = if opacity > 0 { [c, m, y, k, opacity] } else { [0; 5] };
@@ -202,6 +238,7 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
             shades: Vec::new(),
             known_shades: HashMap::new(),
             recolour: edits.recolour.clone(),
+            white: edits.white,
             tally: HashMap::new(),
         };
         painter.find_pictures(&bytes, resources, 0);
@@ -508,6 +545,8 @@ struct Painter<'a, 's> {
     known_shades: HashMap<(usize, [u64; 6]), usize>,
     /// Colours that are changed into others.
     recolour: Vec<([u8; 4], [u8; 4])>,
+    /// Everything but the marks is painted white.
+    white: bool,
     /// How many pixels each colour of a shape covers, as it was in the file.
     tally: HashMap<[u8; 4], usize>,
 }
@@ -1021,14 +1060,19 @@ impl<'a> Painter<'a, '_> {
         let is_mark = paint.shade.is_none() && b.width() <= max && b.height() <= max && k > 250.0 && black;
         self.shapes |= !is_mark && !is_hole;
         let area = [left as usize, top as usize, right as usize, bottom as usize];
-        let field = paint.shade.map(|at| self.shades[at].field(area));
+        let all_white = self.white && !is_mark && !is_hole;
+        let field = paint.shade.filter(|_| !all_white).map(|at| self.shades[at].field(area));
         let mut paint = paint;
-        if !is_mark && !is_hole && field.is_none() {
+        if !is_mark && !is_hole && paint.shade.is_none() {
+            // Also the smallest shapes, so that their colour can be changed too.
             let covered = cover.data().iter().filter(|&&v| v > 127).count();
-            *self.tally.entry(paint.ink.map(|v| v.round().clamp(0.0, 255.0) as u8)).or_default() += covered;
+            *self.tally.entry(paint.ink.map(|v| v.round().clamp(0.0, 255.0) as u8)).or_default() += covered.max(1);
             if let Some(ink) = edit::recoloured(&self.recolour, paint.ink) {
                 paint.ink = ink;
             }
+        }
+        if all_white {
+            paint.ink = [0.0; 4];
         }
 
         for row in 0..high {
@@ -1266,7 +1310,9 @@ impl<'a> Painter<'a, '_> {
             for (row, (pixels, owners)) in pixels.chunks_mut(width).zip(owners).enumerate() {
                 let y = first + row;
                 let clip = clip_of(y);
+                let white = self.white;
                 let mut put = |x: usize, ink: [f32; 4], opacity: f32| {
+                    let ink = if white { [0.0; 4] } else { ink };
                     let clip = clip.map_or(255, |clip| clip[x]);
                     let opacity = opacity * f32::from(clip) / 255.0 * now.fill.opacity;
                     blend_over(&mut pixels[x], ink, opacity, now.fill.blend);
@@ -1592,6 +1638,26 @@ pub mod tests {
         assert_eq!(drawn.sheet.pixels[20 * 100 + 20], [0, 0, 0, 255, 255]);
         // The list stays as the file has it.
         assert_eq!(drawn.colours.all[1].0, [0, 0, 255, 0]);
+    }
+
+    #[test]
+    fn a_logo_made_white_stays_when_a_white_background_is_taken_away() {
+        let mut doc = Document::with_version("1.4");
+        // A black logo on white paper that is part of the file.
+        page_with(Dictionary::new(), "0 0 0 0 k 0 0 100 80 re f 0 0 0 1 k 30 30 20 20 re f", &mut doc);
+        let cut = edit::Cut { points: vec![[0.05, 0.05]], ..edit::Cut::default() };
+        let edits = Edits { cut, white: true, ..Edits::default() };
+        let mut sheet = draw_page(&doc, None, false, 72.0, &edits, false).unwrap().sheet;
+        let judge = judge(&doc, None, false, 72.0, &edits);
+        assert!(judge.is_some());
+        cut_sheet_by(&mut sheet, judge.as_ref(), &edits, 1.0);
+        let at = |x: usize, y: usize| sheet.pixels[y * sheet.width + x];
+        assert_eq!(at(40, 40), [0, 0, 0, 0, 255], "the logo is white");
+        assert_eq!(at(5, 5)[4], 0, "the paper is gone");
+        // Judged by its own colours, it would be gone with the paper.
+        let mut alone = draw_page(&doc, None, false, 72.0, &edits, false).unwrap().sheet;
+        cut_sheet(&mut alone, &edits, 1.0);
+        assert_eq!(alone.pixels[40 * alone.width + 40][4], 0);
     }
 
     #[test]

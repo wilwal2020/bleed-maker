@@ -30,6 +30,94 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.15.0",
+        hero: "Mister Fantastic",
+        date: "17 December 2026",
+        changes: &[
+            change(
+                "Add bleed and Single logo are one",
+                "Add bleed now has two lists side by side, each scrolling by itself: files with alignment marks on \
+                 the left, and single logos without them on the right. A new file starts on the left and moves to \
+                 the right once it turns out to have no marks; pictures go there at once. Right-click a file to move \
+                 it to the other list yourself, and it stays there. \
+                 The settings above Save follow the file you are on. Files with marks share them, with the bleed \
+                 width now down there too, and it is kept until you change it. Single logos have their own, and \
+                 their sizes beside the logo as before. Each list hides its settings by itself, and Close files when \
+                 saved stays when they are hidden. Own settings for files with alignment marks is gone, as those \
+                 settings are now simply the ones of the left list; what you had set there is used. \
+                 Bad bleed shows the logos of every file with marks when you are on one of those, and only the logo \
+                 on screen when you are on a single logo. The list you are not on is greyed out, as Save doesn't save \
+                 its files. Remove alignment marks moves a file to the list without marks, and Bring alignment marks \
+                 back moves it back.",
+            ),
+            change(
+                "Parts of a single logo",
+                "A single logo with more than one part, such as a sheet without marks, can be fixed part by part \
+                 like a sheet in Add bleed. Click a part on any size to give it its own Clean edge, Skip edge, Smooth \
+                 bleed or outline, at every size; click beside the parts to fix the whole logo again. Same as the \
+                 whole logo takes a part's own settings away.",
+            ),
+            change(
+                "Lasso for a solid colour outline in one place",
+                "Press Lasso on the line of Solid colour outline and draw around a part of a logo. Only that part \
+                 gets an outline of one colour, the most common colour of its outer edge, whatever the other settings \
+                 are. Specks and holes inside the logo keep what they had, and the outline fades in from the lasso's \
+                 line, so it meets the bleed around it without a step. \
+                 It is there on each logo in Bad bleed, on the sheet in Add bleed, and on single logos, where a lasso \
+                 belongs to every size. Only the left mouse button draws; the other buttons move the view as usual. \
+                 Its colour and choke are beside it while Lasso is on, never over the part you drew around. Click the \
+                 colour to choose one, or then click the logo to pick the colour that is there. When Lasso is off, a \
+                 dashed line shows the parts that the other settings leave alone. Escape stops drawing, and Ctrl+Z \
+                 undoes a lasso.",
+            ),
+            change(
+                "Bad bleed for single logos",
+                "Bad bleed in the top bar shows, on a single logo, the same bar as in Add bleed, for the logo on screen: \
+                 each part of the logo with bad bleed by itself, with its own sliders, Auto fix, Before and Lasso. \
+                 What you change there is done to that part only, at every size. The rest keeps the settings of the \
+                 whole logo. Click the small picture of the whole sheet to zoom to that part.",
+            ),
+            change(
+                "Every size has the same bleed",
+                "A small size could have a much rougher edge than a large size of the same logo, as Clean edge, \
+                 Skip edge and Choke counted the same number of pixels at every size. Now they count in pixels of \
+                 the largest size and are made smaller with the logo, so every size looks like the largest. Auto fix \
+                 looks for its settings on the largest size too.",
+            ),
+            change(
+                "Groups have only the logos you join",
+                "With Each logo in a movable group, joining two logos could take in every logo between them, as the \
+                 group was the box around the two. Now a group has only the logos you shift-click, and the others \
+                 stay groups of their own. A group whose box goes around another logo shows a box on each of its \
+                 logos, with a line between them.",
+            ),
+            change(
+                "Make all white makes all of it white",
+                "Make all white in Colours now also turns colour blends and pictures inside the file white, and the \
+                 smallest shapes too. A logo made white no longer disappears with a white background that was taken \
+                 away: what is background is told by the colours the file really has. It stays white with every \
+                 tool, not only with Move.",
+            ),
+            change(
+                "Upscaled pictures keep their size",
+                "A picture that the AI makes larger gets more pixels in the same space, so it prints as large as the \
+                 original instead of larger.",
+            ),
+            change(
+                "A removed file starts afresh",
+                "A file you remove and add again no longer keeps what was done to it. To keep that, turn on Remember \
+                 what was done to them in Settings, under Files that are removed.",
+            ),
+            change(
+                "Smaller things",
+                "Colours can be open with any tool, not only Move. In Remove background and Remove object, hold the \
+                 key or button for the original to see the file as it was before anything was taken out. Remove background remembers Also inside the \
+                 artwork. In Image to vector, the menu of a file says Move original, as the vector is sent with Send \
+                 vector.",
+            ),
+        ],
+    },
+    Release {
         version: "1.14.3",
         hero: "Rocket Raccoon",
         date: "17 December 2026",

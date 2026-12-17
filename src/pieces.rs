@@ -12,7 +12,7 @@ use crate::{
     image_file,
     paste::place_for_piece,
     pdf,
-    read::{cut_sheet, draw_page, number, resolve},
+    read::{draw_page, number, resolve},
     settings::short_name,
     sheet::{DPI, Sheet},
     thumb::Thumb,
@@ -156,7 +156,8 @@ pub fn separate(file: &Path, outline: &[[f32; 2]]) -> Result<PathBuf, String> {
     if dpi > DPI * 1.03 {
         sheet = draw_page(&doc, None, true, dpi, &edits, false)?.sheet;
     }
-    cut_sheet(&mut sheet, &edits, dpi / DPI);
+    let judge = crate::read::judge(&doc, None, true, if dpi > DPI * 1.03 { dpi } else { DPI }, &edits);
+    crate::read::cut_sheet_by(&mut sheet, judge.as_ref(), &edits, dpi / DPI);
     save(sheet, dpi)
 }
 

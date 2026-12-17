@@ -17,6 +17,7 @@ use eframe::egui::{
 };
 
 use crate::{
+    settings::Hold,
     bleed::paint_marks,
     edit::{self, Cut, Edits, Erase, MOST_FEATHER, MOST_REPAIR, MOST_SHAVE, MOST_SMOOTH},
     image_file,
@@ -26,7 +27,7 @@ use crate::{
     pieces,
     preview::Preview,
     pdf,
-    read::{NO_PART, Parts, cut_sheet, draw_page},
+    read::{NO_PART, Parts, colour_pixels, cut_sheet, draw_page},
     sheet::{DPI, Sheet},
     worker::unless_it_breaks,
 };
@@ -79,12 +80,15 @@ enum Todo {
     Draw { file: PathBuf, keep_rgb: bool, edits: Edits, ready: Option<Arc<Preview>>, parts: bool },
     /// Find which click made this place see-through.
     Find { at: [f32; 2], cut: Cut },
+    /// Draw the file as it is, with nothing taken away, to show how it was.
+    Original { file: PathBuf, keep_rgb: bool },
     /// Forget what is open.
     Close,
 }
 
 enum News {
     Drawn(PathBuf, Edits, Result<Arc<Preview>, String>),
+    Original(PathBuf, Result<Arc<Preview>, String>),
     /// What the page of a PDF is made of, and its size in pixels, with these left out.
     Parts(PathBuf, LeftOut, Arc<Parts>, [usize; 2]),
     Found(Option<usize>),
@@ -161,10 +165,19 @@ fn work(todo: &Receiver<Todo>, tell: &Sender<News>, wake: &(impl Fn() + Clone + 
         let mut at = 0;
         waiting.retain(|todo| {
             at += 1;
-            matches!(todo, Todo::Find { .. }) || Some(at - 1) == last
+            matches!(todo, Todo::Find { .. } | Todo::Original { .. }) || Some(at - 1) == last
         });
         match waiting.remove(0) {
             Todo::Close => (base, shown, looked) = (None, None, None),
+            Todo::Original { file, keep_rgb } => {
+                let drawn = unless_it_breaks(|| {
+                    let mut sheet = open(&file, keep_rgb, &(Vec::new(), Vec::new()))?;
+                    paint_marks(&mut sheet);
+                    Ok(Arc::new(Preview::new(sheet)))
+                });
+                let _ = tell.send(News::Original(file, drawn));
+                wake();
+            }
             Todo::Find { at: [x, y], cut } => {
                 // It is only opened when it is needed.
                 if base.is_none()
@@ -213,7 +226,10 @@ fn work(todo: &Receiver<Todo>, tell: &Sender<News>, wake: &(impl Fn() + Clone + 
                 let Some(base) = &base else { continue };
                 let drawn = unless_it_breaks(|| {
                     let mut sheet = base.sheet.clone();
+                    // What is taken away goes by the colours in the file, and what is left is
+                    // shown in its new ones.
                     cut_sheet(&mut sheet, &edits, 1.0);
+                    colour_pixels(&mut sheet, &edits);
                     paint_marks(&mut sheet);
                     Ok(Arc::new(Preview::new(sheet)))
                 });
@@ -257,6 +273,9 @@ struct PdfParts {
 
 pub struct Editor {
     pub kind: Kind,
+    /// Whether Remove background starts with Also inside the artwork on. Kept from the last
+    /// time it was changed.
+    pub inside_too: bool,
     /// Something else is asking for an answer, so keys aren't for this.
     pub blocked: bool,
     todo: Sender<Todo>,
@@ -274,6 +293,10 @@ pub struct Editor {
     pending: BTreeMap<PathBuf, Edits>,
     asked: Option<(PathBuf, Edits, bool, bool)>,
     open: Option<Open>,
+    /// The file with nothing taken away, once it is asked for by holding the key for the
+    /// original, and whether it keeps RGB.
+    original: Option<(PathBuf, Option<Result<Picture, String>>)>,
+    keep_rgb: bool,
     parts: Option<PdfParts>,
     view: View,
     /// What is selected, from 0 to 1 across and down.
@@ -307,6 +330,7 @@ impl Editor {
         thread::spawn(move || work(&receiver, &teller, &move || wake.request_repaint()));
         Self {
             kind: Kind::Move,
+            inside_too: false,
             blocked: false,
             todo,
             news,
@@ -319,6 +343,8 @@ impl Editor {
             known: Edits::default(),
             asked: None,
             open: None,
+            original: None,
+            keep_rgb: false,
             parts: None,
             view: WHOLE_SHEET,
             outline: Vec::new(),
@@ -345,6 +371,9 @@ impl Editor {
     /// `ready` is how the file looks in the main window, with the changes that were kept.
     pub fn work(&mut self, file: Option<&Path>, keep_rgb: bool, saving: bool, done: bool, ready: Option<Arc<Preview>>) -> Vec<PathBuf> {
         let file = file.filter(|_| self.kind != Kind::Move);
+        if keep_rgb != self.keep_rgb {
+            (self.keep_rgb, self.original) = (keep_rgb, None);
+        }
         if file != self.file.as_deref() {
             self.keep_draft();
             self.file = file.map(Path::to_owned);
@@ -353,7 +382,10 @@ impl Editor {
                 None => Edits::default(),
             };
             self.known = file.map(edit::of).unwrap_or_default();
-            (self.open, self.parts, self.asked, self.view) = (None, None, None, WHOLE_SHEET);
+            if self.draft.cut.points.is_empty() {
+                self.draft.cut.everywhere = self.inside_too;
+            }
+            (self.open, self.parts, self.asked, self.view, self.original) = (None, None, None, WHOLE_SHEET, None);
             self.before.clear();
             self.let_go();
             if file.is_none() {
@@ -424,6 +456,9 @@ impl Editor {
             match news {
                 News::Drawn(file, edits, picture) if is_open(&file) => {
                     self.open = Some(Open { edits, picture: picture.map(Picture::new) });
+                }
+                News::Original(file, picture) if is_open(&file) => {
+                    self.original = Some((file, Some(picture.map(Picture::new))));
                 }
                 News::Parts(file, left_out, parts, size) if is_open(&file) => {
                     let (mut background, holes) = parts.background(size);
@@ -874,8 +909,10 @@ impl Editor {
         };
         let about = "How different a colour may be to still count as background";
         row(ui, "Tolerance", about, &mut cut.tolerance, 100.0, " %");
-        tick(ui, &mut cut.everywhere, "Also inside the artwork")
-            .on_hover_text("Takes that colour away everywhere, like in the holes of letters");
+        let inside = tick(ui, &mut cut.everywhere, "Also inside the artwork");
+        if inside.on_hover_text("Takes that colour away everywhere, like in the holes of letters").changed() {
+            self.inside_too = cut.everywhere;
+        }
         ui.add_space(14.0);
         ui.label(bold("Edge", 13.5));
         ui.add_space(2.0);
@@ -894,8 +931,18 @@ impl Editor {
     }
 
     /// The artwork, to select or click in.
-    pub fn preview(&mut self, ui: &mut Ui, checkers: &mut Checkers) {
+    /// `hold` is the key or button that shows the file as it was, before anything was taken
+    /// out of it.
+    pub fn preview(&mut self, ui: &mut Ui, checkers: &mut Checkers, hold: Hold) {
         let (mut canvas, below) = Canvas::board(ui);
+        let holding = matches!(self.kind, Kind::Background | Kind::Object) && canvas.held(ui, hold);
+        if holding
+            && let Some(file) = &self.file
+            && self.original.as_ref().is_none_or(|(of, _)| of != file)
+        {
+            self.original = Some((file.clone(), None));
+            let _ = self.todo.send(Todo::Original { file: file.clone(), keep_rgb: self.keep_rgb });
+        }
         canvas.drags = false;
         let (busy, separating) = (self.is_busy(), self.separating > 0);
         status_line(ui, below, |ui| {
@@ -930,7 +977,11 @@ impl Editor {
         let spot = canvas.look(ui, &mut self.view, sheet, 32.0, true);
         canvas.marks(ui, spot, Rect::from_min_size(Pos2::ZERO, sheet), "");
         let painter = canvas.painter(ui, checkers, sheet, spot);
-        picture.draw(&painter, spot.centre, spot.middle, spot.zoom);
+        let original = self.original.as_mut().and_then(|(_, picture)| picture.as_mut()).and_then(|picture| picture.as_mut().ok());
+        match original.filter(|original| holding && original.size() == sheet) {
+            Some(original) => original.draw(&painter, spot.centre, spot.middle, spot.zoom),
+            None => picture.draw(&painter, spot.centre, spot.middle, spot.zoom),
+        }
 
         let scale = ui.ctx().pixels_per_point();
         let on_sheet = |pointer: Pos2| {

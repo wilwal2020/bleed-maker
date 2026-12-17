@@ -13,6 +13,7 @@ use crate::{
     bleed::Fix,
     card::{Alone, Card, Way},
     fix_controls, fix_for,
+    lasso::{self, new_lasso},
     look::{self, bold, look, number},
     outline::Solid,
     parts::{Canvas, Checkers, Progress, Spot, Status, View, file_name},
@@ -100,7 +101,7 @@ impl App {
 
     pub fn show_bad_bar(&mut self, ui: &mut Ui) {
         self.on_bar = false;
-        if !self.settings.bad.shown {
+        if !self.bar_is_shown() {
             return;
         }
         let widest = (ui.ctx().content_rect().width() - OTHERS - self.settings.files_width).max(BadBar::NARROWEST);
@@ -256,8 +257,12 @@ impl App {
     }
 
     fn bar_list(&mut self, ui: &mut Ui) {
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) && self.card.take().is_none() {
-            self.focus = None;
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.card_lasso.take().is_some() {
+                (self.drawing, self.card_pick) = (None, None);
+            } else if self.card.take().is_none() {
+                self.focus = None;
+            }
         }
         ui.input(|i| {
             if i.pointer.delta() != Vec2::ZERO && i.smooth_scroll_delta == Vec2::ZERO {
@@ -425,10 +430,16 @@ impl App {
         let path = &item.path;
         let picking = self.picking.as_ref().is_some_and(|(file, of)| file == path && of.contains(&logo));
         let mut picked = None;
+        // The artwork, if the file is open, for the colour of a new lasso.
+        let opened = item.original();
         let card = item.cards.as_mut()?.get_mut(number)?;
+        let sheet_logos = card.shown().logos.clone();
         let whole_sheet = item.thumb.as_ref();
         let id = card.id();
         let mut pressed = None;
+        let lassoing = self.card_lasso.as_ref().is_some_and(|(file, of)| file == path && *of == id) && !picking;
+        let (mut drawn, mut lassos_changed) = (None, false);
+        let lassos_were: Vec<usize> = item.lassos.iter().flat_map(|lasso| lasso.logos.clone()).collect();
 
         let width = ui.available_width();
         // Close-ups of the worst spots on the left, if they are wanted.
@@ -437,7 +448,9 @@ impl App {
         let side = self.settings.bad.close_up.min(width * 0.45);
         let tall = close_ups as f32 * (side + GAP) - GAP;
         let height = (width * card.shape()).max(150.0).max(if close_ups > 0 { tall + 2.0 * CORNER[1] } else { 0.0 });
-        let canvas = Canvas::sized(ui, vec2(width, height));
+        let mut canvas = Canvas::sized(ui, vec2(width, height));
+        // Dragging draws a lasso then.
+        canvas.drags = !lassoing;
         let wheel = match &self.card {
             Some((file, of, tool)) if file == path && *of == id => Some(*tool),
             _ => None,
@@ -513,6 +526,33 @@ impl App {
                 shown.used = card.seen;
                 shown.draw(ui, canvas.space, spot);
                 main_spot = Some(spot);
+                // The lassos, in pixels of the sheet.
+                let (scale, corner) = (ui.ctx().pixels_per_point(), shown.corner);
+                let to_window = |[x, y]: [f32; 2]| spot.in_window(vec2(x, y) - corner, scale);
+                let painter = ui.painter().with_clip_rect(canvas.space);
+                for lasso in &item.lassos {
+                    lasso::draw(ui, &painter, &lasso.points.iter().copied().map(to_window).collect::<Vec<_>>(), lassoing);
+                }
+                if lassoing {
+                    let to_sheet = |at: egui::Pos2| {
+                        let on = spot.on_sheet(at, scale) + corner;
+                        Some([on.x, on.y])
+                    };
+                    drawn = lasso::track(&mut self.drawing, &canvas.response, canvas.is_moving(ui), to_sheet, to_window);
+                    if let Some(points) = &self.drawing {
+                        lasso::draw_unfinished(ui, &painter, points.iter().copied().map(to_window).collect());
+                    } else {
+                        // A colour clicked in the picture, for a lasso that waits for one.
+                        let clicked = canvas.response.clicked().then(|| canvas.response.interact_pointer_pos()).flatten();
+                        let clicked = clicked.map(|pointer| shown.colour_at(spot.on_sheet(pointer, scale)));
+                        lassos_changed = lasso::pick_colour(ui, &mut self.card_pick, &mut item.lassos, clicked);
+                        // The settings of each, beside it.
+                        let edge = |lasso: &lasso::Lasso| opened.as_ref().and_then(|opened| lasso::edge_colour(opened.preview.sheet(), &lasso.points));
+                        let space = canvas.space.intersect(ui.clip_rect());
+                        let in_window = |lasso: &lasso::Lasso| lasso.points.iter().copied().map(to_window).collect();
+                        lassos_changed |= lasso::settings(ui, ("card", id), space, &mut item.lassos, &mut self.card_pick, in_window, edge);
+                    }
+                }
             }
             let [chosen, pointed_at] = look::on_backdrop(ui, self.settings.backdrop);
             // Only if it takes a while, so that it doesn't flicker with a slider.
@@ -528,7 +568,7 @@ impl App {
             } else if over && !self.saving {
                 look::corners(ui.painter(), canvas.space.shrink(2.0), 34.0, Stroke::new(4.0, chosen));
             }
-            if canvas.response.clicked() && !picking {
+            if canvas.response.clicked() && !picking && !lassoing {
                 // Once more lets it go again.
                 self.focus = (!focused).then(|| (path.clone(), id));
                 (self.focus_ready, self.card) = (true, None);
@@ -690,10 +730,18 @@ impl App {
         });
         let tool = self.card.as_ref().filter(|(file, of, _)| file == path && *of == id).map(|(.., tool)| *tool);
         let room = ui.available_width();
-        let mut pick = false;
+        let (mut pick, mut lasso_on) = (false, lassoing);
         let mut new = ui
-            .add_enabled_ui(!self.saving, |ui| fix_controls(ui, new, &self.settings, tool, Some(room), outline, &mut pick))
+            .add_enabled_ui(!self.saving, |ui| fix_controls(ui, new, &self.settings, tool, Some(room), outline, &mut pick, Some(&mut lasso_on)))
             .inner;
+        if lasso_on != lassoing {
+            self.card_lasso = lasso_on.then(|| (path.clone(), id));
+            (self.drawing, self.card_pick) = (None, None);
+            if lasso_on {
+                // So that the wheel zooms it.
+                (self.focus, self.focus_ready, self.card) = (Some((path.clone(), id)), true, None);
+            }
+        }
         if pick {
             self.picking = Some((path.clone(), logos.clone()));
         }
@@ -718,7 +766,22 @@ impl App {
             }
             ui.ctx().request_repaint();
         }
-        canvas.show_cursor(if picking { CursorIcon::Crosshair } else { CursorIcon::Grab });
+        // A new lasso, on the logos whose bleed it reaches.
+        if let Some(points) = drawn.filter(|points| lasso::is_drawn(points, 16.0)) {
+            let on = Item::logos_under(&sheet_logos, &points, bleed);
+            let colour = opened.as_ref().and_then(|opened| lasso::edge_colour(opened.preview.sheet(), &points));
+            item.lassos.push(new_lasso(points, colour, on));
+            lassos_changed = true;
+        }
+        if lassos_changed {
+            let now = item.lassos.iter().flat_map(|lasso| lasso.logos.clone());
+            item.lassos_changed(lassos_were.into_iter().chain(now).collect::<std::collections::BTreeSet<_>>());
+            if self.settings.saving.bleed.bleed {
+                item.status.save_again();
+            }
+            ui.ctx().request_repaint();
+        }
+        canvas.show_cursor(if picking || lassoing { CursorIcon::Crosshair } else { CursorIcon::Grab });
         if keep_settings {
             self.keep_settings();
         }
@@ -729,6 +792,9 @@ impl App {
     fn show_on_sheet(&mut self, at: usize, card: usize, scale: f32) {
         let path = self.items[at].path.clone();
         let Some(card) = self.items[at].cards.as_ref().and_then(|cards| cards.get(card)) else { return };
+        if self.is_single_bar {
+            return self.show_in_single(card.shown().bad.area, scale);
+        }
         let (logo, [left, top, right, bottom]) = (card.logo(), card.shown().bad.area.map(|v| v as f32));
         self.select(path.clone());
         (self.shown, self.logo, self.wheel) = (Shown::Bleed, Some(logo), None);

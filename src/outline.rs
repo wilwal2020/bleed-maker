@@ -173,7 +173,7 @@ mod tests {
         let mut sheet = sheet.clone();
         let logos = Logos::find(&sheet);
         // The other two do nothing while this is on.
-        add_bleed(&mut sheet, 12.0, &logos, &[Fix { logo: 0, clean: 5, skip: 3, even: Some(0.3), solid: Some(solid) }]);
+        add_bleed(&mut sheet, 12.0, &logos, &[Fix { logo: 0, clean: 5, skip: 3, even: Some(0.3), solid: Some(solid), lasso: 0 }]);
         sheet
     }
 

@@ -132,13 +132,50 @@ pub fn start(setup: Setup, stop: Arc<Stop>, wake: impl Fn() + Send + 'static) ->
 
 /// The picture as it looks, with the background taken away if that was done here.
 fn pixels(file: &Path) -> Result<RgbaImage, String> {
+    Ok(pixels_and_dpi(file)?.0)
+}
+
+/// The same, with how many of them make an inch on paper.
+fn pixels_and_dpi(file: &Path) -> Result<(RgbaImage, f64), String> {
     if image_file::is_pdf(file) {
         let sheet = load(file, false)?;
         let pixels = (0..sheet.width * sheet.height).flat_map(|at| sheet.visible(at)).collect();
-        RgbaImage::from_raw(sheet.width as u32, sheet.height as u32, pixels).ok_or_else(|| "Can't open this PDF".into())
+        let picture = RgbaImage::from_raw(sheet.width as u32, sheet.height as u32, pixels).ok_or("Can't open this PDF")?;
+        Ok((picture, crate::sheet::DPI))
     } else {
-        Ok(image_file::open(file)?.to_screen())
+        let opened = image_file::open(file)?;
+        let dpi = opened.dpi;
+        Ok((opened.to_screen(), dpi))
     }
+}
+
+/// A PNG that says how many pixels make an inch, so that it is printed at that size.
+fn with_dpi(png: Vec<u8>, dpi: f64) -> Vec<u8> {
+    // Right after the header, which is always the first part.
+    const AFTER_HEADER: usize = 8 + 25;
+    if png.len() < AFTER_HEADER || !png.starts_with(b"\x89PNG") || !dpi.is_finite() || dpi <= 0.0 {
+        return png;
+    }
+    let per_metre = (dpi / 0.0254).round() as u32;
+    let mut part = b"pHYs".to_vec();
+    part.extend(per_metre.to_be_bytes());
+    part.extend(per_metre.to_be_bytes());
+    part.push(1);
+    let mut chunk = 9_u32.to_be_bytes().to_vec();
+    chunk.extend(&part);
+    chunk.extend(crc32(&part).to_be_bytes());
+    [&png[..AFTER_HEADER], &chunk, &png[AFTER_HEADER..]].concat()
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0_u32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
 }
 
 fn opened(picture: &RgbaImage) -> Opened {
@@ -262,7 +299,7 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
     if ask.task == Task::Own && ask.extra.trim().is_empty() {
         return Err(failed("Write what the AI should do first".into()));
     }
-    let original = unless_it_breaks(|| pixels(file)).map_err(failed)?;
+    let (original, dpi) = unless_it_breaks(|| pixels_and_dpi(file)).map_err(failed)?;
     let (w, h) = original.dimensions();
     let longest = w.max(h);
     if ask.keep_size && ask.task == Task::Upscale {
@@ -345,7 +382,9 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
     };
     let changed = changed(&original, &result);
     let target = new_name(file, ask.task);
-    let bytes = png(&result).map_err(paid)?;
+    // As large on paper as the original, with more pixels in the same space.
+    let dpi = dpi * f64::from(result.width()) / f64::from(w.max(1));
+    let bytes = with_dpi(png(&result).map_err(paid)?, dpi);
     let target = write(&target, &bytes).map_err(paid)?;
     // Made for vector: traced at once, and the vector is what comes back. If that can't be
     // done, the picture still can be.
@@ -411,6 +450,19 @@ pub mod tests {
         net::{TcpListener, TcpStream},
         sync::Mutex,
     };
+
+    #[test]
+    fn a_larger_result_is_as_large_on_paper() {
+        let picture = RgbaImage::from_pixel(40, 20, image::Rgba([10, 20, 30, 255]));
+        let bytes = with_dpi(png(&picture).unwrap(), 600.0);
+        // Still a picture that opens, and the dpi is found again.
+        assert_eq!(image::load_from_memory(&bytes).unwrap().into_rgba8(), picture);
+        let file = std::env::temp_dir().join(format!("bleed-maker dpi {}.png", std::process::id()));
+        std::fs::write(&file, &bytes).unwrap();
+        let opened = image_file::open(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!((opened.dpi - 600.0).abs() < 0.1, "{}", opened.dpi);
+    }
 
     /// What the pretend server answers, one after the other: status and body. The last one
     /// is given again when they run out. It keeps what it was sent.

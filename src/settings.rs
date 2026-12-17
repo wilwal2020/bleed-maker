@@ -52,6 +52,13 @@ pub struct Settings {
     pub mail_leaves_out: Vec<crate::mail_sum::Field>,
     /// The background of files in a mail is taken away before they are brought in.
     pub mail_no_background: bool,
+    /// Remove background takes the colour away inside the artwork too.
+    pub background_inside: bool,
+    /// A file that is added again after it was removed from every list keeps what was done
+    /// to it before.
+    pub remember_removed: bool,
+    /// In millimetres, for files with alignment marks.
+    pub bleed_width: f32,
     pub new_logos: NewLogos,
     /// How wide the list of files on the left is.
     pub files_width: f32,
@@ -129,6 +136,8 @@ pub const WIDEST: f32 = 5.0;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BadBar {
     pub shown: bool,
+    /// The same in Single logo, for the logo on screen.
+    pub single: bool,
     pub width: f32,
     /// Whether the buttons and sliders of a logo stay in view while a part of it is.
     pub follow: bool,
@@ -145,7 +154,7 @@ impl BadBar {
     pub const MOST_CLOSE_UPS: usize = 5;
     pub const CLOSE_UP: std::ops::RangeInclusive<f32> = 60.0..=400.0;
     pub const WHOLE: std::ops::RangeInclusive<f32> = 40.0..=240.0;
-    const STANDARD: Self = Self { shown: true, width: 340.0, follow: true, auto: AutoFix::Ahead, close_ups: 0, close_up: 100.0, whole: 64.0 };
+    const STANDARD: Self = Self { shown: true, single: false, width: 340.0, follow: true, auto: AutoFix::Ahead, close_ups: 0, close_up: 100.0, whole: 64.0 };
 }
 
 /// When the settings of bad logos are found automatically.
@@ -250,19 +259,6 @@ pub struct Marked {
     pub keep_vector: bool,
 }
 
-impl Marked {
-    /// Saving with these instead.
-    pub fn used_in(&self, saving: &Saving) -> Saving {
-        Saving {
-            bleed: self.output,
-            apart: self.apart,
-            apart_files: self.apart_files,
-            keep_vector: self.keep_vector,
-            ..saving.clone()
-        }
-    }
-}
-
 /// Ways to make the mask reach all the way to the corners of the sheet. Without one, a
 /// program that goes by what is on the page sees something smaller than the artwork.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -353,6 +349,9 @@ impl Default for Settings {
             last_size_original: false,
             mail_summary: true,
             mail_no_background: true,
+            background_inside: false,
+            remember_removed: false,
+            bleed_width: crate::DEFAULT_BLEED,
             mail_leaves_out: Vec::new(),
             hide_saving: [false; 3],
             files_width: crate::SIDE,
@@ -544,6 +543,12 @@ impl Settings {
                 "last size keeps original size" => me.last_size_original = value == "yes",
                 "mail summary" => me.mail_summary = value == "yes",
                 "mail removes background" => me.mail_no_background = value == "yes",
+                "background inside too" => me.background_inside = value == "yes",
+                "remember removed files" => me.remember_removed = value == "yes",
+                "bleed width" => {
+                    let width = value.parse().ok().filter(|width: &f32| width.is_finite());
+                    me.bleed_width = width.unwrap_or(me.bleed_width).clamp(0.0, WIDEST);
+                }
                 "mail summary leaves out" => {
                     me.mail_leaves_out = value.split(' ').filter_map(crate::mail_sum::Field::from_key).collect();
                 }
@@ -675,6 +680,7 @@ impl Settings {
                     }
                 }
                 "bad bleed shown" => me.bad.shown = value == "yes",
+                "bad bleed in single logo" => me.bad.single = value == "yes",
                 "bad bleed buttons stay" => me.bad.follow = value == "yes",
                 "auto fix when" => {
                     let all = [AutoFix::Pressed, AutoFix::Ahead, AutoFix::All];
@@ -699,6 +705,13 @@ impl Settings {
         if let Some(at) = own_theme.filter(|at| *at < me.own_themes.len()) {
             me.theme = Chosen::Own(at);
         }
+        // Add bleed keeps only files with alignment marks now, so the settings that were their
+        // own are its settings.
+        if let Some(own) = me.saving.marked.take() {
+            let saving = &mut me.saving;
+            (saving.bleed, saving.apart, saving.apart_files, saving.keep_vector) = (own.output, own.apart, own.apart_files, own.keep_vector);
+            me.bleed_width = own.bleed;
+        }
         // Settings from before these had keys may already use them.
         let keys = [Key::C, Key::S, Key::E, Key::B, Key::A, Key::F, Key::K].map(Hold::Key);
         for at in 0..5 {
@@ -722,6 +735,9 @@ impl Settings {
             ("hide saving", &self.hide_saving.map(yes_no).join(" ")),
             ("mail summary", yes_no(self.mail_summary)),
             ("mail removes background", yes_no(self.mail_no_background)),
+            ("background inside too", yes_no(self.background_inside)),
+            ("remember removed files", yes_no(self.remember_removed)),
+            ("bleed width", &self.bleed_width.to_string()),
             ("mail summary leaves out", &self.mail_leaves_out.iter().map(|field| field.key()).collect::<Vec<_>>().join(" ")),
             ("keep vector", yes_no(saving.keep_vector)),
             ("files width", &self.files_width.to_string()),
@@ -759,6 +775,7 @@ impl Settings {
             ("maximised", yes_no(self.window.maximised)),
             ("window place", &self.window.place.map_or(String::new(), |[x, y]| format!("{x}x{y}"))),
             ("bad bleed shown", yes_no(self.bad.shown)),
+            ("bad bleed in single logo", yes_no(self.bad.single)),
             ("bad bleed buttons stay", yes_no(self.bad.follow)),
             ("auto fix when", self.bad.auto.name()),
             ("bad bleed width", &self.bad.width.to_string()),
@@ -820,6 +837,9 @@ mod tests {
             hide_saving: [true, false, true],
             mail_summary: false,
             mail_no_background: false,
+            background_inside: true,
+            remember_removed: true,
+            bleed_width: 1.5,
             mail_leaves_out: vec![crate::mail_sum::Field::Amount, crate::mail_sum::Field::Address],
             merge_way: crate::merge::Arrange::Tallest,
             new_logos: NewLogos {
@@ -873,9 +893,17 @@ mod tests {
                 .map(|name| Own { name: name.into(), colours: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [250; 3], [0; 3]] })
                 .into(),
             window: Window { size: [1300.5, 900.0], maximised: true, place: Some([-8.0, 120.0]) },
-            bad: BadBar { shown: false, width: 512.5, follow: false, auto: AutoFix::All, close_ups: 3, close_up: 150.0, whole: 90.0 },
+            bad: BadBar { shown: false, single: true, width: 512.5, follow: false, auto: AutoFix::All, close_ups: 3, close_up: 150.0, whole: 90.0 },
         };
-        assert_eq!(Settings::parse(&settings.to_text()), settings);
+        // Settings of their own for files with alignment marks, from before Add bleed kept
+        // only those, become its settings.
+        let own = settings.saving.marked.expect("the test has them");
+        let mut now = settings.clone();
+        now.saving.marked = None;
+        (now.saving.bleed, now.saving.apart, now.saving.apart_files, now.saving.keep_vector) = (own.output, own.apart, own.apart_files, own.keep_vector);
+        now.bleed_width = own.bleed;
+        assert_eq!(Settings::parse(&settings.to_text()), now);
+        assert_eq!(Settings::parse(&now.to_text()), now);
         assert_eq!(Settings::parse(&Settings::default().to_text()), Settings::default());
         assert_eq!(Settings::parse(""), Settings::default());
         let ready = Settings { theme: Chosen::Ready(6), ..Default::default() };

@@ -33,6 +33,7 @@ mod incoming;
 mod inset;
 mod judge;
 mod keep;
+mod lasso;
 mod logos;
 mod look;
 mod marks;
@@ -52,6 +53,7 @@ mod settings;
 mod shade;
 mod sheet;
 mod single;
+mod single_bar;
 mod single_mode;
 mod single_worker;
 mod space;
@@ -89,7 +91,7 @@ use editor::{Editor, Kind};
 use page::Page;
 use pages::{Pages, Ready};
 use parts::{
-    Canvas, Checkers, Footer, Clearing, ListOptions, Picked, Progress, Row, Status, View, WHOLE_SHEET, Wishes, add_buttons, bleed_field,
+    Canvas, Checkers, Footer, Clearing, ListOptions, Picked, Progress, Row, Status, View, WHOLE_SHEET, Wishes, add_buttons,
     choose_files, hint, list, list_header, put_last,
     PASTE_HINT, count_saved, message, primary, show_drop, show_in_folder, status_line, view_buttons,
 };
@@ -102,6 +104,7 @@ use single_mode::SingleMode;
 use vector_mode::VectorMode;
 use ai_mode::AiMode;
 use worker::{Artwork, Command, Event, ForLogo, Mask, Original, ToSave};
+use lasso::{InPixels, Lasso, key_of};
 
 /// Hands out memory faster than Windows itself does.
 #[global_allocator]
@@ -183,6 +186,8 @@ struct Item {
     outlines: Vec<(usize, [u8; 3])>,
     /// The logos that are shown as they were before they were fixed.
     looking_back: Vec<usize>,
+    /// Parts that get an outline of one colour, in pixels of the sheet.
+    lassos: Vec<Lasso>,
     after: Option<After>,
     mask: Option<Mask>,
     /// Left, top, right and bottom of everything on the sheet with bleed.
@@ -236,6 +241,7 @@ impl Item {
         self.fixed_by_all.clear();
         self.outlines.clear();
         self.looking_back.clear();
+        self.lassos.clear();
         (self.cards, self.thumb, self.area, self.loaded) = (None, None, None, false);
     }
 
@@ -286,8 +292,45 @@ impl Item {
     }
 
     fn is_found(&self, logo: usize) -> bool {
-        let fix = fix_for(&self.fixes, logo);
-        self.found.iter().any(|found| found.fix == fix && found.before != fix)
+        // Whatever lassos it has.
+        let plain = |fix: Fix| Fix { lasso: 0, ..fix };
+        let fix = plain(fix_for(&self.fixes, logo));
+        self.found.iter().any(|found| plain(found.fix) == fix && plain(found.before) != fix)
+    }
+
+    /// What tells apart the lassos on a logo.
+    fn lasso_key(&self, logo: usize) -> u64 {
+        key_of(&self.lassos.iter().filter(|lasso| lasso.logos.contains(&logo)).cloned().collect::<Vec<_>>())
+    }
+
+    /// The lassos on a logo, if it is shown with them.
+    fn lassos_on(&self, fix: Fix) -> Vec<InPixels> {
+        let on = self.lassos.iter().filter(|lasso| fix.lasso != 0 && lasso.logos.contains(&fix.logo));
+        lasso::as_pixels(&on.cloned().collect::<Vec<_>>())
+    }
+
+    /// The lassos to show on the whole sheet: not those on a logo that is looked back at.
+    fn shown_lassos(&self) -> Vec<InPixels> {
+        let on = self.lassos.iter().filter(|lasso| !lasso.logos.iter().any(|logo| self.looking_back.contains(logo)));
+        lasso::as_pixels(&on.cloned().collect::<Vec<_>>())
+    }
+
+    /// After lassos changed: the logos they were or are on are made again.
+    fn lassos_changed(&mut self, logos: impl IntoIterator<Item = usize>) {
+        for logo in logos {
+            self.change(fix_for(&self.fixes, logo));
+        }
+    }
+
+    /// The logos that a lasso drawn here is on: those whose bleed reaches it.
+    fn logos_under(logos: &Logos, points: &[[f32; 2]], bleed: f32) -> Vec<usize> {
+        let [l, t, r, b] = Lasso::around(points);
+        let room = worker::pixels(bleed) + 8.0;
+        let near = |logo: &usize| {
+            let [left, top, right, bottom] = logos.area(*logo).map(|v| v as f32);
+            left - room < r && l < right + room && top - room < b && t < bottom + room
+        };
+        (0..logos.count()).filter(near).collect()
     }
 
     /// The fix of a logo to show. Looking back shows it without any.
@@ -313,7 +356,8 @@ impl Item {
     /// Does this to a logo from now on, and shows that.
     fn change(&mut self, fix: Fix) {
         self.look_back(&[fix.logo], false);
-        set_fix(&mut self.fixes, fix);
+        let lasso = self.lasso_key(fix.logo);
+        set_fix(&mut self.fixes, Fix { lasso, ..fix });
     }
 }
 
@@ -435,7 +479,7 @@ struct App {
     /// The settings and bleed as they were at the last look, to notice a change.
     known_settings: Option<(Box<Settings>, f32)>,
     /// The fixes as they were at the last look, to notice a change.
-    known_fixes: std::collections::BTreeMap<PathBuf, Vec<Fix>>,
+    known_fixes: std::collections::BTreeMap<PathBuf, (Vec<Fix>, Vec<Lasso>)>,
     events: Receiver<Event>,
     items: Vec<Item>,
     selected: Option<PathBuf>,
@@ -481,7 +525,6 @@ struct App {
     /// The bleed to show. Follows `bleed` once it isn't being dragged.
     wanted: f32,
     /// The bleed for files with alignment marks while it is dragged.
-    marked_bleed: Option<f32>,
     /// The group of logos that was clicked last, by a place in it, and its file.
     group_pick: Option<(PathBuf, [usize; 2])>,
     /// The file being opened right now.
@@ -525,12 +568,31 @@ struct App {
     held_at: Option<Pos2>,
     /// The way of working what is held is over, and what it was over when it was let go.
     drop_over: Option<Mode>,
+    /// Files without alignment marks that were put in the list with marks by hand, so they stay.
+    by_hand: Vec<PathBuf>,
+    /// The side of Add bleed that was shown last.
+    bleed_side: Mode,
     dropped_in: Option<Mode>,
     /// How many times something was let go that is still on its way.
     fetching: usize,
     /// The logos that get a colour for their outline from where is clicked next, and
     /// their file.
     picking: Option<(PathBuf, Vec<usize>)>,
+    /// Whether lassos are drawn on the sheet.
+    lassoing: bool,
+    /// The logo in the bar that lassos are drawn on: its file and card.
+    card_lasso: Option<(PathBuf, usize)>,
+    /// The corners of a lasso while it is drawn.
+    drawing: Option<Vec<[f32; 2]>>,
+    /// The lasso on the sheet, and the one in the bar, whose colour is picked from the
+    /// picture.
+    lasso_pick: Option<usize>,
+    card_pick: Option<usize>,
+    /// The list of the other bar, while this one is used.
+    put_aside: single_bar::BarList,
+    single_bar: single_bar::SingleBar,
+    /// Whether the list is that of Single logo now.
+    is_single_bar: bool,
     /// One of the last files that were saved and closed.
     closed: Option<PathBuf>,
     vectors: VectorMode,
@@ -547,7 +609,7 @@ enum Shown {
 
 /// A change that Ctrl+Z can take back, with what was there before it.
 enum Step {
-    Fixes(PathBuf, Vec<Fix>),
+    Fixes(PathBuf, Vec<Fix>, Vec<Lasso>),
     /// The settings, and the bleed.
     Settings(Box<Settings>, f32),
     /// Files that were taken off the list, with where they were.
@@ -583,6 +645,13 @@ enum Mode {
 impl Mode {
     const ALL: [(Self, &str); 4] =
         [(Self::Bleed, "Add bleed"), (Self::Single, "Single logo"), (Self::Vector, "Image to vector"), (Self::Ai, "AI clean-up")];
+    /// Add bleed has files with alignment marks on one side and single logos on the other.
+    const TABS: [(Self, &str); 3] = [(Self::Bleed, "Add bleed"), (Self::Vector, "Image to vector"), (Self::Ai, "AI clean-up")];
+
+    /// The tab it is shown in.
+    fn tab(self) -> Self {
+        if self == Self::Single { Self::Bleed } else { self }
+    }
 }
 
 impl App {
@@ -618,7 +687,11 @@ impl App {
                 }
                 updates
             },
-            editor: Editor::new(ctx),
+            editor: {
+                let mut editor = Editor::new(ctx);
+                editor.inside_too = settings.background_inside;
+                editor
+            },
             logo: None,
             wheel: None,
             card: None,
@@ -633,9 +706,8 @@ impl App {
             less_clear: false,
             space: vec2(800.0, 600.0),
             notches: 0.0,
-            bleed: DEFAULT_BLEED,
-            wanted: DEFAULT_BLEED,
-            marked_bleed: None,
+            bleed: settings.bleed_width,
+            wanted: settings.bleed_width,
             group_pick: None,
             opening: None,
             room: files_that_fit(),
@@ -661,9 +733,19 @@ impl App {
             merged: Default::default(),
             held_at: None,
             drop_over: None,
+            by_hand: Vec::new(),
+            bleed_side: Mode::Bleed,
             dropped_in: None,
             fetching: 0,
             picking: None,
+            lassoing: false,
+            card_lasso: None,
+            drawing: None,
+            lasso_pick: None,
+            card_pick: None,
+            put_aside: single_bar::BarList::of_single(),
+            single_bar: single_bar::SingleBar::default(),
+            is_single_bar: false,
             closed: None,
             vectors: VectorMode::new(ctx, DEFAULT_BLEED, files_that_fit() * 3),
             single: SingleMode::new(ctx),
@@ -671,8 +753,27 @@ impl App {
         }
     }
 
-    /// Adds files to the list on screen, once it is known how many pages they have.
+    /// Adds files from outside to the list on screen. One that was removed from every list
+    /// starts afresh, unless the settings say to remember it.
     fn drop_files(&mut self, files: Vec<PathBuf>) {
+        if !self.settings.remember_removed {
+            for file in &files {
+                if !self.is_listed(file) {
+                    edit::forget(file);
+                    worker::set_joins(file, Vec::new());
+                }
+            }
+        }
+        self.bring_in(files);
+    }
+
+    /// Whether a file is in the list of any mode.
+    fn is_listed(&self, file: &Path) -> bool {
+        self.items.iter().any(|item| item.path == file) || self.single.has(file) || self.vectors.has(file) || self.ai.has(file)
+    }
+
+    /// Adds files to the list on screen, once it is known how many pages they have.
+    fn bring_in(&mut self, files: Vec<PathBuf>) {
         // Mails ask what in them to bring in.
         let (mails, files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|file| mail::is_mail(file));
         for mail in mails {
@@ -682,15 +783,23 @@ impl App {
             return;
         }
         self.pasted.extend(files.iter().filter(|file| paste::is_pasted(file)).cloned());
+        // Files go to the list with alignment marks, and move on once it is known they have none.
+        let mode = self.mode.tab();
         match files.iter().any(|file| is_pdf(file)) {
-            true => self.pages.look_into(files, self.mode),
-            false => self.add_to(self.mode, files),
+            true => self.pages.look_into(files, mode),
+            false => self.add_to(mode, files),
         }
     }
 
     fn add_to(&mut self, mode: Mode, files: Vec<PathBuf>) {
         match mode {
-            Mode::Bleed => self.add(files),
+            Mode::Bleed => {
+                self.add(files);
+                // To see the new ones.
+                if self.mode == Mode::Single {
+                    self.go_to(Mode::Bleed);
+                }
+            }
             Mode::Single => self.single.add(files),
             Mode::Vector => self.vectors.add(files),
             Mode::Ai => self.ai.add(files),
@@ -699,6 +808,9 @@ impl App {
 
     /// Adds files to another mode and shows that one.
     fn move_to_mode(&mut self, (files, mode): (Vec<PathBuf>, Mode)) {
+        if self.mode == Mode::Single && mode == Mode::Bleed {
+            self.by_hand.extend(files.iter().cloned());
+        }
         // Those that were only made for this are thrown away at the end.
         self.pasted.extend(files.iter().filter(|file| paste::is_pasted(file)).cloned());
         self.add_to(mode, files);
@@ -710,6 +822,50 @@ impl App {
         if self.mode != mode {
             (self.mode, self.editor.kind) = (mode, Kind::Move);
         }
+        if mode.tab() == Mode::Bleed {
+            self.bleed_side = mode;
+        }
+    }
+
+    /// Goes to a tab, and in Add bleed to the side that was shown last.
+    fn go_to_tab(&mut self, mode: Mode) {
+        if mode.tab() != self.mode.tab() {
+            self.go_to(if mode == Mode::Bleed { self.bleed_side } else { mode });
+        }
+    }
+
+    /// Files in the list with alignment marks that turn out to have none go to the other
+    /// list, unless they were put there by hand. Pictures never have them.
+    fn sort_out(&mut self) {
+        if self.saving {
+            return;
+        }
+        let without = |item: &Item| match is_pdf(&item.path) {
+            true => edit::marks_known(&item.path) == Some(false),
+            false => !matches!(item.status, Status::Unreadable(_)),
+        };
+        let by_hand = &self.by_hand;
+        let moving: Vec<PathBuf> = self.items.iter().filter(|item| without(item) && !by_hand.contains(&item.path)).map(|item| item.path.clone()).collect();
+        if moving.is_empty() {
+            return;
+        }
+        let shown = self.selected.clone().filter(|file| self.mode == Mode::Bleed && moving.contains(file));
+        self.take_off(|item| moving.contains(&item.path));
+        self.single.add_quietly(moving);
+        // The one on the screen stays there.
+        if let Some(file) = shown {
+            self.go_to(Mode::Single);
+            self.single.select(file);
+        }
+    }
+
+    /// Add bleed shows the side that has files, when the other has none.
+    fn settle_side(&mut self) {
+        match self.mode {
+            Mode::Bleed if self.items.is_empty() && !self.single.is_empty() => self.go_to(Mode::Single),
+            Mode::Single if self.single.is_empty() && !self.items.is_empty() => self.go_to(Mode::Bleed),
+            _ => {}
+        }
     }
 
     /// Takes away the background of a PDF that has one, or brings it back, without going to
@@ -717,7 +873,10 @@ impl App {
     fn background_button(&mut self, ui: &Ui, space: Rect) {
         let file = self.usable().filter(|_| self.mode != Mode::Vector).map(Path::to_owned);
         let Some(file) = file else { return };
-        let (background, marks) = (edit::background_of(&file).is_some(), edit::has_marks(&file) && self.mode == Mode::Bleed);
+        // A single logo can only have its marks brought back, which takes it to the other list.
+        let no_marks = edit::of(&file).no_marks;
+        let marks = edit::has_marks(&file) && (self.mode == Mode::Bleed || self.mode == Mode::Single && no_marks);
+        let background = edit::background_of(&file).is_some();
         if !background && !marks {
             return;
         }
@@ -731,7 +890,6 @@ impl App {
         // Like Save, so that it is seen.
         let button = if away { parts::primary(ui, text) } else { Button::new(text) };
         let button = button.wrap_mode(egui::TextWrapMode::Extend).min_size(vec2(0.0, 34.0));
-        let no_marks = edit::of(&file).no_marks;
         let (clicked, marks_clicked) = place
             .show(ui.ctx(), |ui| {
                 ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
@@ -753,13 +911,30 @@ impl App {
         if clicked || marks_clicked {
             self.history.push((parts::undo_tick(), Step::Edits(file.clone(), edit::of(&file))));
         }
-        if marks_clicked && let Some(own) = &mut self.settings.saving.marked {
-            // It belongs to the settings of every file with alignment marks.
-            own.no_marks = !no_marks;
-            self.keep_settings();
-        }
         if (clicked && edit::take_background(&file, away)) || (marks_clicked && edit::take_marks(&file, !no_marks)) {
             self.reopen_everywhere(ui.ctx(), &file);
+        }
+        if marks_clicked {
+            self.marks_moved(file, !no_marks);
+        }
+    }
+
+    /// A file without its alignment marks goes to the list of those without, and back
+    /// with them.
+    fn marks_moved(&mut self, file: PathBuf, gone: bool) {
+        match gone {
+            true if self.mode == Mode::Bleed => {
+                self.take_off(|item| item.path == file);
+                self.by_hand.retain(|other| *other != file);
+                self.single.add(vec![file]);
+                self.go_to(Mode::Single);
+            }
+            false if self.mode == Mode::Single => {
+                let _ = self.single.picked(Some(Picked::Remove(vec![file.clone()])), &self.settings);
+                self.add(vec![file]);
+                self.go_to(Mode::Bleed);
+            }
+            _ => {}
         }
     }
 
@@ -775,6 +950,21 @@ impl App {
     fn with_colours(&self) -> Option<PathBuf> {
         let file = self.usable().filter(|_| matches!(self.mode, Mode::Bleed | Mode::Single))?;
         (is_pdf(file) && edit::colours_of(file).is_some()).then(|| file.to_owned())
+    }
+
+    /// The colours of the file beside the settings, if they are asked for.
+    fn colour_panel(&mut self, ui: &mut Ui) {
+        if !self.colours.open {
+            return;
+        }
+        let Some(file) = self.with_colours() else { return };
+        let panel = Frame::new().fill(look(ui).panel).inner_margin(Margin::symmetric(14, 14));
+        let before = edit::of(&file);
+        let changed = egui::Panel::right("colour editor").resizable(false).exact_size(250.0).frame(panel).show(ui, |ui| self.colours.show(ui, &file)).inner;
+        if changed {
+            self.history.push((parts::undo_tick(), Step::Edits(file.clone(), before)));
+            self.reopen_everywhere(ui.ctx(), &file);
+        }
     }
 
     /// The button in the tool bar that shows the colours of the file.
@@ -859,6 +1049,10 @@ impl App {
                     edit::set(&file, edit::Edits::default());
                     self.reopen_everywhere(ctx, &file);
                 } else {
+                    // A merged sheet stays where it was made, with or without marks.
+                    if mode == Mode::Bleed {
+                        self.by_hand.push(file.clone());
+                    }
                     self.add_to(mode, vec![file]);
                 }
             }
@@ -1055,7 +1249,7 @@ impl App {
                     self.message = (!text.is_empty()).then(|| (text.into(), Instant::now()));
                     if !files.is_empty() {
                         if let Some(mode) = self.dropped_in.take() {
-                            self.go_to(mode);
+                            self.go_to_tab(mode);
                         }
                         self.drop_files(files);
                     }
@@ -1068,9 +1262,9 @@ impl App {
             self.message = Some(("Reading the mail…".into(), Instant::now()));
         }
         if let Some(files) = &self.held {
-            let modes: Vec<(&str, bool)> = Mode::ALL.iter().map(|&(mode, name)| (name, mode == self.mode)).collect();
+            let modes: Vec<(&str, bool)> = Mode::TABS.iter().map(|&(mode, name)| (name, mode == self.mode.tab())).collect();
             let over = show_drop(ui, files, self.held_at, &modes);
-            self.drop_over = over.map(|at| Mode::ALL[at].0);
+            self.drop_over = over.map(|at| Mode::TABS[at].0);
         } else {
             self.drop_over = None;
         }
@@ -1120,7 +1314,7 @@ impl App {
                 fixes: Vec::new(),
                 found: Vec::new(),
                 fixed_by_all: Vec::new(),
-                looking_back: Vec::new(), outlines: Vec::new(),
+                looking_back: Vec::new(), outlines: Vec::new(), lassos: Vec::new(),
                 after: None,
                 area: None,
                 mask: None,
@@ -1181,42 +1375,15 @@ impl App {
         self.items.iter().find(|item| Some(&item.path) == self.selected.as_ref())
     }
 
-    /// The bleed in millimetres for a file: its own if it has alignment marks and those
-    /// have settings of their own.
+    /// The bleed in millimetres for a file.
     fn bleed_of(&self, file: &Path) -> f32 {
         self.bleeds()(file)
     }
 
     /// The same, without holding on to the app.
     fn bleeds(&self) -> impl Fn(&Path) -> f32 + Copy + 'static {
-        let (wanted, marked) = (self.wanted, self.settings.saving.marked.map(|own| own.bleed));
-        move |file: &Path| match marked {
-            Some(bleed) if edit::has_marks(file) => bleed,
-            _ => wanted,
-        }
-    }
-
-    /// Whether the file on the screen gets the settings for files with alignment marks.
-    fn marked_here(&self) -> bool {
-        self.selected.as_deref().is_some_and(edit::has_marks)
-    }
-
-    /// Files with alignment marks that were already saved are saved again.
-    fn save_marked_again(&mut self) {
-        for item in self.items.iter_mut().filter(|item| edit::has_marks(&item.path)) {
-            item.status.save_again();
-        }
-    }
-
-    /// Gives files with alignment marks the marks that the settings for them want.
-    fn follow_marked(&mut self, ctx: &egui::Context) {
-        let Some(own) = self.settings.saving.marked else { return };
-        let wrong = self.items.iter().find(|item| edit::has_marks(&item.path) && edit::of(&item.path).no_marks != own.no_marks);
-        if let Some(file) = wrong.map(|item| item.path.clone())
-            && edit::take_marks(&file, own.no_marks)
-        {
-            self.reopen_everywhere(ctx, &file);
-        }
+        let wanted = self.wanted;
+        move |_: &Path| wanted
     }
 
     /// Opens the file on screen first, then the others, so that they are ready
@@ -1272,7 +1439,8 @@ impl App {
                 self.show_change(file, bleed, fix, patch);
                 return;
             }
-            let _ = self.commands.send(Command::Change { file, bleed: wanted, before, fix });
+            let lassos = item.lassos_on(fix);
+            let _ = self.commands.send(Command::Change { file, bleed: wanted, before, fix, lassos });
             return;
         }
         item.progress = match item.before {
@@ -1283,6 +1451,7 @@ impl App {
             file: item.path.clone(),
             bleed: wanted,
             fixes: item.shown_fixes(),
+            lassos: item.shown_lassos(),
             before: item.original(),
             mask: item.mask.clone(),
             look: item.cards.is_none(),
@@ -1322,6 +1491,15 @@ impl App {
 
     fn take_news(&mut self) {
         while let Ok(event) = self.events.try_recv() {
+            match self.is_for_single_bar(&event) {
+                true => self.take_for_single_bar(event),
+                false => self.take(event),
+            }
+        }
+    }
+
+    fn take(&mut self, event: Event) {
+        {
             match event {
                 Event::Before(path, original, bad) => {
                     if let Some(item) = self.items.iter_mut().find(|i| i.path == path)
@@ -1403,7 +1581,7 @@ impl App {
         let Some((file, logos)) = &self.picking else { return };
         let item = self.items.iter().find(|item| item.path == *file);
         let needed = item.is_some_and(|item| fix_for(&item.fixes, logos[0]).solid.is_some());
-        let gone = self.mode != Mode::Bleed || self.page.is_some() || self.saving;
+        let gone = self.mode != self.bar_mode() || self.page.is_some() || self.saving;
         if !needed || gone || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
             self.picking = None;
         }
@@ -1469,7 +1647,7 @@ impl App {
             // Also while other files are still being checked, so that each logo is ready soon after it shows up.
             None if self.cutting || self.settings.bad.auto == AutoFix::Pressed => None,
             // Fix all works even when the bar is out of sight.
-            None if !self.settings.bad.shown && self.settings.bad.auto != AutoFix::All => None,
+            None if !self.bar_is_shown() && self.settings.bad.auto != AutoFix::All => None,
             None => {
                 let cards = self.in_order().map(|(item, card)| (item, card.logo(), card));
                 cards.filter(|(item, logo, card)| card.answer(*logo, bleed_of(&item.path)).is_none()).map(|(item, logo, _)| (item, logo)).next()
@@ -1564,11 +1742,11 @@ impl App {
         for item in self.items.iter_mut().filter(|item| which(item)) {
             item.check_file();
             let bleed = bleed_of(&item.path);
-            let own = saving.marked.filter(|_| edit::has_marks(&item.path)).map(|own| (bleed, Box::new(own.used_in(&saving))));
             files.push(ToSave {
-                own,
+                own: None,
                 file: item.path.clone(),
                 fixes: item.fixes.clone(),
+                lassos: lasso::as_pixels(&item.lassos),
                 before: item.original(),
                 after: item
                     .after
@@ -1588,10 +1766,11 @@ impl App {
         let still = ui.input(|i| !i.pointer.any_down() && i.keys_down.is_empty());
         if still {
             for item in &self.items {
-                let known = self.known_fixes.entry(item.path.clone()).or_insert_with(|| item.fixes.clone());
-                if *known != item.fixes {
-                    let before = std::mem::replace(known, item.fixes.clone());
-                    self.history.push((parts::undo_tick(), Step::Fixes(item.path.clone(), before)));
+                let now = || (item.fixes.clone(), item.lassos.clone());
+                let known = self.known_fixes.entry(item.path.clone()).or_insert_with(now);
+                if known.0 != item.fixes || known.1 != item.lassos {
+                    let (fixes, lassos) = std::mem::replace(known, now());
+                    self.history.push((parts::undo_tick(), Step::Fixes(item.path.clone(), fixes, lassos)));
                 }
             }
             self.known_fixes.retain(|path, _| self.items.iter().any(|item| item.path == *path));
@@ -1643,12 +1822,12 @@ impl App {
     /// Goes back to how it was before this.
     fn undo_step(&mut self, ctx: &egui::Context, step: Step) {
         match step {
-            Step::Fixes(path, fixes) => {
+            Step::Fixes(path, fixes, lassos) => {
                 if let Some(item) = self.items.iter_mut().find(|item| item.path == path)
-                    && item.fixes != fixes
+                    && (item.fixes != fixes || item.lassos != lassos)
                 {
-                    item.fixes = fixes.clone();
-                    self.known_fixes.insert(path.clone(), fixes);
+                    (item.fixes, item.lassos) = (fixes.clone(), lassos.clone());
+                    self.known_fixes.insert(path.clone(), (fixes, lassos));
                     if self.selected.as_ref() != Some(&path) {
                         self.select(path);
                     }
@@ -1673,7 +1852,7 @@ impl App {
             Step::Removed(removed) => {
                 for (at, item) in removed {
                     let at = at.min(self.items.len());
-                    self.known_fixes.insert(item.path.clone(), item.fixes.clone());
+                    self.known_fixes.insert(item.path.clone(), (item.fixes.clone(), item.lassos.clone()));
                     self.items.insert(at, item);
                 }
                 if let Some(path) = self.items.first().filter(|_| self.selected.is_none()).map(|item| item.path.clone()) {
@@ -1870,13 +2049,13 @@ impl App {
             left.spacing_mut().item_spacing.x = 20.0;
             let mut places = Vec::new();
             let dragged = parts::dragged(left.ctx());
-            for (mode, name) in Mode::ALL {
-                let response = tab(left, name, self.mode == mode);
+            for (mode, name) in Mode::TABS {
+                let response = tab(left, name, self.mode.tab() == mode);
                 if response.clicked() {
-                    self.go_to(mode);
+                    self.go_to_tab(mode);
                 }
                 // Files dragged from a list can be let go here.
-                if dragged.as_ref().is_some_and(|dragged| dragged.from != mode)
+                if dragged.as_ref().is_some_and(|dragged| dragged.from.tab() != mode)
                     && left.input(|i| i.pointer.latest_pos()).is_some_and(|at| response.rect.expand(6.0).contains(at))
                 {
                     left.painter().rect_stroke(response.rect.expand(5.0), 2.0, Stroke::new(2.0, look(left).accent), egui::StrokeKind::Outside);
@@ -1905,6 +2084,13 @@ impl App {
                 return;
             }
             if self.mode == Mode::Single {
+                let (count, shown) = (self.single_bar_count(), self.settings.bad.single);
+                let text = if count > 0 && !shown { format!("Bad bleed ({count})") } else { "Bad bleed".into() };
+                let about = "Shows the worst spots in the bleed of the logo on screen";
+                if choice(right, &text, shown).on_hover_text(about).clicked() {
+                    self.settings.bad.single = !shown;
+                    self.keep_settings();
+                }
                 self.single.view_buttons(right);
                 look::backdrop_controls(right, &mut self.settings.backdrop);
                 self.single.choose_shown(ui, &self.settings);
@@ -1981,6 +2167,8 @@ impl App {
         });
     }
 
+    /// Add bleed: the files with alignment marks beside those without, and below them how the
+    /// side with the file on the screen is saved.
     fn side(&mut self, ui: &mut Ui) {
         let [add, paste] = add_buttons(ui);
         if add {
@@ -1989,87 +2177,103 @@ impl App {
         if paste {
             self.paste();
         }
-        let marked_here = self.marked_here();
-        let own = self.settings.saving.marked.filter(|_| marked_here);
-        if let Some(own) = own {
-            let mut bleed = self.marked_bleed.unwrap_or(own.bleed);
-            let field = bleed_field(ui, &mut bleed, !self.saving);
-            self.marked_bleed = field.dragged().then_some(bleed);
-            if (bleed - own.bleed).abs() > 0.04 && !field.dragged() {
-                if let Some(own) = &mut self.settings.saving.marked {
-                    own.bleed = bleed;
-                }
-                self.keep_settings();
-                if own.output.bleed {
-                    self.save_marked_again();
-                }
-            }
-            ui.label(RichText::new("The bleed for files with alignment marks").size(12.0).color(look(ui).accent));
-        } else {
-            let field = bleed_field(ui, &mut self.bleed, !self.saving);
-            if (self.bleed - self.wanted).abs() > 0.04 && !field.dragged() {
-                // Files already saved were made with the old width.
-                self.wanted = self.bleed;
-                if self.settings.saving.bleed.bleed {
-                    self.save_again();
-                }
-            }
-        }
-        ui.add_space(8.0);
-        look::divider(ui);
-        match list_header(ui, self.items.iter().map(|item| &item.status), &mut self.clearing, self.saving) {
+        ui.add_space(4.0);
+        let busy = self.saving || self.single.saving;
+        let statuses = self.items.iter().map(|item| &item.status).chain(self.single.statuses());
+        match list_header(ui, statuses, &mut self.clearing, busy) {
             Some(Clearing::All) => {
                 self.remove_files(|_| true);
                 self.clear();
+                self.single.clear_all();
             }
-            Some(Clearing::Saved) => self.remove_files(|item| matches!(item.status, Status::Saved(_))),
+            Some(Clearing::Saved) => {
+                self.remove_files(|item| matches!(item.status, Status::Saved(_)));
+                self.single.clear_saved();
+            }
             None => {}
         }
+        let marks_side = self.mode == Mode::Bleed;
+        let footer_height = match marks_side {
+            true => self.bleed_footer().height(),
+            false => self.single.footer(&mut self.settings).height(),
+        };
+        let room = (ui.available_height() - footer_height).max(100.0);
+        let counts = [self.items.len(), self.single.len()];
+        let (mine, single) = parts::two_lists(ui, room, counts, marks_side, |ui, height, left| match left {
+            true => self.marks_list(ui, height, marks_side),
+            false => self.single.list(ui, &self.settings, height, !marks_side),
+        });
+        let trim = self.settings.saving.single.trim;
+        let pressed = match marks_side {
+            true => self.bleed_footer().show(ui),
+            false => self.single.footer(&mut self.settings).show(ui),
+        };
+        // Picking a file on the other side shows that side.
+        if let Some(Picked::Select(path)) = &mine {
+            self.go_to(Mode::Bleed);
+            self.select(path.clone());
+        } else {
+            self.marks_picked(mine);
+        }
+        if let Some(Picked::Select(path)) = &single {
+            self.go_to(Mode::Single);
+            self.single.select(path.clone());
+        } else {
+            let wishes = self.single.picked(single, &self.settings);
+            self.grant(wishes);
+        }
+        if marks_side {
+            self.marks_pressed(&pressed);
+        } else if self.single.pressed(&pressed, trim, &self.settings) {
+            self.keep_settings();
+        }
+    }
 
+    /// How files with alignment marks are saved.
+    fn bleed_footer(&mut self) -> Footer<'_> {
+        let this = self.current().is_some_and(|item| item.status.can_save());
         let saved = self.items.iter().rev().find_map(|i| match &i.status {
-            Status::Saved(made) => made.first().cloned(),
+            Status::Saved(made) => made.first().map(PathBuf::as_path),
             _ => None,
         });
-        let saved = saved.or_else(|| self.closed.clone());
-        let this = self.current().is_some_and(|item| item.status.can_save());
-        let mut own_on = self.settings.saving.marked.is_some();
-        let wanted = self.wanted;
-        let no_marks = self.selected.as_deref().is_some_and(|file| edit::of(file).no_marks);
         let saving = &mut self.settings.saving;
-        let (output, apart, apart_files, keep_vector) = match saving.marked.as_mut().filter(|_| marked_here) {
-            Some(own) => (&mut own.output, &mut own.apart, &mut own.apart_files, &mut own.keep_vector),
-            None => (&mut saving.bleed, &mut saving.apart, &mut saving.apart_files, &mut saving.keep_vector),
-        };
-        let footer = Footer {
+        Footer {
             saving: self.saving,
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
-            output,
+            output: &mut saving.bleed,
             as_image: None,
-            apart: Some((apart, apart_files)),
-            saved: saved.as_deref(),
+            apart: Some((&mut saving.apart, &mut saving.apart_files)),
+            saved: saved.or(self.closed.as_deref()),
             this,
             hidden: &mut self.settings.hide_saving[0],
-            marks: Some((&mut own_on, marked_here)),
-            keep_vector: Some(keep_vector),
-        };
-        let room = (ui.available_height() - footer.height()).max(60.0);
+            bleed: Some(&mut self.bleed),
+            keep_vector: Some(&mut saving.keep_vector),
+        }
+    }
+
+    /// The files with alignment marks. `shown` is whether the file on the screen is one of them.
+    fn marks_list(&mut self, ui: &mut Ui, height: f32, shown: bool) -> Option<Picked> {
         let rows = self.items.iter().map(|item| Row {
             path: &item.path,
             status: &item.status,
             progress: item.progress.as_ref(),
-            chosen: self.selected.as_ref() == Some(&item.path),
+            chosen: shown && self.selected.as_ref() == Some(&item.path),
             ready: item.loaded || matches!(item.status, Status::Unreadable(_)),
             thumb: item.thumb.as_ref(),
         });
         let options = ListOptions {
-            height: room,
+            height,
             backdrop: self.settings.backdrop,
             mode: Mode::Bleed,
             saving: self.saving,
-            can_save: footer.output.any(),
+            can_save: self.settings.saving.bleed.any(),
         };
-        let picked = list(ui, &options, &mut self.marked, rows);
-        let pressed = footer.show(ui);
+        let mut none = Vec::new();
+        let marked = if shown { &mut self.marked } else { &mut none };
+        list(ui, &options, marked, rows)
+    }
+
+    fn marks_picked(&mut self, picked: Option<Picked>) {
         match picked {
             Some(Picked::Select(path)) => self.select(path),
             Some(Picked::Save(paths)) => {
@@ -2081,6 +2285,7 @@ impl App {
                 self.move_to_mode((paths, mode));
             }
             Some(Picked::Background(path)) => {
+                self.go_to(Mode::Bleed);
                 self.select(path);
                 self.editor.kind = Kind::Background;
             }
@@ -2088,28 +2293,23 @@ impl App {
             Some(Picked::Reorder(paths, before)) => parts::reorder(&mut self.items, &paths, before.as_deref(), |item| &item.path),
             Some(Picked::Send(..)) | None => {}
         }
-        if pressed.marks {
-            let saving = &mut self.settings.saving;
-            saving.marked = own_on.then(|| settings::Marked {
-                output: saving.bleed,
-                apart: saving.apart,
-                apart_files: saving.apart_files,
-                bleed: wanted,
-                no_marks,
-                keep_vector: saving.keep_vector,
-            });
+    }
+
+    fn marks_pressed(&mut self, pressed: &parts::Pressed) {
+        if (self.bleed - self.wanted).abs() > 0.04 && !pressed.bleed_dragged {
+            // Files already saved were made with the old width.
+            self.wanted = self.bleed;
+            self.settings.bleed_width = self.bleed;
             self.keep_settings();
-            self.save_marked_again();
+            if self.settings.saving.bleed.bleed {
+                self.save_again();
+            }
         }
         if pressed.changed {
             self.keep_settings();
         }
         if pressed.again {
-            if marked_here && self.settings.saving.marked.is_some() {
-                self.save_marked_again();
-            } else {
-                self.save_again();
-            }
+            self.save_again();
         }
         if pressed.save {
             self.save(|item| item.status.can_save());
@@ -2122,7 +2322,9 @@ impl App {
     }
 
     fn preview(&mut self, ui: &mut Ui) {
-        let (canvas, below) = Canvas::board(ui);
+        let (mut canvas, below) = Canvas::board(ui);
+        // Dragging draws a lasso then.
+        canvas.drags = !(self.lassoing && self.logo.is_some());
         status_line(ui, below, |ui| self.say_what_to_do(ui));
         self.space = canvas.space.size() * ui.ctx().pixels_per_point();
         let picking = self.picking.as_ref().is_some_and(|(file, _)| Some(file) == self.selected.as_ref());
@@ -2194,6 +2396,50 @@ impl App {
         }
         let Some(logos) = item.logos.clone() else { return canvas.show_cursor(CursorIcon::Grab) };
 
+        // The lassos, and a new one while it is drawn.
+        let lassoing = self.lassoing && self.logo.is_some();
+        let to_window = |[x, y]: [f32; 2]| spot.in_window(vec2(x, y), scale);
+        let painter = ui.painter().with_clip_rect(canvas.space);
+        for lasso in &item.lassos {
+            lasso::draw(ui, &painter, &lasso.points.iter().copied().map(to_window).collect::<Vec<_>>(), lassoing);
+        }
+        if lassoing {
+            let lassos_were: Vec<usize> = item.lassos.iter().flat_map(|lasso| lasso.logos.clone()).collect();
+            let to_sheet = |at: Pos2| {
+                let on = spot.on_sheet(at, scale);
+                Some([on.x.clamp(0.0, sheet.x), on.y.clamp(0.0, sheet.y)])
+            };
+            let opened = item.original();
+            let edge = |points: &[[f32; 2]]| opened.as_ref().and_then(|opened| lasso::edge_colour(opened.preview.sheet(), points));
+            // The colour of the artwork where it was clicked, for a lasso that waits for one.
+            let clicked = canvas.response.clicked().then(|| canvas.response.interact_pointer_pos()).flatten().map(|pointer| {
+                let (place, sheet) = (spot.on_sheet(pointer, scale), opened.as_ref()?.preview.sheet());
+                let inside = place.x >= 0.0 && place.y >= 0.0 && place.x < sheet.width as f32 && place.y < sheet.height as f32;
+                inside.then(|| plain_colour(sheet.visible(place.y as usize * sheet.width + place.x as usize))).flatten()
+            });
+            let mut changed = lasso::pick_colour(ui, &mut self.lasso_pick, &mut item.lassos, clicked);
+            let drawn = lasso::track(&mut self.drawing, &canvas.response, canvas.is_moving(ui), to_sheet, to_window);
+            if let Some(points) = drawn.filter(|points| lasso::is_drawn(points, 16.0)) {
+                let on = Item::logos_under(&logos, &points, bleed);
+                item.lassos.push(lasso::new_lasso(points.clone(), edge(&points), on));
+                changed = true;
+            }
+            if let Some(points) = &self.drawing {
+                lasso::draw_unfinished(ui, &painter, points.iter().copied().map(to_window).collect());
+            } else {
+                let in_window = |lasso: &Lasso| lasso.points.iter().copied().map(to_window).collect();
+                changed |= lasso::settings(ui, "sheet", canvas.space, &mut item.lassos, &mut self.lasso_pick, in_window, |lasso| edge(&lasso.points));
+            }
+            if changed {
+                let now = item.lassos.iter().flat_map(|lasso| lasso.logos.clone());
+                item.lassos_changed(lassos_were.into_iter().chain(now).collect::<std::collections::BTreeSet<_>>());
+                if self.settings.saving.bleed.bleed {
+                    item.status.save_again();
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+
         // Click a logo to change its bleed, or beside them all to stop.
         let logo_at = |pointer| {
             let place = spot.on_sheet(pointer, scale);
@@ -2202,8 +2448,7 @@ impl App {
         let over = canvas.response.hover_pos().filter(|_| !canvas.response.dragged()).and_then(logo_at);
         // With each logo in a group of its own, a box around each group. Shift and a click
         // join the one clicked before with this one.
-        let own = self.settings.saving.marked.filter(|_| edit::has_marks(&item.path));
-        let apart = own.map_or(self.settings.saving.apart, |own| own.apart);
+        let apart = self.settings.saving.apart;
         let mut joined_now = false;
         if apart
             && let Some(after) = &item.after
@@ -2224,19 +2469,41 @@ impl App {
             if let Some(pieces) = pieces {
                 let joins = worker::joins_of(&item.path);
                 let groups = worker::join_pieces(pieces.clone(), &joins);
-                let holds = |[left, top, right, bottom]: [usize; 4], [x, y]: [usize; 2]| (left..right).contains(&x) && (top..bottom).contains(&y);
                 let picked = self.group_pick.as_ref().filter(|(file, _)| *file == item.path).map(|(_, at)| *at);
+                let picked_group = picked.and_then(|at| worker::group_at(&groups, at));
                 let frame = ui.painter().with_clip_rect(canvas.space);
                 let accent = look(ui).accent;
-                for &area in &groups {
+                let in_window = |area: [usize; 4]| {
                     let [left, top, right, bottom] = area.map(|v| v as f32);
                     let corners = [vec2(left, top), vec2(right, bottom)].map(|corner| spot.in_window(corner, scale));
-                    let place = Rect::from_points(&corners).expand(4.0);
-                    if picked.is_some_and(|at| holds(area, at)) {
-                        frame.rect_stroke(place, 0.0, Stroke::new(2.0, accent), egui::StrokeKind::Outside);
-                    } else {
+                    Rect::from_points(&corners).expand(4.0)
+                };
+                for (number, group) in groups.iter().enumerate() {
+                    let stroke = match picked_group == Some(number) {
+                        true => Stroke::new(2.0, accent),
+                        false => Stroke::new(1.0, accent),
+                    };
+                    let outline = |place: Rect| {
                         let line = [place.left_top(), place.right_top(), place.right_bottom(), place.left_bottom(), place.left_top()];
-                        frame.extend(egui::Shape::dashed_line(&line, Stroke::new(1.0, accent), 6.0, 4.0));
+                        match picked_group == Some(number) {
+                            true => {
+                                frame.rect_stroke(place, 0.0, stroke, egui::StrokeKind::Outside);
+                            }
+                            false => frame.extend(egui::Shape::dashed_line(&line, stroke, 6.0, 4.0)),
+                        }
+                    };
+                    // One box around it, unless that would go around another group too.
+                    let crowded = groups.iter().enumerate().any(|(other, them)| other != number && them.parts.iter().any(|&part| worker::overlap(part, group.area)));
+                    if group.parts.len() == 1 || !crowded {
+                        outline(in_window(group.area));
+                        continue;
+                    }
+                    // Else a box around each of its logos, and a line between them.
+                    let places: Vec<Rect> = group.parts.iter().map(|&part| in_window(part)).collect();
+                    places.iter().for_each(|&place| outline(place));
+                    for pair in places.windows(2) {
+                        let line = [pair[0].center(), pair[1].center()];
+                        frame.extend(egui::Shape::dashed_line(&line, stroke, 6.0, 4.0));
                     }
                 }
                 if canvas.response.clicked()
@@ -2244,10 +2511,10 @@ impl App {
                 {
                     let place = spot.on_sheet(pointer, scale);
                     let at = [place.x.max(0.0) as usize, place.y.max(0.0) as usize];
-                    if let Some(&area) = groups.iter().find(|area| holds(**area, at)) {
+                    if let Some(group) = worker::group_at(&groups, at).map(|number| &groups[number]) {
                         let shift = ui.input(|i| i.modifiers.shift);
                         match picked {
-                            Some(first) if shift && !holds(area, first) => {
+                            Some(first) if shift && worker::group_at(&groups, first) != worker::group_at(&groups, at) => {
                                 self.history.push((parts::undo_tick(), Step::Joins(item.path.clone(), joins.clone())));
                                 let mut joins = joins;
                                 joins.push(vec![first, at]);
@@ -2256,9 +2523,9 @@ impl App {
                                 joined_now = true;
                             }
                             // Shift and a click on a group that was joined splits it again.
-                            _ if shift && pieces.iter().filter(|piece| holds(area, [piece[0], piece[1]])).count() > 1 => {
+                            _ if shift && group.parts.len() > 1 => {
                                 self.history.push((parts::undo_tick(), Step::Joins(item.path.clone(), joins.clone())));
-                                let rest = joins.iter().filter(|group| !group.iter().any(|&place| holds(area, place))).cloned().collect();
+                                let rest = joins.iter().filter(|join| !join.iter().any(|&place| group.holds(place))).cloned().collect();
                                 worker::set_joins(&item.path, rest);
                                 item.status.save_again();
                                 joined_now = true;
@@ -2272,12 +2539,17 @@ impl App {
         }
         if canvas.response.clicked()
             && !joined_now
+            && !lassoing
             && let Some(pointer) = canvas.response.interact_pointer_pos()
         {
             (self.logo, self.wheel) = (logo_at(pointer), None);
         }
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            (self.logo, self.wheel) = (None, None);
+            // Lasso goes off first.
+            match self.lassoing {
+                true => (self.lassoing, self.drawing, self.lasso_pick) = (false, None, None),
+                false => (self.logo, self.wheel) = (None, None),
+            }
         }
         // A key turns something on for the logo under the pointer, and gives it
         // the mouse wheel. The same key again turns it off.
@@ -2336,7 +2608,7 @@ impl App {
             }
             let fixing = Self::is_fixing(&self.fixing, &item.path, logo);
             let found = item.is_found(logo);
-            let (outline, mut pick) = (item.outline_of(logo), false);
+            let (outline, mut pick, mut lasso_on) = (item.outline_of(logo), false, self.lassoing);
             let after = canvas.bar(ui, |ui| {
                 ui.horizontal(|ui| {
                     let name = |ui: &mut Ui, key: Hold| {
@@ -2355,8 +2627,11 @@ impl App {
                     name(ui, self.settings.before);
                 });
                 ui.add_space(4.0);
-                fix_controls(ui, after, &self.settings, self.wheel, None, outline, &mut pick)
+                fix_controls(ui, after, &self.settings, self.wheel, None, outline, &mut pick, Some(&mut lasso_on))
             });
+            if lasso_on != self.lassoing {
+                (self.lassoing, self.drawing, self.wheel, self.lasso_pick) = (lasso_on, None, None, None);
+            }
             if pick {
                 self.picking = Some((item.path.clone(), vec![logo]));
             }
@@ -2375,7 +2650,15 @@ impl App {
         {
             self.start_looking_back(ui.ctx(), at, vec![logo], held);
         }
-        canvas.show_cursor(if over.is_some() { CursorIcon::PointingHand } else { CursorIcon::Grab });
+        // The lasso of the sheet goes off with its logo. One in the bar stays.
+        if self.logo.is_none() && self.lassoing {
+            (self.lassoing, self.drawing, self.lasso_pick) = (false, None, None);
+        }
+        canvas.show_cursor(match () {
+            () if lassoing => CursorIcon::Crosshair,
+            () if over.is_some() => CursorIcon::PointingHand,
+            () => CursorIcon::Grab,
+        });
         if let Some(logo) = auto
             && let Some(at) = at
         {
@@ -2466,6 +2749,7 @@ impl App {
         }
         let text = match (self.logo, self.wheel) {
             (Some(_), Some(tool)) => format!("Scroll to change {}, Escape when done", tool.name()),
+            (Some(_), None) if self.lassoing => lasso::HINT.into(),
             (Some(_), None) => return,
             (None, _) => match Tool::ALL.map(|tool| tool.key(&self.settings)) {
                 [Hold::Key(clean), Hold::Key(skip), Hold::Key(smooth)] => {
@@ -2500,7 +2784,10 @@ impl eframe::App for App {
         self.watch_picking(ui);
         let saving = self.all_saving();
         self.take_news();
+        self.sort_out();
+        self.settle_side();
         self.single.work(&self.settings);
+        self.single_bar_work(ui);
         self.vectors.work();
         self.ai.work();
         self.take_pages();
@@ -2512,7 +2799,6 @@ impl eframe::App for App {
         self.fix_all(ui.ctx());
         self.take_dropped(ui);
         self.check_merging(ui.ctx());
-        self.follow_marked(ui.ctx());
         worker::hand_back_if_let_go();
         self.undo_keys(ui);
 
@@ -2524,17 +2810,18 @@ impl eframe::App for App {
             let backdrop = self.settings.backdrop;
             let mail_settings = |settings: &Settings| (settings.mail_summary, settings.mail_leaves_out.clone(), settings.mail_no_background);
             let before = mail_settings(&self.settings);
-            self.mails.tabs = Mode::ALL.iter().map(|&(mode, name)| (name, mode == self.mode)).collect();
+            self.mails.tabs = Mode::TABS.iter().map(|&(mode, name)| (name, mode == self.mode.tab())).collect();
             let (brought, target) = self.mails.show(ui, backdrop, &mut self.settings);
             if let Some(at) = self.mails.go_to.take() {
-                self.go_to(Mode::ALL[at].0);
+                self.go_to_tab(Mode::TABS[at].0);
             }
             if mail_settings(&self.settings) != before {
                 self.keep_settings();
             }
             if !brought.is_empty() {
                 match target {
-                    mail_pick::Target::Here => self.drop_files(brought),
+                    // What was done to them on the way in stays.
+                    mail_pick::Target::Here => self.bring_in(brought),
                     mail_pick::Target::Bleed => self.move_to_mode((brought, Mode::Bleed)),
                     mail_pick::Target::Single(sizes) => {
                         self.pasted.extend(brought.iter().filter(|file| paste::is_pasted(file)).cloned());
@@ -2577,11 +2864,7 @@ impl eframe::App for App {
         let panel = Frame::new().fill(look.panel).inner_margin(Margin::symmetric(16, 14));
         let files = egui::Panel::left("files").resizable(true).default_size(self.settings.files_width);
         let files = files.size_range(SIDE..=WIDEST_SIDE).frame(panel).show(ui, |ui| match self.mode {
-            Mode::Bleed => self.side(ui),
-            Mode::Single => {
-                let wishes = self.single.side(ui, &mut self.settings);
-                self.grant(wishes);
-            }
+            Mode::Bleed | Mode::Single => self.side(ui),
             Mode::Vector => {
                 let wishes = self.vectors.side(ui, &mut self.settings);
                 self.grant(wishes);
@@ -2610,10 +2893,16 @@ impl eframe::App for App {
         let controls = egui::Panel::right("controls").resizable(false).exact_size(290.0).frame(panel);
         if self.editor.is_on() {
             controls.show(ui, |ui| self.editor.controls(ui));
+            if self.editor.inside_too != self.settings.background_inside {
+                self.settings.background_inside = self.editor.inside_too;
+                self.keep_settings();
+            }
+            // Colours can be changed with any tool.
+            self.colour_panel(ui);
             let canvas = egui::CentralPanel::default().frame(board);
             canvas.show(ui, |ui| {
                 let space = ui.available_rect_before_wrap();
-                self.editor.preview(ui, &mut self.checkers);
+                self.editor.preview(ui, &mut self.checkers, self.settings.original);
                 // A merged file can be laid out again with any tool.
                 self.merged_bar(ui, space);
             });
@@ -2622,6 +2911,7 @@ impl eframe::App for App {
         match self.mode {
             Mode::Bleed => self.show_bad_bar(ui),
             Mode::Single => {
+                self.show_single_bar(ui);
                 let keep = controls.show(ui, |ui| self.single.controls(ui, &mut self.settings)).inner;
                 if keep {
                     self.keep_settings();
@@ -2634,17 +2924,7 @@ impl eframe::App for App {
                 controls.show(ui, |ui| self.ai.controls(ui));
             }
         }
-        if self.colours.open
-            && let Some(file) = self.with_colours()
-        {
-            let panel = Frame::new().fill(look.panel).inner_margin(Margin::symmetric(14, 14));
-            let before = edit::of(&file);
-            let changed = egui::Panel::right("colour editor").resizable(false).exact_size(250.0).frame(panel).show(ui, |ui| self.colours.show(ui, &file)).inner;
-            if changed {
-                self.history.push((parts::undo_tick(), Step::Edits(file.clone(), before)));
-                self.reopen_everywhere(ui.ctx(), &file);
-            }
-        }
+        self.colour_panel(ui);
         egui::CentralPanel::default().frame(board).show(ui, |ui| {
             let space = ui.available_rect_before_wrap();
             match self.mode {
@@ -2698,6 +2978,7 @@ fn fix_controls(
     room: Option<f32>,
     outline: Option<[u8; 3]>,
     pick: &mut bool,
+    lasso: Option<&mut bool>,
 ) -> Fix {
     /// Room for the longest amount.
     const AMOUNT: f32 = 70.0;
@@ -2779,9 +3060,18 @@ fn fix_controls(
         if tick(ui, &mut on, "Solid colour outline").on_hover_text(about).changed() {
             fix.solid = on.then_some(Solid::USUAL);
         }
-        if let Some(solid) = &mut fix.solid {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| outline_button(ui, solid, outline, pick));
-        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if let Some(lasso) = lasso {
+                let about = "Draw around a part of the logo to give only that part an outline of one colour";
+                if look::choice(ui, "Lasso", *lasso).on_hover_text(about).clicked() {
+                    *lasso = !*lasso;
+                }
+                ui.add_space(6.0);
+            }
+            if let Some(solid) = &mut fix.solid {
+                outline_button(ui, solid, outline, pick);
+            }
+        });
     });
     if let Some(solid) = &mut fix.solid {
         ui.allocate_ui_with_layout(vec2(wide, 28.0), line, |ui| {
@@ -2902,7 +3192,7 @@ mod tests {
             fixes: Vec::new(),
             found: Vec::new(),
             fixed_by_all: Vec::new(),
-            looking_back: Vec::new(), outlines: Vec::new(),
+            looking_back: Vec::new(), outlines: Vec::new(), lassos: Vec::new(),
             after: Some(After { bleed: DEFAULT_BLEED, fixes: Vec::new(), picture: picture() }),
             area: None,
             mask: None,
@@ -3337,6 +3627,36 @@ mod tests {
         settle(&mut app);
         assert!(app.items[1].fixes.is_empty() && app.message.is_some(), "{by_hand:?}");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn files_without_alignment_marks_go_to_the_other_list() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx);
+        let folder = std::env::temp_dir().join(format!("bleed-maker-sort-{}", std::process::id()));
+        let [picture, marked, unmarked, kept, unknown] =
+            ["logo.png", "sheet.pdf", "one logo.pdf", "kept.pdf", "not open yet.pdf"].map(|name| folder.join(name));
+        edit::found_marks(&marked, true);
+        edit::found_marks(&unmarked, false);
+        edit::found_marks(&kept, false);
+        app.by_hand.push(kept.clone());
+        app.add(vec![picture.clone(), marked.clone(), unmarked.clone(), kept.clone(), unknown.clone()]);
+        app.select(picture.clone());
+        app.sort_out();
+        let left: Vec<&Path> = app.items.iter().map(|item| item.path.as_path()).collect();
+        assert_eq!(left, [&*marked, &*kept, &*unknown]);
+        assert!(app.single.has(&picture) && app.single.has(&unmarked));
+        // The one on the screen is shown on its new side.
+        assert_eq!((app.mode, app.single.selected()), (Mode::Single, Some(picture.as_path())));
+        // Once it is known, the last one moves too, without taking the screen.
+        edit::found_marks(&unknown, false);
+        app.sort_out();
+        assert_eq!((app.items.len(), app.mode, app.single.selected()), (2, Mode::Single, Some(picture.as_path())));
+        // A file moved back by hand stays.
+        app.move_to_mode((vec![unmarked.clone()], Mode::Bleed));
+        app.sort_out();
+        assert!(app.items.iter().any(|item| item.path == unmarked));
+        assert_eq!(app.mode, Mode::Bleed);
     }
 
     #[test]

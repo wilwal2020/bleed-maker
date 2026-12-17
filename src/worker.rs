@@ -21,6 +21,7 @@ use crate::{
     bleed::{Fix, Packed, Patch, add_bleed, change_bleed, cut, find_bad, lift_marks, outline_colour, paint_marks},
     image_file,
     judge::Bad,
+    lasso::{self, InPixels},
     logos::Logos,
     preview::Preview,
     read::read_sheet,
@@ -85,9 +86,9 @@ pub enum Command {
     /// Get a file ready to look at, with this much bleed in millimetres. The
     /// original and its mask are passed along if it has been opened before.
     /// Also looks for logos with bad bleed, if that isn't known yet.
-    Prepare { file: PathBuf, bleed: f32, fixes: Vec<Fix>, before: Option<Original>, mask: Option<Mask>, look: bool, keep_rgb: bool },
+    Prepare { file: PathBuf, bleed: f32, fixes: Vec<Fix>, lassos: Vec<InPixels>, before: Option<Original>, mask: Option<Mask>, look: bool, keep_rgb: bool },
     /// Make the edge and bleed of one logo again.
-    Change { file: PathBuf, bleed: f32, before: Original, fix: Fix },
+    Change { file: PathBuf, bleed: f32, before: Original, fix: Fix, lassos: Vec<InPixels> },
     /// Only look for logos with bad bleed, without keeping the file open.
     Look { file: PathBuf, keep_rgb: bool },
     Save { files: Vec<ToSave>, bleed: f32, saving: Saving },
@@ -97,7 +98,7 @@ pub enum Command {
 pub enum ForLogo {
     /// Make it by itself, if its bleed is bad. Either every pixel of it or only a
     /// small picture.
-    CutOut { file: PathBuf, bleed: f32, suspect: Arc<Suspect>, side: Side, whole: bool },
+    CutOut { file: PathBuf, bleed: f32, suspect: Arc<Suspect>, side: Side, whole: bool, lassos: Vec<InPixels> },
     /// Find the settings that make its bleed better.
     AutoFix { file: PathBuf, bleed: f32, logo: usize, from: Artwork },
     /// Find the colour that most of its edge has.
@@ -116,6 +117,7 @@ pub struct ToSave {
     /// The bleed and settings of its own, for a file with alignment marks.
     pub own: Option<(f32, Box<Saving>)>,
     pub fixes: Vec<Fix>,
+    pub lassos: Vec<InPixels>,
     pub before: Option<Original>,
     pub after: Option<Arc<Preview>>,
     pub mask: Option<Mask>,
@@ -187,7 +189,7 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> Workers {
         let mut made = Made::new();
         for command in todo {
             match command {
-                Command::Prepare { file, bleed, fixes, before, mask, look, keep_rgb } => {
+                Command::Prepare { file, bleed, fixes, lassos, before, mask, look, keep_rgb } => {
                     let opened = match before {
                         Some(before) => Ok((before, None)),
                         None => unless_it_breaks(|| open(&file, look, keep_rgb)),
@@ -204,7 +206,7 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> Workers {
                         if mask.is_none() {
                             tell(Event::Mask(file.clone(), Arc::new(trace_mask(before.preview.sheet()))));
                         }
-                        Ok(Preview::new(with_bleed(&before, bleed, &fixes)))
+                        Ok(Preview::new(with_bleed(&before, bleed, &fixes, &lassos)))
                     });
                     tell(match made {
                         Ok(after) => {
@@ -214,8 +216,9 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> Workers {
                         Err(why) => Event::Unreadable(file, why),
                     });
                 }
-                Command::Change { file, bleed, before, fix } => {
-                    let patch = change_bleed(before.preview.sheet(), [0, 0], pixels(bleed), &before.logos, fix);
+                Command::Change { file, bleed, before, fix, lassos } => {
+                    let mut patch = change_bleed(before.preview.sheet(), [0, 0], pixels(bleed), &before.logos, fix);
+                    lasso::paint_patch(&mut patch, before.preview.sheet(), [0, 0], pixels(bleed), &lassos);
                     tell(Event::Changed { file, bleed, fix, patch });
                 }
                 Command::Look { file, keep_rgb } => match unless_it_breaks(|| look(&file, keep_rgb)) {
@@ -256,10 +259,10 @@ fn start_logos(news: Sender<Event>, wake: impl Fn() + Send + 'static) -> Sender<
         let mut last = None;
         for logo in todo {
             let news_of_it = match logo {
-                ForLogo::CutOut { file, bleed, suspect, side, whole } => {
+                ForLogo::CutOut { file, bleed, suspect, side, whole, lassos } => {
                     let made = unless_it_breaks(|| {
                         let Unpacked { suspect, corner, original } = unpack(&mut last, suspect);
-                        Ok(cut_out(suspect, *corner, original, bleed, side, whole))
+                        Ok(cut_out(suspect, *corner, original, bleed, side, whole, &lassos))
                     });
                     Event::CutOut { file, bleed, side, cut_out: made.ok() }
                 }
@@ -328,6 +331,11 @@ fn look(file: &Path, keep_rgb: bool) -> Result<(Vec<Suspect>, Thumb), String> {
     Ok((suspects(&sheet, &Arc::new(Logos::find(&sheet))), Thumb::of_sheet(&sheet)))
 }
 
+/// The logos with bad bleed on a sheet without marks.
+pub fn suspects_of(sheet: &Sheet, logos: &Arc<Logos>) -> Vec<Suspect> {
+    suspects(sheet, logos)
+}
+
 fn suspects(sheet: &Sheet, logos: &Arc<Logos>) -> Vec<Suspect> {
     let bad: Vec<Bad> = find_bad(sheet, logos).into_iter().filter(|bad| bad.score >= TOO_SMALL).collect();
     let twins = twins(sheet, logos, &bad.iter().map(|bad| bad.logo).collect::<Vec<_>>());
@@ -337,12 +345,13 @@ fn suspects(sheet: &Sheet, logos: &Arc<Logos>) -> Vec<Suspect> {
     bad.into_par_iter().zip(twins).map(pack).collect()
 }
 
-fn cut_out(suspect: &Suspect, corner: [usize; 2], original: &Sheet, bleed: f32, side: Side, whole: bool) -> CutOut {
+fn cut_out(suspect: &Suspect, corner: [usize; 2], original: &Sheet, bleed: f32, side: Side, whole: bool, lassos: &[InPixels]) -> CutOut {
     let room = pixels(bleed).ceil() as usize + AROUND;
     let area @ [left, top, right, bottom] = suspect.bad.area;
     let (corner, sheet) = match side {
         Side::Bleed(fix) => {
-            let patch = change_bleed(original, corner, pixels(bleed), &suspect.logos, fix);
+            let mut patch = change_bleed(original, corner, pixels(bleed), &suspect.logos, fix);
+            lasso::paint_patch(&mut patch, original, corner, pixels(bleed), lassos);
             patch.cut_out([left.saturating_sub(room), top.saturating_sub(room), right + room, bottom + room])
         }
         // The same part of the sheet.
@@ -363,10 +372,11 @@ fn cut_out(suspect: &Suspect, corner: [usize; 2], original: &Sheet, bleed: f32, 
     CutOut { corner, size, small, whole: whole.then(|| Arc::new(Preview::new(sheet))) }
 }
 
-fn with_bleed(before: &Original, bleed: f32, fixes: &[Fix]) -> Sheet {
+fn with_bleed(before: &Original, bleed: f32, fixes: &[Fix], lassos: &[InPixels]) -> Sheet {
     let mut sheet = before.preview.sheet().clone();
     lift_marks(&mut sheet);
     add_bleed(&mut sheet, pixels(bleed), &before.logos, fixes);
+    lasso::paint(&mut sheet, before.preview.sheet(), pixels(bleed), lassos);
     sheet
 }
 
@@ -388,7 +398,7 @@ pub type Made = HashMap<PathBuf, PathBuf>;
 
 /// Makes the wanted files, using what is already worked out.
 fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Vec<PathBuf>, String> {
-    let ToSave { file, fixes, before, after, mask, .. } = todo;
+    let ToSave { file, fixes, lassos, before, after, mask, .. } = todo;
     let output = saving.bleed;
     // The mask alone needs to know how large the sheet is, and what is on it.
     let missing = output.original || output.mask && mask.is_none() || !output.bleed || after.is_none();
@@ -398,7 +408,7 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
     };
     let opened = || before.as_ref().expect("opened when something is missing");
     let after = match after {
-        None if output.bleed => Some(Arc::new(Preview::new(with_bleed(opened(), bleed, &fixes)))),
+        None if output.bleed => Some(Arc::new(Preview::new(with_bleed(opened(), bleed, &fixes, &lassos)))),
         after => after,
     };
     let sheet = after.as_ref().filter(|_| output.bleed).unwrap_or_else(|| &opened().preview).sheet();
@@ -419,7 +429,7 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
         let art = crate::keep::artwork(&file).map(Arc::new);
         let mask = art.as_ref().filter(|_| output.mask).and_then(|_| crate::keep::mask(&file)).map(Arc::new);
         if art.is_some() {
-            let logos = if pieces.is_empty() { pieces_of(sheet) } else { pieces.clone() };
+            let logos = if pieces.is_empty() { pieces_of(sheet) } else { pieces.iter().flat_map(|piece| piece.parts.clone()).collect() };
             parts.keep = Some(Keep { art, mask, pieces: logos, area: [0, 0, size.0, size.1] });
         }
     }
@@ -456,9 +466,9 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
 /// The logos of a sheet as pictures without the marks, each with its place on the sheet
 /// when it starts at `corner`.
 /// The marks go in groups of their own, as the mask has them too.
-pub fn grouped(sheet: &Sheet, pieces: &[[usize; 4]], corner: [usize; 2]) -> Vec<(Sheet, [usize; 2])> {
+pub fn grouped(sheet: &Sheet, pieces: &[Piece], corner: [usize; 2]) -> Vec<(Sheet, [usize; 2])> {
     let place = |area: [usize; 4]| [area[0].saturating_sub(corner[0]), area[1].saturating_sub(corner[1])];
-    let one = |&area: &[usize; 4]| (without_marks(cut_sheet(sheet, area), sheet, area), place(area));
+    let one = |piece: &Piece| (piece.cut(sheet), place(piece.area));
     let mut all: Vec<_> = pieces.par_iter().map(one).collect();
     all.extend(mark_areas(sheet).into_iter().map(|area| (only_marks(sheet, area), place(area))));
     all
@@ -521,17 +531,18 @@ pub fn save_each(
     output: Output,
     made: &mut Made,
     sheet: &Sheet,
-    pieces: &[[usize; 4]],
+    pieces: &[Piece],
     original: Option<&Sheet>,
     mask: Option<&[Shape]>,
     keep: Option<&Keep>,
     new: &mut Vec<PathBuf>,
 ) -> Result<(), String> {
     let size = (sheet.width, sheet.height);
-    for (number, &area) in pieces.iter().enumerate() {
-        let cropped = output.bleed.then(|| without_marks(cut_sheet(sheet, area), sheet, area));
+    for (number, piece) in pieces.iter().enumerate() {
+        let area = piece.area;
+        let cropped = output.bleed.then(|| piece.cut(sheet));
         let mask = mask.map(|mask| {
-            let near = |shape: &&Shape| bounds(std::iter::once(*shape)).is_some_and(|b| overlap(b, area));
+            let near = |shape: &&Shape| bounds(std::iter::once(*shape)).is_some_and(|b| piece.parts.iter().any(|&part| overlap(b, part)));
             (Cow::Owned(mask.iter().filter(near).cloned().collect::<Vec<_>>()), size)
         });
         let parts = Parts {
@@ -539,7 +550,7 @@ pub fn save_each(
             art: cropped.as_ref().map(Art::Picture),
             mask,
             line_up: LineUp::NOTHING,
-            keep: keep.map(|keep| Keep { pieces: vec![area], ..keep.clone() }),
+            keep: keep.map(|keep| Keep { pieces: piece.parts.clone(), ..keep.clone() }),
         };
         let parts = Parts { art: parts.art, ..parts.cropped(area, output) };
         save_files(file, &format!("{label} logo {}", number + 1), saving, output, made, parts, new)?;
@@ -560,31 +571,70 @@ pub fn set_joins(file: &Path, joins: Vec<Vec<[usize; 2]>>) {
     JOINS.lock().unwrap_or_else(|broken| broken.into_inner()).insert(file.to_owned(), joins);
 }
 
-/// Puts the logos with these places in one group each. One that the group's box would
-/// reach into goes in with it, so that nothing ends up in two groups.
-pub fn join_pieces(mut pieces: Vec<[usize; 4]>, joins: &[Vec<[usize; 2]>]) -> Vec<[usize; 4]> {
-    let holds = |[left, top, right, bottom]: [usize; 4], [x, y]: [usize; 2]| (left..right).contains(&x) && (top..bottom).contains(&y);
-    for group in joins {
-        let mut inside: Vec<usize> = (0..pieces.len()).filter(|&at| group.iter().any(|&place| holds(pieces[at], place))).collect();
+/// Logos that are saved in one group: the box around them all, and the box of each.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Piece {
+    pub area: [usize; 4],
+    pub parts: Vec<[usize; 4]>,
+}
+
+impl Piece {
+    pub fn one(area: [usize; 4]) -> Self {
+        Self { area, parts: vec![area] }
+    }
+
+    /// The box of its logo at this place, if it has one there.
+    fn part_at(&self, [x, y]: [usize; 2]) -> Option<[usize; 4]> {
+        self.parts.iter().copied().find(|&[left, top, right, bottom]| (left..right).contains(&x) && (top..bottom).contains(&y))
+    }
+
+    pub fn holds(&self, at: [usize; 2]) -> bool {
+        self.part_at(at).is_some()
+    }
+
+    /// Its pixels without the marks. A logo that is only in the box around it, and not
+    /// one of its own, stays out.
+    fn cut(&self, sheet: &Sheet) -> Sheet {
+        let mut part = without_marks(cut_sheet(sheet, self.area), sheet, self.area);
+        if self.parts.len() > 1 {
+            let ([left, top, ..], wide) = (self.area, part.width);
+            part.pixels.par_chunks_mut(wide).enumerate().for_each(|(y, row)| {
+                for (x, pixel) in row.iter_mut().enumerate() {
+                    if !self.holds([left + x, top + y]) {
+                        *pixel = [0; 5];
+                    }
+                }
+            });
+        }
+        part
+    }
+}
+
+/// The group with a logo at this place. Where boxes overlap, the one with the smallest.
+pub fn group_at(groups: &[Piece], at: [usize; 2]) -> Option<usize> {
+    let size = |[left, top, right, bottom]: [usize; 4]| (right - left) * (bottom - top);
+    (0..groups.len()).filter_map(|group| Some((group, size(groups[group].part_at(at)?)))).min_by_key(|(_, size)| *size).map(|(group, _)| group)
+}
+
+/// Puts the logos with these places in one group each: only those, also when others are
+/// in the box around them.
+pub fn join_pieces(pieces: Vec<[usize; 4]>, joins: &[Vec<[usize; 2]>]) -> Vec<Piece> {
+    let mut groups: Vec<Piece> = pieces.into_iter().map(Piece::one).collect();
+    for join in joins {
+        let mut inside: Vec<usize> = join.iter().filter_map(|&place| group_at(&groups, place)).collect();
+        inside.sort_unstable();
+        inside.dedup();
         if inside.len() < 2 {
             continue;
         }
-        loop {
-            let joined = inside.iter().map(|&at| pieces[at]).reduce(crate::single::around_both).expect("two or more");
-            let more: Vec<usize> = (0..pieces.len()).filter(|at| !inside.contains(at) && overlap(pieces[*at], joined)).collect();
-            if more.is_empty() {
-                break;
-            }
-            inside.extend(more);
-        }
-        inside.sort_unstable();
-        let joined = inside.iter().map(|&at| pieces[at]).reduce(crate::single::around_both).expect("two or more");
-        pieces[inside[0]] = joined;
         for &at in inside[1..].iter().rev() {
-            pieces.remove(at);
+            let other = groups.remove(at);
+            let first = &mut groups[inside[0]];
+            first.area = crate::single::around_both(first.area, other.area);
+            first.parts.extend(other.parts);
         }
     }
-    pieces
+    groups
 }
 
 /// Where the logos on a sheet are, apart from each other and from the marks, in the
@@ -670,7 +720,7 @@ pub fn pieces_of(sheet: &Sheet) -> Vec<[usize; 4]> {
     }).collect()
 }
 
-fn overlap(a: [usize; 4], b: [usize; 4]) -> bool {
+pub fn overlap(a: [usize; 4], b: [usize; 4]) -> bool {
     a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
 }
 
@@ -838,7 +888,7 @@ mod tests {
         println!("opened {}x{}: {:?}", sheet.width, sheet.height, memory_now());
         let mask = trace(before.preview.sheet());
         println!("mask: {:?}", memory_now());
-        let after = Preview::new(with_bleed(&before, 3.0, &[]));
+        let after = Preview::new(with_bleed(&before, 3.0, &[], &[]));
         println!("with bleed: {:?}", memory_now());
         drop((mask, after, before));
         println!("all dropped: {:?}", memory_now());
@@ -853,7 +903,7 @@ mod tests {
         let (poke, poked) = std::sync::mpsc::channel::<()>();
         let worker = std::thread::spawn(move || {
             let (before, _) = open(&file, true, false).unwrap();
-            let after = Preview::new(with_bleed(&before, 3.0, &[]));
+            let after = Preview::new(with_bleed(&before, 3.0, &[], &[]));
             give.send((before, after)).unwrap();
             poked.recv().unwrap();
             // SAFETY: only asks the allocator to hand back what it doesn't use.
@@ -980,7 +1030,7 @@ mod tests {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             write::save_pdf(&Sheet::new(40, 40), &file).unwrap();
             std::fs::write(&file, unsigned(&std::fs::read(&file).unwrap())).unwrap();
-            ToSave { file, own: None, fixes: Vec::new(), before: None, after: None, mask: None }
+            ToSave { file, own: None, fixes: Vec::new(), lassos: Vec::new(), before: None, after: None, mask: None }
         };
         let in_folder = |names: &[&str]| names.iter().map(|name| folder.join(name)).collect::<Vec<_>>();
 
@@ -1029,7 +1079,7 @@ mod tests {
         let mut try_save = |output: Output, only_marked: bool| {
             let line_up = LineUp { dots: true, frame: false, only_marked };
             let saving = Saving { bleed: output, line_up, ..Saving::default() };
-            let todo = ToSave { file: file.clone(), own: None, fixes: Vec::new(), before: None, after: None, mask: None };
+            let todo = ToSave { file: file.clone(), own: None, fixes: Vec::new(), lassos: Vec::new(), before: None, after: None, mask: None };
             save(todo, 12.0 / DPI as f32 * 25.4, &saving, &mut made).unwrap()
         };
         let size = |file: &Path| {
@@ -1065,6 +1115,34 @@ mod tests {
     }
 
     #[test]
+    fn joining_two_logos_leaves_one_between_them_alone() {
+        let mut sheet = Sheet::new(400, 300);
+        let mut fill = |[left, top, right, bottom]: [usize; 4], ink: u8| {
+            for y in top..bottom {
+                for x in left..right {
+                    sheet.pixels[y * 400 + x] = [ink, 0, 0, 0, 255];
+                }
+            }
+        };
+        let (a, b, between) = ([20, 20, 80, 80], [300, 200, 380, 280], [160, 120, 220, 170]);
+        fill(a, 10);
+        fill(b, 20);
+        fill(between, 30);
+        let pieces = pieces_of(&sheet);
+        assert_eq!(pieces.len(), 3);
+        let groups = join_pieces(pieces, &[vec![[50, 50], [340, 240]]]);
+        assert_eq!(groups.len(), 2);
+        let joined = groups.iter().find(|group| group.parts.len() == 2).unwrap();
+        assert!(joined.holds([50, 50]) && joined.holds([340, 240]) && !joined.holds([190, 140]));
+        assert_eq!(group_at(&groups, [190, 140]).map(|at| groups[at].parts.len()), Some(1));
+        // Only the two go in its picture.
+        let [left, top, ..] = joined.area;
+        let cut = joined.cut(&sheet);
+        let ink = |x: usize, y: usize| cut.pixels[(y - top) * cut.width + x - left];
+        assert_eq!((ink(50, 50)[0], ink(340, 240)[0], ink(190, 140)[4]), (10, 20, 0));
+    }
+
+    #[test]
     fn grouped_logos_keep_the_marks_like_the_mask() {
         let mut sheet = Sheet::new(400, 300);
         let mut fill = |[l, t, r, b]: [usize; 4]| {
@@ -1079,7 +1157,7 @@ mod tests {
         sheet.marks = cross(2, 2).chain(cross(389, 289)).chain([16 * 400 + 16]).map(|at| (at, [0, 0, 0, 255, 255])).collect();
         crate::bleed::paint_marks(&mut sheet);
         assert_eq!(mark_areas(&sheet), [[2, 2, 17, 17], [389, 289, 398, 298]]);
-        let pieces = grouped(&sheet, &pieces_of(&sheet), [0, 0]);
+        let pieces = grouped(&sheet, &pieces_of(&sheet).into_iter().map(Piece::one).collect::<Vec<_>>(), [0, 0]);
         assert_eq!(pieces.len(), 4);
         let (top, at) = &pieces[2];
         assert_eq!(*at, [2, 2]);
@@ -1156,6 +1234,7 @@ mod tests {
                 clean: s[2] as usize,
                 even: Some(s[3]).filter(|v| *v >= 0.0),
                 solid: None,
+                lasso: 0,
             };
             let fixes: Vec<Fix> = set.chunks(4).map(fix).collect();
             if mm > 0.0 { add_bleed(&mut sheet, pixels(mm), &logos, &fixes) } else { paint_marks(&mut sheet) }

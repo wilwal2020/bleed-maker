@@ -7,7 +7,7 @@ use lopdf::{Dictionary, Document, Object, Stream, dictionary};
 use crate::{
     edit, image_file,
     pdf,
-    read::{cut_sheet, draw_page, inherited, numbers},
+    read::{draw_page, inherited, numbers},
     settings::short_name,
     sheet::DPI,
     write,
@@ -192,9 +192,11 @@ fn as_pdf(file: &Path, temporary: &Path) -> Result<Document, String> {
             return Ok(doc);
         }
         // Changes made by hand are only on a picture of it.
-        let drawn = draw_page(&doc, doc.get_pages().keys().next().copied(), true, DPI, &edits, false)?;
+        let page = doc.get_pages().keys().next().copied();
+        let drawn = draw_page(&doc, page, true, DPI, &edits, false)?;
         let mut sheet = drawn.sheet;
-        cut_sheet(&mut sheet, &edits, 1.0);
+        let judge = crate::read::judge(&doc, page, true, DPI, &edits);
+        crate::read::cut_sheet_by(&mut sheet, judge.as_ref(), &edits, 1.0);
         write::save_artwork(&sheet, DPI, temporary).map_err(failed)?;
     } else {
         let opened = image_file::open(file)?;
