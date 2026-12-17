@@ -136,6 +136,14 @@ pub struct Vector<'a> {
 }
 
 impl Vector<'_> {
+    /// The shapes of a traced mask that are outside the logos, such as registration marks,
+    /// which the vector artwork doesn't have.
+    fn outside(&self, mask: &[Shape]) -> Vec<Shape> {
+        let [left, top, ..] = self.area;
+        let apart = |&[l, t, r, b]: &[usize; 4]| self.clip.iter().all(|c| r + left <= c[0] || c[2] <= l + left || b + top <= c[1] || c[3] <= t + top);
+        mask.iter().filter(|shape| crate::vector::bounds(std::iter::once(*shape)).is_some_and(|b| apart(&b))).cloned().collect()
+    }
+
     /// Draws the form with this name.
     fn draw(&self, name: &str) -> String {
         let [left, top, _, bottom] = self.area;
@@ -342,8 +350,9 @@ fn save_layers(
             Some(vector) => {
                 let form = put_vector(&mut add, &mut filled, vector);
                 pictures_used += &format!(" /Fm {form} 0 R");
-                let dots = if dots.is_empty() { String::new() } else { format!("{dots}f*\n") };
-                format!("{}{dots}", vector.draw("Fm"))
+                let rest = self::path(&vector.outside(mask), high) + &dots;
+                let rest = if rest.is_empty() { String::new() } else { format!("{rest}f*\n") };
+                format!("{}{rest}", vector.draw("Fm"))
             }
             None => format!("{path}{dots}f*\n"),
         };
@@ -476,7 +485,10 @@ pub fn save_mask(
     // The artwork itself in the spot colour, or the path that was traced around it.
     let kept = vector.as_ref().map(|vector| vector.kept.numbered(10));
     let page = match &vector {
-        Some(vector) => vector.draw("Fm") + &if dots.is_empty() { String::new() } else { format!("{dots}f*\n") },
+        Some(vector) => {
+            let rest = path(&vector.outside(shapes), high) + &dots;
+            vector.draw("Fm") + &if rest.is_empty() { String::new() } else { format!("{rest}f*\n") }
+        }
         None => format!("{}{dots}f*\n", path(shapes, high)),
     };
     let page = format!("/op0 gs\n/{SPOT} cs 1.000000 scn\n{page}");

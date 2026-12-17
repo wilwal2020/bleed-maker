@@ -127,7 +127,7 @@ impl Source {
             }
         };
         let logo = find_logo(&sheet).ok_or("There is nothing in this file to add bleed to")?;
-        let sheet = Sheet { marks: Vec::new(), under_marks: Vec::new(), ..sheet };
+        let sheet = Sheet { marks: Vec::new(), under_marks: Vec::new(), left_out_marks: Vec::new(), ..sheet };
         Ok(Self { pdf, keep_rgb, marks, preview: Arc::new(Preview::new(sheet)), logo, dpi, of_pictures })
     }
 

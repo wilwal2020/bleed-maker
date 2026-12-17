@@ -202,7 +202,7 @@ pub fn start(wake: impl Fn() + Clone + Send + 'static) -> Workers {
                     tell(Event::Before(file.clone(), before.clone(), bad));
                     let made = unless_it_breaks(|| {
                         if mask.is_none() {
-                            tell(Event::Mask(file.clone(), Arc::new(trace(before.preview.sheet()))));
+                            tell(Event::Mask(file.clone(), Arc::new(mask_of(before.preview.sheet()))));
                         }
                         Ok(Preview::new(with_bleed(&before, bleed, &fixes)))
                     });
@@ -363,6 +363,29 @@ fn cut_out(suspect: &Suspect, corner: [usize; 2], original: &Sheet, bleed: f32, 
     CutOut { corner, size, small, whole: whole.then(|| Arc::new(Preview::new(sheet))) }
 }
 
+/// The mask of a sheet: around everything on it, and the registration marks that are left
+/// out, as the print machine lines the mask up with the print by them.
+pub fn mask_of(sheet: &Sheet) -> Vec<Shape> {
+    if sheet.left_out_marks.is_empty() {
+        return trace(sheet);
+    }
+    let mut marked = vec![false; sheet.pixels.len()];
+    for &at in &sheet.left_out_marks {
+        marked[at] = true;
+    }
+    crate::trace::trace_values(sheet.width, sheet.height, |at| if marked[at] { 255 } else { sheet.pixels[at][4] })
+}
+
+/// What is kept of a sheet without the empty space around it. With a mask, that is as far
+/// as the marks that are left out, so that the mask has room for them.
+fn saved_area(sheet: &Sheet, output: Output) -> Option<[usize; 4]> {
+    let marks = sheet.left_out_marks.iter().filter(|_| output.mask).map(|&at| {
+        let (x, y) = (at % sheet.width, at / sheet.width);
+        [x, y, x + 1, y + 1]
+    });
+    visible_area(sheet).into_iter().chain(marks).reduce(crate::single::around_both)
+}
+
 fn with_bleed(before: &Original, bleed: f32, fixes: &[Fix]) -> Sheet {
     let mut sheet = before.preview.sheet().clone();
     lift_marks(&mut sheet);
@@ -402,8 +425,8 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
         after => after,
     };
     let sheet = after.as_ref().filter(|_| output.bleed).unwrap_or_else(|| &opened().preview).sheet();
-    let has_marks = !sheet.marks.is_empty();
-    let mask = output.mask.then(|| mask.unwrap_or_else(|| Arc::new(trace(opened().preview.sheet()))));
+    let has_marks = !sheet.marks.is_empty() || !sheet.left_out_marks.is_empty();
+    let mask = output.mask.then(|| mask.unwrap_or_else(|| Arc::new(mask_of(opened().preview.sheet()))));
     let size = (sheet.width, sheet.height);
     let line_up = if has_marks || !saving.line_up.only_marked { saving.line_up } else { LineUp::NOTHING };
     let mut parts = Parts {
@@ -432,7 +455,7 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
     let cropped;
     let mut corner = [0, 0];
     if output.trim
-        && let Some(area) = visible_area(sheet)
+        && let Some(area) = saved_area(sheet, output)
     {
         if output.bleed {
             cropped = cut_sheet(sheet, area);
@@ -1011,6 +1034,25 @@ mod tests {
         let new = try_save(Output { together: true, ..cut }, true);
         assert!(new.len() == 1 && size(&new[0]) == trimmed, "{:?}", size(&new[0]));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn left_out_marks_stay_in_the_mask() {
+        let mut sheet = Sheet::new(400, 300);
+        for y in 100..180 {
+            sheet.pixels[y * 400 + 150..][..100].fill([0, 250, 0, 0, 255]);
+        }
+        // A mark in the corner, taken off the artwork.
+        sheet.left_out_marks = (2..14).flat_map(|y| (2..14).map(move |x| y * 400 + x)).collect();
+        let mask = mask_of(&sheet);
+        assert_eq!(mask.len(), 2);
+        assert!(mask.iter().any(|shape| crate::vector::bounds(std::iter::once(shape)).is_some_and(|b| b[0] <= 2 && b[2] >= 13)));
+        // Without empty space, the mask still reaches the mark, and the artwork is as large.
+        let with_mask = Output { trim: true, ..Output::BOTH };
+        assert_eq!(saved_area(&sheet, with_mask), Some([2, 2, 250, 180]));
+        assert_eq!(saved_area(&sheet, Output { mask: false, ..with_mask }), Some([150, 100, 250, 180]));
+        sheet.left_out_marks.clear();
+        assert_eq!(mask_of(&sheet).len(), 1);
     }
 
     /// Takes this app's signature out of a file, without moving anything.

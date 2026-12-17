@@ -221,7 +221,7 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
             Ok((mut drawn, true)) => {
                 drawn.found_marks = !drawn.sheet.marks.is_empty();
                 if edits.no_marks {
-                    drawn.sheet.marks.clear();
+                    leave_out_marks(&mut drawn.sheet);
                 }
                 return Ok(drawn);
             }
@@ -235,9 +235,14 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
     }
     drawn.found_marks = !drawn.sheet.marks.is_empty();
     if edits.no_marks {
-        drawn.sheet.marks.clear();
+        leave_out_marks(&mut drawn.sheet);
     }
     Ok(drawn)
+}
+
+/// Takes the marks off, but remembers where they were for the mask.
+fn leave_out_marks(sheet: &mut Sheet) {
+    sheet.left_out_marks = std::mem::take(&mut sheet.marks).into_iter().map(|(at, _)| at).collect();
 }
 
 fn bad(e: lopdf::Error) -> String {
@@ -1507,6 +1512,27 @@ pub mod tests {
         // Yellow mixed with half magenta on the left, black on half magenta on the right.
         assert_eq!(at(25, 60), [0, 128, 255, 0, 255]);
         assert_eq!(at(75, 60), [0, 128, 0, 255, 255]);
+    }
+
+    #[test]
+    fn true_type_text_is_drawn() {
+        let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        let Ok(arial) = std::fs::read(format!(r"{windows}\Fonts\arial.ttf")) else { return };
+        let mut doc = Document::with_version("1.4");
+        let file = doc.add_object(Stream::new(Dictionary::new(), arial));
+        let about = doc.add_object(dictionary! { "Type" => "FontDescriptor", "FontName" => "ArialMT", "FontFile2" => file });
+        let widths = Object::Array((32..=126).map(|_| 600.into()).collect());
+        let font = dictionary! {
+            "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => "ArialMT", "Encoding" => "WinAnsiEncoding",
+            "FirstChar" => 32, "LastChar" => 126, "Widths" => widths, "FontDescriptor" => about,
+        };
+        page_with(dictionary! { "Font" => dictionary! { "A" => font } }, "BT /A 60 Tf 10 15 Td (HI) Tj ET", &mut doc);
+        let drawn = draw_page(&doc, None, false, 72.0, &Edits::default(), false).unwrap();
+        let at = |x: usize, y: usize| drawn.sheet.pixels[y * drawn.sheet.width + x][4];
+        // The left leg of the H, and the gap in the middle of it.
+        assert!(at(16, 45) > 200 && at(26, 45) == 0, "{} {}", at(16, 45), at(26, 45));
+        // The I comes after the width the file gives the H.
+        assert!(at(54, 45) > 200 && at(50, 45) == 0, "{} {}", at(54, 45), at(50, 45));
     }
 
     #[test]
