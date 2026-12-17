@@ -111,6 +111,56 @@ pub enum Picked {
     Background(PathBuf),
     /// Put them together in one new file.
     Merge(Vec<PathBuf>),
+    /// Put them right before this one in the list, or else at the end.
+    Reorder(Vec<PathBuf>, Option<PathBuf>),
+}
+
+/// Goes up by one for every change that Ctrl+Z can undo, to know which came last.
+pub fn undo_tick() -> u64 {
+    static TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Files that are dragged in a list, and the way of working that list belongs to.
+#[derive(Clone)]
+pub struct Dragged {
+    pub files: Vec<PathBuf>,
+    pub from: Mode,
+}
+
+fn dragged_id() -> egui::Id {
+    egui::Id::unique("files dragged in the list")
+}
+
+/// The files dragged in a list now, if any.
+pub fn dragged(ctx: &egui::Context) -> Option<Dragged> {
+    ctx.data(|d| d.get_temp(dragged_id()))
+}
+
+fn tabs_id() -> egui::Id {
+    egui::Id::unique("places of the tabs")
+}
+
+/// Where the tab of each way of working is, so that files can be dragged to it.
+pub fn note_tabs(ctx: &egui::Context, tabs: Vec<(Rect, Mode)>) {
+    ctx.data_mut(|d| d.insert_temp(tabs_id(), tabs));
+}
+
+/// The way of working whose tab is at this place.
+pub fn tab_at(ctx: &egui::Context, at: Pos2) -> Option<Mode> {
+    let tabs: Vec<(Rect, Mode)> = ctx.data(|d| d.get_temp(tabs_id())).unwrap_or_default();
+    tabs.into_iter().find(|(place, _)| place.expand(6.0).contains(at)).map(|(_, mode)| mode)
+}
+
+/// Puts these files right before another one, or at the end.
+pub fn reorder<T>(items: &mut Vec<T>, files: &[PathBuf], before: Option<&Path>, path: impl Fn(&T) -> &PathBuf) {
+    let (mut moved, mut rest): (Vec<T>, Vec<T>) = std::mem::take(items).into_iter().partition(|item| files.contains(path(item)));
+    moved.sort_by_key(|item| files.iter().position(|file| file == path(item)));
+    let at = before.and_then(|before| rest.iter().position(|item| path(item) == before)).unwrap_or(rest.len());
+    let tail = rest.split_off(at);
+    rest.extend(moved);
+    rest.extend(tail);
+    *items = rest;
 }
 
 /// How the list looks, and what can be done with it.
@@ -153,10 +203,17 @@ pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, r
         *marked = vec![chosen.to_owned()];
     }
     let (mut picked, mut clicked) = (None, None);
-    ScrollArea::vertical().max_height(options.height).auto_shrink([false, false]).show(ui, |ui| {
+    let mut places = Vec::new();
+    let area = ScrollArea::vertical().max_height(options.height).auto_shrink([false, false]).show(ui, |ui| {
         for (at, row) in rows.iter().enumerate() {
             let is_marked = marked.iter().any(|path| path == row.path);
             let response = draw_row(ui, row, is_marked, options.backdrop);
+            places.push(response.rect);
+            if response.drag_started() && !options.saving {
+                let files = if is_marked { marked.clone() } else { vec![row.path.to_owned()] };
+                let dragged = Dragged { files, from: options.mode };
+                ui.data_mut(|d| d.insert_temp(dragged_id(), dragged));
+            }
             let seen = egui::Id::unique("chosen file");
             if row.chosen && ui.data(|d| d.get_temp::<PathBuf>(seen)).as_deref() != Some(row.path) {
                 // One that was just added can be below the others, with more below it.
@@ -178,6 +235,9 @@ pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, r
             });
         }
     });
+    if let Some(moved) = dragged(ui.ctx()).filter(|dragged| dragged.from == options.mode) {
+        picked = drag_files(ui, &rows, &places, area.inner_rect, moved).or(picked);
+    }
     if let Some(at) = clicked {
         let path = rows[at].path.to_owned();
         let (more, up_to) = ui.input(|i| (i.modifiers.command, i.modifiers.shift));
@@ -200,6 +260,51 @@ pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, r
         }
     }
     picked
+}
+
+/// Files dragged in the list: a line where they would go, or the tab they would go to.
+fn drag_files(ui: &Ui, rows: &[Row], places: &[Rect], list: Rect, moved: Dragged) -> Option<Picked> {
+    let pointer = ui.input(|i| i.pointer.latest_pos())?;
+    let tab = tab_at(ui.ctx(), pointer).filter(|mode| *mode != moved.from);
+    // The row it would go before.
+    let before = places.iter().position(|place| pointer.y < place.center().y);
+    let let_go = ui.input(|i| !i.pointer.any_down());
+    if let_go {
+        ui.data_mut(|d| d.remove::<Dragged>(dragged_id()));
+        if let Some(mode) = tab {
+            return Some(Picked::Move(moved.files, mode));
+        }
+        if !list.contains(pointer) {
+            return None;
+        }
+        let before = before.map(|at| rows[at].path.to_owned());
+        // Dropped where it was.
+        let first = rows.iter().position(|row| moved.files.iter().any(|file| file == row.path));
+        let stays = moved.files.len() == 1 && first.is_some_and(|first| before.as_ref().is_some_and(|b| *b == rows[first].path || first + 1 < rows.len() && *b == rows[first + 1].path) || before.is_none() && first + 1 == rows.len());
+        return (!stays).then_some(Picked::Reorder(moved.files, before));
+    }
+    let look = look(ui);
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dragged files")));
+    if tab.is_none() && list.contains(pointer) {
+        let y = match before {
+            Some(at) => places[at].top(),
+            None => places.last().map_or(list.top(), |place| place.bottom()),
+        };
+        painter.hline(list.x_range(), y, Stroke::new(2.0, look.accent));
+    }
+    let count = moved.files.len();
+    let what = if count == 1 { file_name(&moved.files[0]) } else { format!("{count} files") };
+    let text = match tab {
+        Some(mode) => format!("Move {what} to {}", Mode::ALL.iter().find(|(m, _)| *m == mode).map_or("", |(_, name)| *name)),
+        None => what,
+    };
+    let galley = painter.layout_no_wrap(text, egui::FontId::proportional(13.0), look.ink);
+    let place = Rect::from_min_size(pointer + vec2(16.0, 10.0), galley.size() + vec2(16.0, 10.0));
+    painter.rect(place, 2.0, look.panel, Stroke::new(1.0, look.accent), egui::StrokeKind::Inside);
+    painter.galley(place.min + vec2(8.0, 5.0), galley, look.ink);
+    ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    ui.ctx().request_repaint();
+    None
 }
 
 /// What can be done with files in the list.
@@ -315,7 +420,7 @@ fn draw_row(ui: &mut Ui, item: &Row, marked: bool, backdrop: Backdrop) -> Respon
     } else if let Some(colour) = check {
         draw_check(ui, egui::pos2(place.right() - 16.0, row.inner), colour);
     }
-    let row = row.response.interact(Sense::click()).on_hover_text(item.path.display().to_string());
+    let row = row.response.interact(Sense::click_and_drag()).on_hover_text(item.path.display().to_string());
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, item.chosen || marked, file_name(item.path)));
     row
 }
@@ -408,6 +513,13 @@ pub struct Footer<'a> {
     pub saved: Option<&'a Path>,
     /// Whether the file on the screen can be saved by itself.
     pub this: bool,
+    /// Only the buttons that save are shown, and a line to show the rest again.
+    pub hidden: &'a mut bool,
+    /// Whether files with alignment marks have settings of their own, and whether the file
+    /// on the screen has them, so that it can be changed.
+    pub marks: Option<(&'a mut bool, bool)>,
+    /// Whether vector artwork stays vector, with the bleed below it as a picture.
+    pub keep_vector: Option<&'a mut bool>,
 }
 
 #[derive(Default)]
@@ -419,6 +531,8 @@ pub struct Pressed {
     pub changed: bool,
     /// What was saved before isn't all that is wanted now.
     pub again: bool,
+    /// The tick for the settings of files with alignment marks was changed.
+    pub marks: bool,
 }
 
 /// For the buttons that paste.
@@ -441,12 +555,18 @@ impl Footer<'_> {
     }
 
     pub fn height(&self) -> f32 {
+        let saved = f32::from(self.saved.is_some()) * (LINE + GAP);
+        if *self.hidden {
+            return 42.0 + GAP + HEAD + GAP + 6.0 + saved + 24.0;
+        }
         let ticks = 4.0
+            + f32::from(self.marks.is_some())
+            + f32::from(self.keep_vector.is_some())
             + f32::from(self.shows_original_apart())
             + f32::from(self.as_image.is_some())
             + 2.0 * f32::from(self.apart.is_some());
         let top = 2.0 * (HEAD + GAP) + CHIP + GAP + 6.0;
-        42.0 + GAP + top + ticks * (THIN + GAP) + f32::from(self.saved.is_some()) * (LINE + GAP) + 24.0
+        42.0 + GAP + top + ticks * (THIN + GAP) + saved + 24.0
     }
 
     pub fn show(mut self, ui: &mut Ui) -> Pressed {
@@ -472,11 +592,27 @@ impl Footer<'_> {
             let ready = !self.saving && self.output.any() && self.waiting > 0;
             let free = !self.saving;
             let (before, output) = (*self.output, &mut *self.output);
+            let hidden = *self.hidden;
             // Bottom up, so from the last line to the first. About saving, so below the button.
-            line(ui, THIN, &mut |ui| {
-                let about = "Takes files off the list once they are saved. One that couldn't be saved stays";
-                tick(ui, &mut output.close, "Close files when saved").on_hover_text(about);
-            });
+            if let Some((on, can)) = self.marks.as_mut().filter(|_| !hidden) {
+                let was = **on;
+                line(ui, THIN, &mut |ui| {
+                    let about = "Ticking it keeps the settings above for files with alignment marks, also the bleed width and \
+                                 whether the marks are removed. Other files keep their own settings. Untick it to use the same \
+                                 settings for every file again";
+                    ui.add_enabled_ui(*can, |ui| tick(ui, on, "Own settings for files with alignment marks"))
+                        .inner
+                        .on_hover_text(about)
+                        .on_disabled_hover_text("For when the file on the screen has alignment marks");
+                });
+                pressed.marks |= was != **on;
+            }
+            if !hidden {
+                line(ui, THIN, &mut |ui| {
+                    let about = "Takes files off the list once they are saved. One that couldn't be saved stays";
+                    tick(ui, &mut output.close, "Close files when saved").on_hover_text(about);
+                });
+            }
             line(ui, 42.0, &mut |ui| {
                 // With more files, the one on the screen can be saved by itself beside them.
                 let alone = self.waiting > 1 && !self.saving;
@@ -490,6 +626,45 @@ impl Footer<'_> {
                 }
             });
             ui.add_space(6.0);
+            if hidden {
+                if let Some(to) = self.saved {
+                    line(ui, LINE, &mut |ui| {
+                        if ui.add(Button::new("Show in folder").min_size(vec2(wide, LINE))).clicked() {
+                            show_in_folder(to);
+                        }
+                    });
+                }
+                let made: Vec<&str> = [(output.bleed, "Bleed"), (output.mask, "Mask"), (output.original, "Original")]
+                    .into_iter()
+                    .filter_map(|(on, name)| on.then_some(name))
+                    .collect();
+                let made = if made.is_empty() { "Nothing".to_owned() } else { made.join(", ") };
+                line(ui, HEAD, &mut |ui| {
+                    ui.label(RichText::new("Make").size(12.0).weak());
+                    ui.label(RichText::new(made.as_str()).size(12.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if show_or_hide(ui, "Show", "Shows what is made, and how").clicked() {
+                            *self.hidden = false;
+                            pressed.changed = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                look::divider(ui);
+                return;
+            }
+            if let Some(keep) = &mut self.keep_vector {
+                let was = **keep;
+                line(ui, THIN, &mut |ui| {
+                    let about = "PDFs stay as they are, sharp at any size, with the bleed below them as a picture. When \
+                                 the file has no pictures in it, the mask is the shapes themselves instead of a traced path. \
+                                 Not for files with parts changed here, or with red, green and blue or Lab colours, which \
+                                 would look different next to the bleed. Those are saved as pictures";
+                    ui.add_enabled_ui(free, |ui| tick(ui, keep, "Keep vector artwork as vector")).inner.on_hover_text(about);
+                });
+                pressed.changed |= was != **keep;
+                pressed.again |= was != **keep;
+            }
             if let Some(as_image) = &mut self.as_image {
                 let was = **as_image;
                 let on = free && output.bleed;
@@ -566,7 +741,15 @@ impl Footer<'_> {
                     }
                 });
             });
-            heading(ui, "Make");
+            line(ui, HEAD, &mut |ui| {
+                ui.label(RichText::new("Make").size(12.0).weak());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if show_or_hide(ui, "Hide", "Hides these settings, and keeps the buttons that save. Each way of working remembers it").clicked() {
+                        *self.hidden = true;
+                        pressed.changed = true;
+                    }
+                });
+            });
             pressed.changed |= before != *output;
             pressed.again |= output.bleed && !before.bleed
                 || output.mask && !before.mask
@@ -587,6 +770,13 @@ impl Footer<'_> {
         });
         pressed
     }
+}
+
+/// A small button without a frame, for showing or hiding the settings for saving.
+fn show_or_hide(ui: &mut Ui, text: &str, about: &str) -> Response {
+    ui.visuals_mut().widgets.inactive.fg_stroke.color = look(ui).soft;
+    let button = Button::new(RichText::new(text).size(12.0)).frame(false).min_size(vec2(0.0, HEAD));
+    ui.add(button).on_hover_text(about).on_hover_cursor(CursorIcon::PointingHand)
 }
 
 /// The buttons at the very top, for more files. Tells which one was pressed: the one to

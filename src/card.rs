@@ -281,8 +281,9 @@ impl App {
         if !self.settings.bad.shown || self.cutting {
             return;
         }
-        let (bleed, idle) = (self.wanted, self.opening.is_none());
+        let (bleed_of, idle) = (self.bleeds(), self.opening.is_none());
         let wants = |item: &Item, card: &Card, step: usize| {
+            let bleed = bleed_of(&item.path);
             let logo = card.logo();
             let side = Side::Bleed(item.shown_fix(logo));
             let back = item.looking_back.contains(&logo);
@@ -307,6 +308,7 @@ impl App {
         let Some((at, card, side, whole, step)) = next else { return };
         let item = &mut self.items[at];
         let Some(card) = item.cards.as_mut().and_then(|cards| cards.get_mut(card)) else { return };
+        let bleed = bleed_of(&item.path);
         if ![1, 2].contains(&step) {
             card.awaited = Some((bleed, side));
         }

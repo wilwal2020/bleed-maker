@@ -584,11 +584,11 @@ mod tests {
             page.waiting = Some(action);
             let input = RawInput { events: vec![event], focused: true, ..Default::default() };
             let mut closed = false;
-            let _ = ctx.run_ui(input, |ui| closed |= page.show(ui, settings, Path::new("cat.pdf"), None));
+            ctx.run_ui(input, |ui| closed |= page.show(ui, settings, Path::new("cat.pdf"), None)).textures_delta.clear();
             assert!(page.waiting.is_none() && !closed);
             // Let go of everything again.
             let input = RawInput { focused: false, events: vec![Event::WindowFocused(false)], ..Default::default() };
-            let _ = ctx.run_ui(input, |_| ());
+            ctx.run_ui(input, |_| ()).textures_delta.clear();
         };
         let key = |key| Event::Key {
             key,

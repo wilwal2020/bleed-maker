@@ -111,9 +111,45 @@ pub struct VectorMode {
     clearing: bool,
     view: View,
     clock: u64,
+    /// What was chosen for each image at the last look, and before each change, for Ctrl+Z.
+    known: std::collections::HashMap<PathBuf, Choices>,
+    history: Vec<(u64, PathBuf, Choices)>,
 }
 
 impl VectorMode {
+    /// Remembers what was chosen before, if it was changed since the last look.
+    pub fn note_changes(&mut self) {
+        for item in &self.items {
+            let Some(now) = &item.choices else { continue };
+            let known = self.known.entry(item.path.clone()).or_insert_with(|| now.clone());
+            if known != now {
+                let before = std::mem::replace(known, now.clone());
+                self.history.push((crate::parts::undo_tick(), item.path.clone(), before));
+            }
+        }
+        self.known.retain(|path, _| self.items.iter().any(|item| item.path == *path && item.choices.is_some()));
+        if self.history.len() > 200 {
+            self.history.drain(..50);
+        }
+    }
+
+    /// When the last change that can be undone was made.
+    pub fn last_change(&self) -> Option<u64> {
+        self.history.last().map(|(tick, ..)| *tick)
+    }
+
+    /// Goes back to what was chosen for an image before the last change.
+    pub fn undo(&mut self) {
+        while let Some((_, path, before)) = self.history.pop() {
+            let Some(item) = self.items.iter_mut().find(|item| item.path == path && item.choices.is_some()) else { continue };
+            item.choices = Some(before.clone());
+            self.known.insert(path.clone(), before);
+            if self.selected.as_ref() != Some(&path) {
+                self.select(path);
+            }
+            return;
+        }
+    }
     pub fn new(ctx: &egui::Context, bleed: f32, room: usize) -> Self {
         let wake = ctx.clone();
         let (commands, events) = vector_worker::start(move || wake.request_repaint());
@@ -134,6 +170,8 @@ impl VectorMode {
             clearing: false,
             view: WHOLE_SHEET,
             clock: 0,
+            known: Default::default(),
+            history: Vec::new(),
         }
     }
 
@@ -406,6 +444,9 @@ impl VectorMode {
             apart: None,
             saved: saved.as_deref(),
             this,
+            hidden: &mut settings.hide_saving[2],
+            marks: None,
+            keep_vector: None,
         };
         let room = (ui.available_height() - footer.height()).max(60.0);
         let (mut save_only, mut moved, mut background) = (None, None, false);
@@ -434,6 +475,7 @@ impl VectorMode {
             }
             Some(Picked::Send(paths, mode)) => self.send(&paths, mode),
             Some(Picked::Merge(_)) => {}
+            Some(Picked::Reorder(paths, before)) => crate::parts::reorder(&mut self.items, &paths, before.as_deref(), |item| &item.path),
             Some(Picked::Background(path)) => {
                 self.select(path);
                 background = true;
@@ -678,7 +720,7 @@ fn colour_row(ui: &mut Ui, swatch: &Swatch, all: &[Swatch], choices: &mut Choice
         let button = button.on_hover_text(format!("{words}\nClick to change"));
         let popup = egui::Popup::menu(&button).style(egui::style::StyleModifier::default());
         popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
-            ui.set_width(210.0);
+            ui.set_width(crate::picker::FIELD.x);
             change_colour(ui, swatch, all, choices);
         });
         let share = match swatch.share * 100.0 {
@@ -706,13 +748,40 @@ fn colour_row(ui: &mut Ui, swatch: &Swatch, all: &[Swatch], choices: &mut Choice
 
 fn change_colour(ui: &mut Ui, swatch: &Swatch, all: &[Swatch], choices: &mut Choices) {
     let mut ink = choices.inks.get(&swatch.main).copied().unwrap_or(swatch.ink);
-    // A colour square to pick from, and the usual ones.
+    // A colour square to pick from. Inks and screen colours don't turn into each other
+    // exactly, so the screen colour that was picked is remembered with its ink.
+    let id = ui.scope_id().with(("picked colour", swatch.main));
+    let picked: Option<([u8; 3], [u8; 4])> = ui.data(|data| data.get_temp(id));
+    let mut rgb = match picked {
+        Some((rgb, of)) if of == ink => rgb,
+        _ => {
+            let seen = on_screen(ink);
+            [seen.r(), seen.g(), seen.b()]
+        }
+    };
+    let before = rgb;
+    crate::picker::choose(ui, &mut rgb);
+    if rgb != before {
+        ink = from_screen(rgb);
+        ui.data_mut(|data| data.insert_temp(id, (rgb, ink)));
+    }
+    ui.add_space(4.0);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
-        let mut rgb = on_screen(ink);
-        let picker = egui::color_picker::color_edit_button_srgba(ui, &mut rgb, egui::color_picker::Alpha::Opaque);
-        if picker.on_hover_text("Pick a colour").changed() {
-            ink = from_screen([rgb.r(), rgb.g(), rgb.b()]);
+        ui.label(RichText::new("Hex").weak());
+        let hex_id = ui.scope_id().with(("hex", swatch.main));
+        let mut hex: String = ui.data(|data| data.get_temp(hex_id)).unwrap_or_else(|| crate::theme::to_hex(rgb));
+        let field = ui.add(egui::TextEdit::singleline(&mut hex).desired_width(70.0).font(egui::TextStyle::Monospace));
+        if field.changed()
+            && let Some(typed) = crate::theme::from_hex(&hex)
+        {
+            ink = from_screen(typed);
+            ui.data_mut(|data| data.insert_temp(id, (typed, ink)));
+        }
+        if field.has_focus() {
+            ui.data_mut(|data| data.insert_temp(hex_id, hex));
+        } else {
+            ui.data_mut(|data| data.remove::<String>(hex_id));
         }
         ui.add_space(6.0);
         for (name, preset) in [("White", [0, 0, 0, 0]), ("Black", [0, 0, 0, 255])] {
@@ -833,7 +902,7 @@ mod tests {
         let mut frame = |mode: &mut VectorMode, events| {
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
             let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| mode.preview(ui, &settings, &mut checkers));
+            ctx.run_ui(input, |ui| mode.preview(ui, &settings, &mut checkers)).textures_delta.clear();
         };
         let middle = Pos2::new(400.0, 320.0);
         let mut click = |mode: &mut VectorMode, from: Pos2, to: Pos2| {

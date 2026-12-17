@@ -77,7 +77,8 @@ pub fn colour_button_with(ui: &mut Ui, size: Vec2, colour: &mut [u8; 3], name: &
     button
 }
 
-fn choose(ui: &mut Ui, colour: &mut [u8; 3]) {
+/// A field and a strip to choose a colour in, right where it is.
+pub fn choose(ui: &mut Ui, colour: &mut [u8; 3]) {
     // Black and grey have no hue of their own, so the last one is remembered.
     let id = ui.scope_id().with("hsv");
     let before: Option<Hsv> = ui.data(|data| data.get_temp(id));

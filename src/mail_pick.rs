@@ -20,16 +20,70 @@ use crate::{
     image_file::{is_image, is_pdf},
     look::{self, bold, look},
     mail::{self, Mail, is_mail},
+    mail_background,
+    mail_sum::{self, Field, Suggestion, Summary, Wish},
     parts::primary,
     paste::keep_file,
-    settings::Backdrop,
+    settings::{Backdrop, Settings},
     worker::unless_it_breaks,
 };
 
 enum News {
     Read(PathBuf, Result<Mail, String>),
     /// Nothing if it can't be shown.
-    Picture(PathBuf, usize, Option<TextureHandle>),
+    Picture(PathBuf, usize, Option<Shown>),
+    Summary(PathBuf, Result<Summary, String>),
+}
+
+/// Where the files of a mail go.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    /// Where files are dropped now.
+    Here,
+    /// Single logo, in these sizes.
+    Single(Vec<Wish>),
+    /// Add bleed.
+    Bleed,
+}
+
+/// How far the summary of a mail is.
+enum Summing {
+    Off,
+    NoKey,
+    Waiting,
+    Done(Summary),
+    Failed(String),
+}
+
+/// A small picture of a part, and without its background if it has one.
+struct Shown {
+    plain: TextureHandle,
+    /// Without the background, the file it is kept in, and how it is taken away.
+    bare: Option<(TextureHandle, PathBuf)>,
+}
+
+impl Shown {
+    fn new(ctx: &egui::Context, file: &Path, look: mail_background::Look) -> Self {
+        let bare = look.bare.map(|bare| (bare.texture(ctx).clone(), file.to_owned()));
+        Self { plain: look.plain.texture(ctx).clone(), bare }
+    }
+
+    /// The picture as the file is now.
+    fn texture(&self) -> &TextureHandle {
+        match &self.bare {
+            Some((bare, file)) if mail_background::is_away(file) => bare,
+            _ => &self.plain,
+        }
+    }
+}
+
+/// What was decided about a mail.
+enum Done {
+    Cancel,
+    Bring(Target, Vec<usize>),
+    /// What a suggestion brings in, which leaves the mail open for the other suggestions.
+    Suggested(Target, Vec<usize>, usize),
+    Summarise,
 }
 
 /// A mail whose parts are being chosen.
@@ -38,9 +92,12 @@ struct Open {
     mail: Mail,
     chosen: Vec<bool>,
     /// A picture of each part, once it is there, and nothing in it if it can't be shown.
-    pictures: Vec<Option<Option<TextureHandle>>>,
+    pictures: Vec<Option<Option<Shown>>>,
     /// Whether the pictures are still wanted.
     wanted: Arc<AtomicBool>,
+    summing: Summing,
+    /// The suggestions that were followed.
+    followed: Vec<usize>,
 }
 
 impl Drop for Open {
@@ -62,12 +119,20 @@ pub struct MailPick {
     waiting: VecDeque<Open>,
     /// How many mails are being read.
     pub reading: usize,
+    /// Mails get a summary from Gemini.
+    pub summarise: bool,
+    /// Backgrounds are taken away as soon as they are found.
+    pub no_background: bool,
+    /// The tabs of the app, and whether each is the one that is open.
+    pub tabs: Vec<(&'static str, bool)>,
+    /// The tab that was clicked at the top of the mail.
+    pub go_to: Option<usize>,
 }
 
 impl MailPick {
     pub fn new(ctx: &egui::Context) -> Self {
         let (tell, news) = channel();
-        Self { tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), reading: 0 }
+        Self { tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), reading: 0, summarise: false, no_background: false, tabs: Vec::new(), go_to: None }
     }
 
     /// Reads the mail, and asks what to bring in once it is read.
@@ -106,6 +171,14 @@ impl MailPick {
                         *slot = Some(picture);
                     }
                 }
+                News::Summary(file, summary) => {
+                    if let Some(open) = self.waiting.iter_mut().find(|open| open.file == file) {
+                        open.summing = match summary {
+                            Ok(summary) => Summing::Done(summary),
+                            Err(why) => Summing::Failed(why),
+                        };
+                    }
+                }
             }
         }
         problems
@@ -120,42 +193,110 @@ impl MailPick {
         let parts: Vec<(usize, String, Vec<u8>)> =
             mail.parts.iter().enumerate().filter(|(at, _)| usable[*at]).map(|(at, part)| (at, part.name.clone(), part.bytes.clone())).collect();
         let pictures = mail.parts.iter().map(|part| (!can_be_used(&part.name)).then_some(None)).collect();
-        let (tell, ctx, keep_on, from) = (self.tell.clone(), self.ctx.clone(), wanted.clone(), file.clone());
+        let (tell, ctx, keep_on, from, no_background) = (self.tell.clone(), self.ctx.clone(), wanted.clone(), file.clone(), self.no_background);
         thread::spawn(move || {
             for (at, name, bytes) in parts {
                 if !keep_on.load(Ordering::Relaxed) {
                     return;
                 }
-                let picture = unless_it_breaks(|| picture_of(&ctx, &name, &bytes).ok_or(String::new())).ok();
+                let picture = unless_it_breaks(|| shown(&ctx, &name, &bytes, no_background).ok_or(String::new())).ok();
                 let _ = tell.send(News::Picture(from.clone(), at, picture));
                 ctx.request_repaint();
             }
         });
-        self.waiting.push_back(Open { file, mail, chosen, pictures, wanted });
+        let mut open = Open { file, mail, chosen, pictures, wanted, summing: Summing::Off, followed: Vec::new() };
+        if self.summarise {
+            self.summarise_mail(&mut open);
+        }
+        self.waiting.push_back(open);
     }
 
-    /// Asks what to bring in, and gives the files once that was decided.
-    pub fn show(&mut self, ui: &Ui, backdrop: Backdrop) -> Vec<PathBuf> {
+    /// Asks Gemini what the mail is about, if there is a key for it.
+    fn summarise_mail(&self, open: &mut Open) {
+        let Some(key) = crate::ai_key::saved() else {
+            open.summing = Summing::NoKey;
+            return;
+        };
+        open.summing = Summing::Waiting;
+        let files: Vec<String> = open.mail.parts.iter().filter(|part| can_be_used(&part.name)).map(|part| part.name.clone()).collect();
+        let mail = Mail { parts: Vec::new(), subject: open.mail.subject.clone(), from: open.mail.from.clone(), date: open.mail.date.clone(), text: open.mail.text.clone() };
+        let (tell, ctx, file, wanted) = (self.tell.clone(), self.ctx.clone(), open.file.clone(), open.wanted.clone());
+        thread::spawn(move || {
+            let stop = crate::ai_http::Stop::default();
+            let summary = unless_it_breaks(|| mail_sum::summarise(&mail, &files, &key, &stop));
+            if wanted.load(Ordering::Relaxed) {
+                let _ = tell.send(News::Summary(file, summary));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Asks what to bring in, and gives the files once that was decided, with where they go.
+    pub fn show(&mut self, ui: &Ui, backdrop: Backdrop, settings: &mut Settings) -> (Vec<PathBuf>, Target) {
+        let nothing = (Vec::new(), Target::Here);
+        self.summarise = settings.mail_summary;
+        self.no_background = settings.mail_no_background;
         let more = self.waiting.len().saturating_sub(1);
-        let Some(open) = self.waiting.front_mut() else { return Vec::new() };
+        let Some(open) = self.waiting.front_mut() else { return nothing };
         let room = ui.ctx().content_rect().size();
         let frame = Frame::new().fill(look(ui).panel).stroke(Stroke::new(1.0, look(ui).edge)).inner_margin(Margin::same(20));
         let shown = Modal::new(egui::Id::unique("mail")).frame(frame).show(ui.ctx(), |ui| {
             ui.set_width((room.x - 160.0).clamp(400.0, 780.0));
-            open.show(ui, room.y - 280.0, more, backdrop)
+            open.show(ui, room.y - 280.0, more, backdrop, settings, &self.tabs, &mut self.go_to)
         });
         let done = match shown.inner {
-            None if shown.should_close() => Some(false),
+            None if shown.should_close() => Some(Done::Cancel),
             done => done,
         };
-        let Some(bring) = done else { return Vec::new() };
-        let Some(open) = self.waiting.pop_front() else { return Vec::new() };
-        if !bring {
-            return Vec::new();
-        }
-        let chosen = open.mail.parts.iter().zip(&open.chosen).filter(|(_, chosen)| **chosen);
-        chosen.filter_map(|(part, _)| keep_file(&part.name, &part.bytes).ok()).collect()
+        let (target, parts) = match done {
+            None => return nothing,
+            Some(Done::Summarise) => {
+                if let Some(mut open) = self.waiting.pop_front() {
+                    self.summarise_mail(&mut open);
+                    self.waiting.push_front(open);
+                }
+                return nothing;
+            }
+            Some(Done::Cancel) => {
+                self.waiting.pop_front();
+                return nothing;
+            }
+            Some(Done::Bring(target, parts)) => (target, parts),
+            Some(Done::Suggested(target, parts, number)) => {
+                let Some(open) = self.waiting.front_mut() else { return nothing };
+                open.followed.push(number);
+                // Not brought in twice by Bring in.
+                for &at in &parts {
+                    open.chosen[at] = false;
+                }
+                let files = open.files(&parts);
+                // Closes once every suggestion was followed.
+                if let Summing::Done(summary) = &open.summing
+                    && open.followed.len() >= summary.suggestions(&open.names()).len()
+                {
+                    self.waiting.pop_front();
+                }
+                return (files, target);
+            }
+        };
+        let Some(open) = self.waiting.pop_front() else { return nothing };
+        (open.files(&parts), target)
     }
+}
+
+/// A small picture of a part, without its background if it has one and that is wanted.
+fn shown(ctx: &egui::Context, name: &str, bytes: &[u8], no_background: bool) -> Option<Shown> {
+    if !is_mail(Path::new(name))
+        && let Ok(file) = keep_file(name, bytes)
+        && let Some(look) = mail_background::look_at(&file)
+    {
+        if no_background && look.bare.is_some() {
+            mail_background::take(&file, true);
+        }
+        return Some(Shown::new(ctx, &file, look));
+    }
+    // A PDF of more pages shows its first one.
+    picture_of(ctx, name, bytes).map(|plain| Shown { plain, bare: None })
 }
 
 /// A small picture of a picture or the first page of a PDF.
@@ -183,11 +324,138 @@ fn picture_of(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<TextureHa
 }
 
 const PICTURE: Vec2 = vec2(146.0, 120.0);
-const TILE: Vec2 = vec2(162.0, 184.0);
+const TILE: Vec2 = vec2(162.0, 212.0);
 
 impl Open {
-    fn show(&mut self, ui: &mut Ui, high: f32, more: usize, backdrop: Backdrop) -> Option<bool> {
+    fn files(&self, parts: &[usize]) -> Vec<PathBuf> {
+        parts.iter().filter_map(|&at| self.mail.parts.get(at)).filter_map(|part| keep_file(&part.name, &part.bytes).ok()).collect()
+    }
+
+    /// The names of the files that can be brought in.
+    fn names(&self) -> Vec<String> {
+        self.mail.parts.iter().filter(|part| can_be_used(&part.name)).map(|part| part.name.clone()).collect()
+    }
+
+    /// The summary, the settings for it, and what could be done with the files.
+    fn summary(&mut self, ui: &mut Ui, settings: &mut Settings) -> Option<Done> {
         let mut done = None;
+        let look = look(ui);
+        let frame = Frame::new().fill(look.row).stroke(Stroke::new(1.0, look.line)).inner_margin(Margin::same(12)).corner_radius(2.0);
+        frame.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(bold("Summary", 15.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    // Stays open while ticks are changed, until a click outside it.
+                    let button = ui.button("What to show");
+                    let popup = egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    popup.show(|ui| {
+                        ui.label(RichText::new("Show in the summary").weak());
+                        for field in Field::ALL {
+                            let mut on = !settings.mail_leaves_out.contains(&field);
+                            if look::tick(ui, &mut on, field.name()).changed() {
+                                settings.mail_leaves_out.retain(|left_out| *left_out != field);
+                                if !on {
+                                    settings.mail_leaves_out.push(field);
+                                }
+                            }
+                        }
+                        ui.separator();
+                        look::tick(ui, &mut settings.mail_summary, "Summarise every mail")
+                            .on_hover_text("Gemini reads the text of each mail that is dropped here, and tells what was ordered");
+                    });
+                    if let Summing::Done(summary) = &self.summing {
+                        let wanted = |field| !settings.mail_leaves_out.contains(&field);
+                        if ui.button("Copy").on_hover_text("Copy the summary as text").clicked() {
+                            ui.ctx().copy_text(summary.text(wanted));
+                        }
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            match &self.summing {
+                Summing::Off => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Summaries are turned off.").weak());
+                        if ui.button("Summarise this mail").clicked() {
+                            done = Some(Done::Summarise);
+                        }
+                    });
+                }
+                Summing::NoKey => {
+                    ui.label(RichText::new("Add a Google API key in the AI tab, and Gemini tells what each mail orders.").weak());
+                }
+                Summing::Waiting => {
+                    ui.horizontal(|ui| {
+                        ui.add(Spinner::new().size(14.0));
+                        ui.label(RichText::new("Gemini is reading the mail…").weak());
+                    });
+                }
+                Summing::Failed(why) => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(why).color(look.streak));
+                        if ui.button("Try again").clicked() {
+                            done = Some(Done::Summarise);
+                        }
+                    });
+                }
+                Summing::Done(summary) => {
+                    let wanted = |field| !settings.mail_leaves_out.contains(&field);
+                    let lines = summary.lines(wanted);
+                    if lines.is_empty() {
+                        ui.label(RichText::new("Nothing about an order was found in the text.").weak());
+                    }
+                    egui::Grid::new(egui::Id::unique("mail summary")).num_columns(2).spacing(vec2(14.0, 4.0)).show(ui, |ui| {
+                        for (label, text) in lines {
+                            ui.label(RichText::new(label).weak());
+                            ui.add(egui::Label::new(text).wrap());
+                            ui.end_row();
+                        }
+                    });
+                    let suggestions = summary.suggestions(&self.names());
+                    if !suggestions.is_empty() {
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            for (number, suggestion) in suggestions.into_iter().enumerate() {
+                                let (target, about) = match &suggestion {
+                                    Suggestion::Single { sizes, .. } => (Target::Single(sizes.clone()), "Brings it in to Single logo, with these sizes"),
+                                    Suggestion::Bleed { .. } => (Target::Bleed, "Brings it in to Add bleed"),
+                                };
+                                let file = match &suggestion {
+                                    Suggestion::Single { file, .. } | Suggestion::Bleed { file } => file.clone(),
+                                };
+                                let parts: Vec<usize> = match &file {
+                                    Some(name) => self.mail.parts.iter().position(|part| part.name == *name).into_iter().collect(),
+                                    None => (0..self.chosen.len()).filter(|&at| self.chosen[at]).collect(),
+                                };
+                                let followed = self.followed.contains(&number);
+                                let text = if followed { format!("Brought in · {}", suggestion.text()) } else { format!("→  {}", suggestion.text()) };
+                                let button = ui.add_enabled(!followed && !parts.is_empty(), Button::new(text));
+                                if button.on_hover_text(about).on_disabled_hover_text("Brought in").clicked() {
+                                    done = Some(Done::Suggested(target, parts, number));
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+        });
+        done
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show(&mut self, ui: &mut Ui, high: f32, more: usize, backdrop: Backdrop, settings: &mut Settings, tabs: &[(&str, bool)], go_to: &mut Option<usize>) -> Option<Done> {
+        let mut done = None;
+        // Where Bring in puts the files, and it can be changed here.
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Bring in to").weak());
+            for (at, &(name, open)) in tabs.iter().enumerate() {
+                if ui.selectable_label(open, name).on_hover_text("Go to this tab").clicked() && !open {
+                    *go_to = Some(at);
+                }
+            }
+        });
+        ui.add_space(8.0);
         ui.label(bold("What do you want to bring in?", 19.0));
         let subject = if self.mail.subject.trim().is_empty() { "A mail".to_owned() } else { format!("“{}”", self.mail.subject.trim()) };
         let from = if self.mail.from.trim().is_empty() { String::new() } else { format!(" from {}", self.mail.from.trim()) };
@@ -198,6 +466,12 @@ impl Open {
         };
         ui.label(RichText::new(format!("{subject}{from}{others}")).weak());
         ui.add_space(10.0);
+        let before = ui.cursor().top();
+        if let Some(chosen) = self.summary(ui, settings) {
+            done = Some(chosen);
+        }
+        ui.add_space(10.0);
+        let high = high - (ui.cursor().top() - before);
         let usable: Vec<bool> = self.mail.parts.iter().map(|part| can_be_used(&part.name)).collect();
         ScrollArea::vertical().max_height(high.max(TILE.y)).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
@@ -225,16 +499,27 @@ impl Open {
             if ui.add_enabled(count > 0, Button::new("None")).clicked() {
                 self.chosen.iter_mut().for_each(|on| *on = false);
             }
+            ui.add_space(10.0);
+            let tick = look::tick(ui, &mut settings.mail_no_background, "Remove backgrounds");
+            if tick.on_hover_text("Takes away the background layer of each PDF that has one, as soon as the mail is opened. Pictures are left as they are").changed() {
+                for shown in self.pictures.iter().flatten().flatten() {
+                    if let Some((_, file)) = &shown.bare {
+                        mail_background::take(file, settings.mail_no_background);
+                    }
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let text = if count == 1 { "Bring in 1 file".into() } else { format!("Bring in {count} files") };
                 let add = ui.add_enabled(count > 0, primary(ui, &text).min_size(vec2(140.0, 36.0))).clicked();
                 let enter = count > 0 && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let cancel = ui.add(Button::new("Cancel").min_size(vec2(90.0, 36.0))).clicked();
-                done = match () {
-                    () if add || enter => Some(true),
-                    () if cancel => Some(false),
-                    () => None,
-                };
+                let close = if self.followed.is_empty() { "Cancel" } else { "Close" };
+                let cancel = ui.add(Button::new(close).min_size(vec2(90.0, 36.0))).clicked();
+                let chosen = || (0..self.chosen.len()).filter(|&at| self.chosen[at]).collect();
+                match () {
+                    () if add || enter => done = Some(Done::Bring(Target::Here, chosen())),
+                    () if cancel => done = Some(Done::Cancel),
+                    () => {}
+                }
             });
         });
         done
@@ -250,7 +535,7 @@ fn size_text(bytes: usize) -> String {
 }
 
 /// One part, to click. Tells whether it was.
-fn tile(ui: &mut Ui, part: &mail::Part, usable: bool, on: bool, picture: Option<&Option<TextureHandle>>, backdrop: Backdrop) -> bool {
+fn tile(ui: &mut Ui, part: &mail::Part, usable: bool, on: bool, picture: Option<&Option<Shown>>, backdrop: Backdrop) -> bool {
     let sense = if usable { Sense::click() } else { Sense::hover() };
     let (place, response) = ui.allocate_exact_size(TILE, sense);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, usable, on, &part.name));
@@ -264,7 +549,8 @@ fn tile(ui: &mut Ui, part: &mail::Part, usable: bool, on: bool, picture: Option<
     let room = Rect::from_min_size(place.min + vec2((TILE.x - PICTURE.x) / 2.0, 10.0), PICTURE);
     let small = egui::FontId::proportional(12.0);
     match picture {
-        Some(Some(texture)) => {
+        Some(Some(shown)) => {
+            let texture = shown.texture();
             let size = texture.size_vec2();
             let size = size * (room.width() / size.x).min(room.height() / size.y).min(1.0);
             let shown = Rect::from_center_size(room.center(), size);
@@ -291,6 +577,21 @@ fn tile(ui: &mut Ui, part: &mail::Part, usable: bool, on: bool, picture: Option<
     };
     let about_place = egui::pos2(place.center().x, place.bottom() - 44.0);
     ui.painter().text(about_place, egui::Align2::CENTER_CENTER, about, small, look.soft);
+    // Under the picture, for a file with a background.
+    if let Some(Some(Shown { bare: Some((_, file)), .. })) = picture {
+        let row = Rect::from_center_size(egui::pos2(place.center().x, room.bottom() + 16.0), vec2(TILE.x - 16.0, 24.0));
+        let gone = mail_background::is_away(file);
+        let (text, about) = match gone {
+            true => ("Bring background back", "Puts back what was behind the artwork"),
+            false => ("Remove background", "Takes away what is behind the artwork"),
+        };
+        let button = Button::new(RichText::new(text).size(12.0)).min_size(row.size());
+        // In a child, so that the next part isn't moved.
+        let mut child = ui.new_child(UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)));
+        if child.add(button).on_hover_text(about).clicked() {
+            mail_background::take(file, !gone);
+        }
+    }
     let name = Rect::from_min_max(egui::pos2(place.left() + 10.0, place.bottom() - 32.0), place.max - vec2(10.0, 4.0));
     let mut ui = ui.new_child(UiBuilder::new().max_rect(name).layout(Layout::left_to_right(Align::Center)));
     ui.set_clip_rect(name);

@@ -46,6 +46,18 @@ impl ColourPanel {
         let total: usize = found.all.iter().map(|(_, count)| count).sum::<usize>().max(1);
         let shown = if self.all { found.all.len() } else { found.all.len().min(TOP) };
         ui.label(RichText::new(format!("The {shown} most used of {}", found.all.len())).weak());
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let white = all_white(&found);
+            let is_white = recolour.len() == white.len() && white.iter().all(|change| recolour.contains(change));
+            let make = ui.add_enabled(!is_white, egui::Button::new("Make all white").small());
+            if make.on_hover_text("Turns every colour in this file white, for logos that should all be white").clicked() {
+                recolour = white;
+            }
+            if !recolour.is_empty() && ui.small_button("All as in the file").clicked() {
+                recolour.clear();
+            }
+        });
         ui.add_space(6.0);
         let on_screen = |ink: [u8; 4]| {
             let [r, g, b] = if found.rgb { std::array::from_fn(|i| 255.0 - f32::from(ink[i])) } else { screen(ink) };
@@ -130,7 +142,29 @@ impl ColourPanel {
     }
 }
 
+/// White, as ink: none of any ink, also in a file in RGB, whose numbers are kept turned around.
+const WHITE: [u8; 4] = [0, 0, 0, 0];
+
+/// The changes that turn every colour of the file white.
+fn all_white(found: &edit::Colours) -> Vec<([u8; 4], [u8; 4])> {
+    found.all.iter().map(|&(ink, _)| ink).filter(|&ink| ink != WHITE).map(|ink| (ink, WHITE)).collect()
+}
+
 fn swatch(ui: &mut Ui, colour: Color32) {
     let (place, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
     ui.painter().rect(place, 2.0, colour, Stroke::new(1.0, ui.visuals().weak_text_color()), StrokeKind::Inside);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn make_all_white_turns_every_colour_but_white_white() {
+        let found = edit::Colours { all: vec![([0, 0, 0, 255], 9), (WHITE, 4), ([0, 100, 100, 0], 2)], rgb: false };
+        assert_eq!(all_white(&found), vec![([0, 0, 0, 255], WHITE), ([0, 100, 100, 0], WHITE)]);
+        for (from, to) in all_white(&found) {
+            assert_eq!(edit::recoloured(&all_white(&found), from.map(f32::from)), Some(to.map(f32::from)));
+        }
+    }
 }

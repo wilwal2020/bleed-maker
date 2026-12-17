@@ -30,6 +30,84 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.14.0",
+        hero: "Doctor Strange",
+        date: "16 December 2026",
+        changes: &[
+            change(
+                "A summary of each mail",
+                "When a mail is dropped on the window, Gemini reads its text and tells in a few seconds what was ordered: the customer, how \
+                 many, the size, the print, delivery, marking and other notes. Choose under What to show which of them you \
+                 want, and Copy puts the summary on the clipboard.\n\n\
+                 Bleed Maker also suggests what to do with the files. A logo with a size goes to Single logo in that size, \
+                 or in two sizes when two are asked for, and a sheet that is ready goes to Add bleed. The mail stays open \
+                 until every suggestion was used, so each file can go its own way. It uses the same Google API key as the \
+                 AI tab, and can be turned off under What to show.",
+            ),
+            change(
+                "Backgrounds go before the files come in",
+                "With Remove backgrounds ticked in the mail window, the background layer of each PDF in a mail is taken \
+                 away at once, and the small pictures show them without it. Pictures are left as they are. Under each such file, Bring background back puts \
+                 it back, or Remove background takes it away when the tick is off.\n\n\
+                 The tabs are at the top of the mail window too, to choose where Bring in puts the files.",
+            ),
+            change(
+                "Own settings for files with alignment marks",
+                "Tick Own settings for files with alignment marks, below Save in Add bleed. The settings as they are now \
+                 are kept for every file with alignment marks, also the bleed, while other files keep the other settings. \
+                 The tick is greyed out when the file you are on has no marks.",
+            ),
+            change(
+                "Vector artwork stays vector",
+                "Tick Keep vector artwork as vector, and a PDF made of shapes is saved as it is, sharp at any size, with \
+                 the bleed below it as a picture. When there are no pictures in it, the mask is the shapes themselves, \
+                 not a traced path. Files with parts changed here, or with red, green and blue or Lab colours, are still \
+                 saved as pictures.",
+            ),
+            change(
+                "Join logos into one group",
+                "With Each logo in a movable group ticked, a box shows each group. Click one, then Shift and click another \
+                 to join them. Shift and a click on a joined group splits it again.",
+            ),
+            change(
+                "Drag files in the list",
+                "Drag a file up or down to move it in the list, or onto another tab to move it there. Let go, and that tab \
+                 is shown.",
+            ),
+            change(
+                "Every size of a single logo has the same bleed",
+                "The bleed of the smaller sizes is now made like that of the largest, so it looks the same on all of them.",
+            ),
+            change(
+                "Ctrl+Z undoes more",
+                "Also changes to settings, removed files, background and other changes to a file, joined groups, and sizes \
+                 and colours in Single logo and Image to vector. Ctrl+Z undoes the latest change, wherever it was made.",
+            ),
+            change(
+                "A colour square in Image to vector",
+                "Click a colour, and choose the new one in a colour square, or type its hex code, instead of typing CMYK \
+                 numbers.",
+            ),
+            change(
+                "Make all white",
+                "A button at the top of Colours turns every colour in the file white, for a file with many logos that \
+                 should all be white. All as in the file brings the colours back, and so does Ctrl+Z.",
+            ),
+            change(
+                "Hide the save settings",
+                "Click Hide on the Make line, and only Save and Show in folder are left. Each tab remembers it.",
+            ),
+            change(
+                "Last size left keeps original size",
+                "A setting at the top of Sizes in Single logo. When all sizes but one are removed, that one becomes the size \
+                 in the file.",
+            ),
+            plain("The background tool keeps the selection, so only what is selected loses its background"),
+            plain("Unticking Keep original size brings back the size it had before"),
+            plain("The close-ups in Bad bleeds no longer cover the logo"),
+        ],
+    },
+    Release {
         version: "1.13.2",
         hero: "Bouncing Boy",
         date: "16 December 2026",

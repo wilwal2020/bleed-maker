@@ -19,6 +19,8 @@ mod changelog;
 mod func;
 mod mail;
 mod mail_pick;
+mod mail_background;
+mod mail_sum;
 mod update;
 mod merge;
 mod heic;
@@ -30,6 +32,7 @@ mod image_file;
 mod incoming;
 mod inset;
 mod judge;
+mod keep;
 mod logos;
 mod look;
 mod marks;
@@ -197,6 +200,9 @@ struct Item {
     batch: u64,
     /// When it was last looked at.
     used: u64,
+    /// Where each logo is on the sheet with bleed, for the groups they are saved in: for
+    /// which picture, and the places once they are found.
+    pieces: Option<(usize, Arc<std::sync::Mutex<Option<Vec<[usize; 4]>>>>)>,
 }
 
 /// The settings that were found for a logo, and what it had before.
@@ -425,7 +431,9 @@ struct App {
     /// The list of files was made wider or narrower, and that isn't kept yet.
     files_moved: bool,
     /// What the fixes of each file were, for Ctrl+Z: the latest last.
-    history: Vec<(PathBuf, Vec<Fix>)>,
+    history: Vec<(u64, Step)>,
+    /// The settings and bleed as they were at the last look, to notice a change.
+    known_settings: Option<(Box<Settings>, f32)>,
     /// The fixes as they were at the last look, to notice a change.
     known_fixes: std::collections::BTreeMap<PathBuf, Vec<Fix>>,
     events: Receiver<Event>,
@@ -472,6 +480,10 @@ struct App {
     bleed: f32,
     /// The bleed to show. Follows `bleed` once it isn't being dragged.
     wanted: f32,
+    /// The bleed for files with alignment marks while it is dragged.
+    marked_bleed: Option<f32>,
+    /// The group of logos that was clicked last, by a place in it, and its file.
+    group_pick: Option<(PathBuf, [usize; 2])>,
     /// The file being opened right now.
     opening: Option<PathBuf>,
     /// How many files fit in memory.
@@ -533,6 +545,31 @@ enum Shown {
     Mask,
 }
 
+/// A change that Ctrl+Z can take back, with what was there before it.
+enum Step {
+    Fixes(PathBuf, Vec<Fix>),
+    /// The settings, and the bleed.
+    Settings(Box<Settings>, f32),
+    /// Files that were taken off the list, with where they were.
+    Removed(Vec<(usize, Item)>),
+    /// What was changed in a file with its buttons.
+    Edits(PathBuf, edit::Edits),
+    /// Which logos of a file are saved in one group.
+    Joins(PathBuf, Vec<Vec<[usize; 2]>>),
+}
+
+/// Those settings that are chosen while working: these, with what is about the window
+/// and what was seen taken from `now`.
+fn undoable(settings: &Settings, now: &Settings) -> Settings {
+    Settings {
+        window: now.window,
+        files_width: now.files_width,
+        seen_version: now.seen_version.clone(),
+        bad: settings::BadBar { width: now.bad.width, ..settings.bad },
+        ..settings.clone()
+    }
+}
+
 /// The parts of the program.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Mode {
@@ -566,6 +603,7 @@ impl App {
             batch: 0,
             files_moved: false,
             history: Vec::new(),
+            known_settings: None,
             known_fixes: std::collections::BTreeMap::new(),
             events,
             items: Vec::new(),
@@ -597,6 +635,8 @@ impl App {
             notches: 0.0,
             bleed: DEFAULT_BLEED,
             wanted: DEFAULT_BLEED,
+            marked_bleed: None,
+            group_pick: None,
             opening: None,
             room: files_that_fit(),
             shown: Shown::Bleed,
@@ -710,6 +750,14 @@ impl App {
                 .inner
             })
             .inner;
+        if clicked || marks_clicked {
+            self.history.push((parts::undo_tick(), Step::Edits(file.clone(), edit::of(&file))));
+        }
+        if marks_clicked && let Some(own) = &mut self.settings.saving.marked {
+            // It belongs to the settings of every file with alignment marks.
+            own.no_marks = !no_marks;
+            self.keep_settings();
+        }
         if (clicked && edit::take_background(&file, away)) || (marks_clicked && edit::take_marks(&file, !no_marks)) {
             self.reopen_everywhere(ui.ctx(), &file);
         }
@@ -947,6 +995,8 @@ impl App {
 
     /// Adds what was looked into, and passes on what the other modes have to say.
     fn take_pages(&mut self) {
+        // Also for a mail that is opened before the mail window was first shown.
+        (self.mails.summarise, self.mails.no_background) = (self.settings.mail_summary, self.settings.mail_no_background);
         for why in self.mails.take() {
             self.message = Some((why, Instant::now()));
         }
@@ -1080,6 +1130,7 @@ impl App {
                 loaded: false,
                 batch: self.batch,
                 used: 0,
+                pieces: None,
             });
             // Their logos with bad bleed come at the top.
             (self.move_to, self.anchor) = (Some(0.0), None);
@@ -1130,6 +1181,44 @@ impl App {
         self.items.iter().find(|item| Some(&item.path) == self.selected.as_ref())
     }
 
+    /// The bleed in millimetres for a file: its own if it has alignment marks and those
+    /// have settings of their own.
+    fn bleed_of(&self, file: &Path) -> f32 {
+        self.bleeds()(file)
+    }
+
+    /// The same, without holding on to the app.
+    fn bleeds(&self) -> impl Fn(&Path) -> f32 + Copy + 'static {
+        let (wanted, marked) = (self.wanted, self.settings.saving.marked.map(|own| own.bleed));
+        move |file: &Path| match marked {
+            Some(bleed) if edit::has_marks(file) => bleed,
+            _ => wanted,
+        }
+    }
+
+    /// Whether the file on the screen gets the settings for files with alignment marks.
+    fn marked_here(&self) -> bool {
+        self.selected.as_deref().is_some_and(edit::has_marks)
+    }
+
+    /// Files with alignment marks that were already saved are saved again.
+    fn save_marked_again(&mut self) {
+        for item in self.items.iter_mut().filter(|item| edit::has_marks(&item.path)) {
+            item.status.save_again();
+        }
+    }
+
+    /// Gives files with alignment marks the marks that the settings for them want.
+    fn follow_marked(&mut self, ctx: &egui::Context) {
+        let Some(own) = self.settings.saving.marked else { return };
+        let wrong = self.items.iter().find(|item| edit::has_marks(&item.path) && edit::of(&item.path).no_marks != own.no_marks);
+        if let Some(file) = wrong.map(|item| item.path.clone())
+            && edit::take_marks(&file, own.no_marks)
+        {
+            self.reopen_everywhere(ctx, &file);
+        }
+    }
+
     /// Opens the file on screen first, then the others, so that they are ready
     /// when they are clicked.
     /// The file to get ready next: of those added last, the first one after the file on the
@@ -1145,15 +1234,15 @@ impl App {
         if self.opening.is_some() || self.saving {
             return;
         }
-        let wanted = self.wanted;
+        let bleed_of = self.bleeds();
         let mut open = self.items.iter().filter(|i| i.before.is_some()).count();
         // Asking Windows takes a moment, so only if there is something to open.
-        let wants_room = self.items.iter().any(|i| i.before.is_none() && i.needs_work(wanted));
+        let wants_room = self.items.iter().any(|i| i.before.is_none() && i.needs_work(bleed_of(&i.path)));
         let room = if cfg!(test) || !wants_room { self.room } else { self.room.min(room_now(open)) };
         let on_screen =
-            self.items.iter().position(|i| Some(&i.path) == self.selected.as_ref() && i.needs_work(wanted));
+            self.items.iter().position(|i| Some(&i.path) == self.selected.as_ref() && i.needs_work(bleed_of(&i.path)));
         let next = on_screen.or_else(|| {
-            let can = |i: &Item| i.needs_work(wanted) && (i.before.is_some() || open < room);
+            let can = |i: &Item| i.needs_work(bleed_of(&i.path)) && (i.before.is_some() || open < room);
             self.next_in_line(can)
         });
         let Some(next) = next else { return self.look_at_next() };
@@ -1166,6 +1255,7 @@ impl App {
             open -= 1;
         }
         let item = &mut self.items[next];
+        let wanted = bleed_of(&item.path);
         if item.before.is_none() {
             item.stamp = stamp(&item.path);
             self.patches.retain(|(file, ..)| *file != item.path);
@@ -1271,7 +1361,7 @@ impl App {
                         card.answers.push((logo, bleed, fix));
                     }
                     let wants_it = |(path, all): &(PathBuf, Vec<Fix>)| *path == file && all[0].logo == logo;
-                    if bleed == self.wanted && self.fixing.as_ref().is_some_and(wants_it) {
+                    if bleed == self.bleed_of(&file) && self.fixing.as_ref().is_some_and(wants_it) {
                         self.use_auto_fix(fix);
                     }
                 }
@@ -1324,6 +1414,7 @@ impl App {
         if self.fixing.is_some() || self.saving {
             return;
         }
+        let bleed = self.bleed_of(&self.items[at].path);
         let item = &mut self.items[at];
         if fix_for(&item.fixes, logos[0]).solid.is_some() {
             self.message = Some((SOLID_IS_ON.into(), Instant::now()));
@@ -1343,7 +1434,7 @@ impl App {
         self.fixing = Some((item.path.clone(), now));
         // It may have been found already.
         let card = item.cards.iter().flatten().find(|card| card.has(logos[0]));
-        let known = card.and_then(|card| card.answer(logos[0], self.wanted));
+        let known = card.and_then(|card| card.answer(logos[0], bleed));
         if let Some(fix) = known {
             self.use_auto_fix(fix);
         }
@@ -1366,7 +1457,7 @@ impl App {
             let _ = self.finds.send(ForLogo::Outline { file, logo, from });
             return;
         }
-        let wanted = self.wanted;
+        let bleed_of = self.bleeds();
         let next = match &self.fixing {
             Some((file, all)) => {
                 let Some(item) = self.items.iter().find(|item| item.path == *file) else {
@@ -1381,7 +1472,7 @@ impl App {
             None if !self.settings.bad.shown && self.settings.bad.auto != AutoFix::All => None,
             None => {
                 let cards = self.in_order().map(|(item, card)| (item, card.logo(), card));
-                cards.filter(|(_, logo, card)| card.answer(*logo, wanted).is_none()).map(|(item, logo, _)| (item, logo)).next()
+                cards.filter(|(item, logo, card)| card.answer(*logo, bleed_of(&item.path)).is_none()).map(|(item, logo, _)| (item, logo)).next()
             }
         };
         let Some((item, logo)) = next else { return };
@@ -1391,7 +1482,7 @@ impl App {
         };
         let file = item.path.clone();
         self.finding = Some((file.clone(), logo));
-        let _ = self.finds.send(ForLogo::AutoFix { file, bleed: wanted, logo, from });
+        let _ = self.finds.send(ForLogo::AutoFix { bleed: bleed_of(&file), file, logo, from });
     }
 
     /// With Fix all, uses the settings that were found for logos nobody changed yet.
@@ -1399,9 +1490,10 @@ impl App {
         if self.settings.bad.auto != AutoFix::All || self.saving {
             return;
         }
-        let wanted = self.wanted;
+        let bleed_of = self.bleeds();
         let mut changed = false;
         for item in &mut self.items {
+            let wanted = bleed_of(&item.path);
             let Some(cards) = &item.cards else { continue };
             let ready: Vec<(Vec<usize>, Option<Fix>)> = cards
                 .iter()
@@ -1467,11 +1559,14 @@ impl App {
     }
 
     fn save(&mut self, which: impl Fn(&Item) -> bool) {
-        let bleed = self.wanted;
+        let (bleed_of, saving) = (self.bleeds(), self.settings.saving.for_mode(0));
         let mut files = Vec::new();
         for item in self.items.iter_mut().filter(|item| which(item)) {
             item.check_file();
+            let bleed = bleed_of(&item.path);
+            let own = saving.marked.filter(|_| edit::has_marks(&item.path)).map(|own| (bleed, Box::new(own.used_in(&saving))));
             files.push(ToSave {
+                own,
                 file: item.path.clone(),
                 fixes: item.fixes.clone(),
                 before: item.original(),
@@ -1484,7 +1579,7 @@ impl App {
             });
         }
         self.saving = true;
-        let _ = self.commands.send(Command::Save { files, bleed, saving: self.settings.saving.for_mode(0) });
+        let _ = self.commands.send(Command::Save { files, bleed: self.wanted, saving });
     }
 
     /// Remembers how the logos were fixed before a change, and Ctrl+Z goes back to that.
@@ -1496,11 +1591,24 @@ impl App {
                 let known = self.known_fixes.entry(item.path.clone()).or_insert_with(|| item.fixes.clone());
                 if *known != item.fixes {
                     let before = std::mem::replace(known, item.fixes.clone());
-                    self.history.push((item.path.clone(), before));
+                    self.history.push((parts::undo_tick(), Step::Fixes(item.path.clone(), before)));
                 }
             }
             self.known_fixes.retain(|path, _| self.items.iter().any(|item| item.path == *path));
+            // What was chosen for saving and elsewhere, once nothing is being typed.
+            if ui.ctx().memory(|m| m.focused().is_none()) {
+                let now = (Box::new(undoable(&self.settings, &self.settings)), self.wanted);
+                match &self.known_settings {
+                    Some(known) if *known != now => {
+                        let before = self.known_settings.replace(now).expect("there is one");
+                        self.history.push((parts::undo_tick(), Step::Settings(before.0, before.1)));
+                    }
+                    Some(_) => {}
+                    None => self.known_settings = Some(now),
+                }
+            }
             self.single.note_changes();
+            self.vectors.note_changes();
             if self.history.len() > 200 {
                 self.history.drain(..50);
             }
@@ -1509,25 +1617,110 @@ impl App {
         if editing || !ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
             return;
         }
-        match self.mode {
-            Mode::Bleed => {
-                while let Some((path, fixes)) = self.history.pop() {
-                    if let Some(item) = self.items.iter_mut().find(|item| item.path == path)
-                        && item.fixes != fixes
-                    {
-                        item.fixes = fixes.clone();
-                        self.known_fixes.insert(path.clone(), fixes);
-                        if self.selected.as_ref() != Some(&path) {
-                            self.select(path);
-                        }
-                        break;
-                    }
-                }
+        // The latest change: of the way of working on the screen, or of what is the same for all.
+        let mine = |step: &Step| matches!(step, Step::Settings(..)) || self.mode == Mode::Bleed;
+        let last = self.history.iter().rposition(|(_, step)| mine(step));
+        let own = match self.mode {
+            Mode::Single => self.single.last_change(),
+            Mode::Vector => self.vectors.last_change(),
+            Mode::Bleed | Mode::Ai => None,
+        };
+        let here = last.map(|at| self.history[at].0);
+        match (own, here) {
+            (Some(own), here) if here.is_none_or(|here| own > here) => match self.mode {
+                Mode::Single => self.single.undo(),
+                _ => self.vectors.undo(),
+            },
+            (_, Some(_)) => {
+                let (_, step) = self.history.remove(last.expect("there is one"));
+                self.undo_step(ui.ctx(), step);
             }
-            Mode::Single => self.single.undo(),
-            Mode::Vector | Mode::Ai => {}
+            _ => {}
         }
         ui.ctx().request_repaint();
+    }
+
+    /// Goes back to how it was before this.
+    fn undo_step(&mut self, ctx: &egui::Context, step: Step) {
+        match step {
+            Step::Fixes(path, fixes) => {
+                if let Some(item) = self.items.iter_mut().find(|item| item.path == path)
+                    && item.fixes != fixes
+                {
+                    item.fixes = fixes.clone();
+                    self.known_fixes.insert(path.clone(), fixes);
+                    if self.selected.as_ref() != Some(&path) {
+                        self.select(path);
+                    }
+                } else {
+                    // Nothing changes for this one, so the one before it.
+                    self.undo_further(ctx);
+                }
+            }
+            Step::Settings(settings, bleed) => {
+                let before = self.settings.saving.clone();
+                self.settings = undoable(&settings, &self.settings);
+                self.known_settings = Some((Box::new(undoable(&self.settings, &self.settings)), bleed));
+                if (bleed - self.wanted).abs() > 0.001 {
+                    (self.bleed, self.wanted) = (bleed, bleed);
+                }
+                if before != self.settings.saving {
+                    self.save_again();
+                }
+                theme::wear(ctx, self.settings.theme, &self.settings.own_themes);
+                self.keep_settings();
+            }
+            Step::Removed(removed) => {
+                for (at, item) in removed {
+                    let at = at.min(self.items.len());
+                    self.known_fixes.insert(item.path.clone(), item.fixes.clone());
+                    self.items.insert(at, item);
+                }
+                if let Some(path) = self.items.first().filter(|_| self.selected.is_none()).map(|item| item.path.clone()) {
+                    self.select(path);
+                }
+            }
+            Step::Edits(path, edits) => {
+                if edit::set(&path, edits) {
+                    self.reopen_everywhere(ctx, &path);
+                }
+            }
+            Step::Joins(path, joins) => worker::set_joins(&path, joins),
+        }
+    }
+
+    /// Undoes the step before, of this way of working.
+    fn undo_further(&mut self, ctx: &egui::Context) {
+        let mine = |step: &Step| matches!(step, Step::Settings(..)) || self.mode == Mode::Bleed;
+        if let Some(at) = self.history.iter().rposition(|(_, step)| mine(step)) {
+            let (_, step) = self.history.remove(at);
+            self.undo_step(ctx, step);
+        }
+    }
+
+    /// Takes files off the list in a way that Ctrl+Z can bring them back.
+    fn remove_files(&mut self, which: impl Fn(&Item) -> bool) {
+        let mut removed = Vec::new();
+        let mut at = 0;
+        let mut kept = Vec::new();
+        for mut item in std::mem::take(&mut self.items) {
+            if which(&item) {
+                item.close();
+                item.progress = None;
+                removed.push((at, item));
+            } else {
+                kept.push(item);
+            }
+            at += 1;
+        }
+        self.items = kept;
+        if !removed.is_empty() {
+            self.history.push((parts::undo_tick(), Step::Removed(removed)));
+        }
+        if self.current().is_none() {
+            (self.selected, self.logo) = (None, None);
+            self.add(Vec::new());
+        }
     }
 
     fn keep_settings(&mut self) {
@@ -1675,11 +1868,22 @@ impl App {
 
             let left = &mut ui.new_child(part(Layout::left_to_right(Align::Center)));
             left.spacing_mut().item_spacing.x = 20.0;
+            let mut places = Vec::new();
+            let dragged = parts::dragged(left.ctx());
             for (mode, name) in Mode::ALL {
-                if tab(left, name, self.mode == mode).clicked() {
+                let response = tab(left, name, self.mode == mode);
+                if response.clicked() {
                     self.go_to(mode);
                 }
+                // Files dragged from a list can be let go here.
+                if dragged.as_ref().is_some_and(|dragged| dragged.from != mode)
+                    && left.input(|i| i.pointer.latest_pos()).is_some_and(|at| response.rect.expand(6.0).contains(at))
+                {
+                    left.painter().rect_stroke(response.rect.expand(5.0), 2.0, Stroke::new(2.0, look(left).accent), egui::StrokeKind::Outside);
+                }
+                places.push((response.rect, mode));
             }
+            parts::note_tabs(left.ctx(), places);
 
             let right = &mut ui.new_child(part(Layout::right_to_left(Align::Center)));
             let saving = self.saving || self.single.saving || self.vectors.saving;
@@ -1785,19 +1989,40 @@ impl App {
         if paste {
             self.paste();
         }
-        let field = bleed_field(ui, &mut self.bleed, !self.saving);
-        if (self.bleed - self.wanted).abs() > 0.04 && !field.dragged() {
-            // Files already saved were made with the old width.
-            self.wanted = self.bleed;
-            if self.settings.saving.bleed.bleed {
-                self.save_again();
+        let marked_here = self.marked_here();
+        let own = self.settings.saving.marked.filter(|_| marked_here);
+        if let Some(own) = own {
+            let mut bleed = self.marked_bleed.unwrap_or(own.bleed);
+            let field = bleed_field(ui, &mut bleed, !self.saving);
+            self.marked_bleed = field.dragged().then_some(bleed);
+            if (bleed - own.bleed).abs() > 0.04 && !field.dragged() {
+                if let Some(own) = &mut self.settings.saving.marked {
+                    own.bleed = bleed;
+                }
+                self.keep_settings();
+                if own.output.bleed {
+                    self.save_marked_again();
+                }
+            }
+            ui.label(RichText::new("The bleed for files with alignment marks").size(12.0).color(look(ui).accent));
+        } else {
+            let field = bleed_field(ui, &mut self.bleed, !self.saving);
+            if (self.bleed - self.wanted).abs() > 0.04 && !field.dragged() {
+                // Files already saved were made with the old width.
+                self.wanted = self.bleed;
+                if self.settings.saving.bleed.bleed {
+                    self.save_again();
+                }
             }
         }
         ui.add_space(8.0);
         look::divider(ui);
         match list_header(ui, self.items.iter().map(|item| &item.status), &mut self.clearing, self.saving) {
-            Some(Clearing::All) => self.clear(),
-            Some(Clearing::Saved) => self.take_off(|item| matches!(item.status, Status::Saved(_))),
+            Some(Clearing::All) => {
+                self.remove_files(|_| true);
+                self.clear();
+            }
+            Some(Clearing::Saved) => self.remove_files(|item| matches!(item.status, Status::Saved(_))),
             None => {}
         }
 
@@ -1807,14 +2032,25 @@ impl App {
         });
         let saved = saved.or_else(|| self.closed.clone());
         let this = self.current().is_some_and(|item| item.status.can_save());
+        let mut own_on = self.settings.saving.marked.is_some();
+        let wanted = self.wanted;
+        let no_marks = self.selected.as_deref().is_some_and(|file| edit::of(file).no_marks);
+        let saving = &mut self.settings.saving;
+        let (output, apart, apart_files, keep_vector) = match saving.marked.as_mut().filter(|_| marked_here) {
+            Some(own) => (&mut own.output, &mut own.apart, &mut own.apart_files, &mut own.keep_vector),
+            None => (&mut saving.bleed, &mut saving.apart, &mut saving.apart_files, &mut saving.keep_vector),
+        };
         let footer = Footer {
             saving: self.saving,
             waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
-            output: &mut self.settings.saving.bleed,
+            output,
             as_image: None,
-            apart: Some((&mut self.settings.saving.apart, &mut self.settings.saving.apart_files)),
+            apart: Some((apart, apart_files)),
             saved: saved.as_deref(),
             this,
+            hidden: &mut self.settings.hide_saving[0],
+            marks: Some((&mut own_on, marked_here)),
+            keep_vector: Some(keep_vector),
         };
         let room = (ui.available_height() - footer.height()).max(60.0);
         let rows = self.items.iter().map(|item| Row {
@@ -1839,7 +2075,7 @@ impl App {
             Some(Picked::Save(paths)) => {
                 self.save(|item| paths.contains(&item.path) && !matches!(item.status, Status::Unreadable(_)));
             }
-            Some(Picked::Remove(paths)) => self.take_off(|item| paths.contains(&item.path)),
+            Some(Picked::Remove(paths)) => self.remove_files(|item| paths.contains(&item.path)),
             Some(Picked::Move(paths, mode)) => {
                 self.take_off(|item| paths.contains(&item.path));
                 self.move_to_mode((paths, mode));
@@ -1849,13 +2085,31 @@ impl App {
                 self.editor.kind = Kind::Background;
             }
             Some(Picked::Merge(paths)) => self.start_merging(paths),
+            Some(Picked::Reorder(paths, before)) => parts::reorder(&mut self.items, &paths, before.as_deref(), |item| &item.path),
             Some(Picked::Send(..)) | None => {}
+        }
+        if pressed.marks {
+            let saving = &mut self.settings.saving;
+            saving.marked = own_on.then(|| settings::Marked {
+                output: saving.bleed,
+                apart: saving.apart,
+                apart_files: saving.apart_files,
+                bleed: wanted,
+                no_marks,
+                keep_vector: saving.keep_vector,
+            });
+            self.keep_settings();
+            self.save_marked_again();
         }
         if pressed.changed {
             self.keep_settings();
         }
         if pressed.again {
-            self.save_again();
+            if marked_here && self.settings.saving.marked.is_some() {
+                self.save_marked_again();
+            } else {
+                self.save_again();
+            }
         }
         if pressed.save {
             self.save(|item| item.status.can_save());
@@ -1879,6 +2133,7 @@ impl App {
         };
         let behind = self.settings.behind_path;
         let with_bleed = shown_now == Shown::Bleed || shown_now == Shown::Mask && behind == Behind::Bleed;
+        let bleed = self.selected.as_deref().map_or(self.wanted, |file| self.bleed_of(file));
         let Some(item) = self.items.iter_mut().find(|i| Some(&i.path) == self.selected.as_ref()) else {
             return canvas.say(ui, "Drop or paste files here");
         };
@@ -1945,7 +2200,78 @@ impl App {
             logos.near(place.x, place.y)
         };
         let over = canvas.response.hover_pos().filter(|_| !canvas.response.dragged()).and_then(logo_at);
+        // With each logo in a group of its own, a box around each group. Shift and a click
+        // join the one clicked before with this one.
+        let own = self.settings.saving.marked.filter(|_| edit::has_marks(&item.path));
+        let apart = own.map_or(self.settings.saving.apart, |own| own.apart);
+        let mut joined_now = false;
+        if apart
+            && let Some(after) = &item.after
+        {
+            let preview = after.picture.preview();
+            let key = Arc::as_ptr(&preview) as usize;
+            if item.pieces.as_ref().is_none_or(|(of, _)| *of != key) {
+                let found = Arc::new(std::sync::Mutex::new(None));
+                let (keep, ctx) = (found.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let pieces = worker::pieces_of(preview.sheet());
+                    *keep.lock().unwrap_or_else(|broken| broken.into_inner()) = Some(pieces);
+                    ctx.request_repaint();
+                });
+                item.pieces = Some((key, found));
+            }
+            let pieces = item.pieces.as_ref().and_then(|(_, found)| found.lock().unwrap_or_else(|broken| broken.into_inner()).clone());
+            if let Some(pieces) = pieces {
+                let joins = worker::joins_of(&item.path);
+                let groups = worker::join_pieces(pieces.clone(), &joins);
+                let holds = |[left, top, right, bottom]: [usize; 4], [x, y]: [usize; 2]| (left..right).contains(&x) && (top..bottom).contains(&y);
+                let picked = self.group_pick.as_ref().filter(|(file, _)| *file == item.path).map(|(_, at)| *at);
+                let frame = ui.painter().with_clip_rect(canvas.space);
+                let accent = look(ui).accent;
+                for &area in &groups {
+                    let [left, top, right, bottom] = area.map(|v| v as f32);
+                    let corners = [vec2(left, top), vec2(right, bottom)].map(|corner| spot.in_window(corner, scale));
+                    let place = Rect::from_points(&corners).expand(4.0);
+                    if picked.is_some_and(|at| holds(area, at)) {
+                        frame.rect_stroke(place, 0.0, Stroke::new(2.0, accent), egui::StrokeKind::Outside);
+                    } else {
+                        let line = [place.left_top(), place.right_top(), place.right_bottom(), place.left_bottom(), place.left_top()];
+                        frame.extend(egui::Shape::dashed_line(&line, Stroke::new(1.0, accent), 6.0, 4.0));
+                    }
+                }
+                if canvas.response.clicked()
+                    && let Some(pointer) = canvas.response.interact_pointer_pos()
+                {
+                    let place = spot.on_sheet(pointer, scale);
+                    let at = [place.x.max(0.0) as usize, place.y.max(0.0) as usize];
+                    if let Some(&area) = groups.iter().find(|area| holds(**area, at)) {
+                        let shift = ui.input(|i| i.modifiers.shift);
+                        match picked {
+                            Some(first) if shift && !holds(area, first) => {
+                                self.history.push((parts::undo_tick(), Step::Joins(item.path.clone(), joins.clone())));
+                                let mut joins = joins;
+                                joins.push(vec![first, at]);
+                                worker::set_joins(&item.path, joins);
+                                item.status.save_again();
+                                joined_now = true;
+                            }
+                            // Shift and a click on a group that was joined splits it again.
+                            _ if shift && pieces.iter().filter(|piece| holds(area, [piece[0], piece[1]])).count() > 1 => {
+                                self.history.push((parts::undo_tick(), Step::Joins(item.path.clone(), joins.clone())));
+                                let rest = joins.iter().filter(|group| !group.iter().any(|&place| holds(area, place))).cloned().collect();
+                                worker::set_joins(&item.path, rest);
+                                item.status.save_again();
+                                joined_now = true;
+                            }
+                            _ => {}
+                        }
+                        self.group_pick = Some((item.path.clone(), at));
+                    }
+                }
+            }
+        }
         if canvas.response.clicked()
+            && !joined_now
             && let Some(pointer) = canvas.response.interact_pointer_pos()
         {
             (self.logo, self.wheel) = (logo_at(pointer), None);
@@ -1985,7 +2311,7 @@ impl App {
         }
         let around = |logo: usize| {
             let [left, top, right, bottom] = logos.area(logo).map(|v| v as f32);
-            let room = self.wanted / 25.4 * sheet::DPI as f32;
+            let room = bleed / 25.4 * sheet::DPI as f32;
             let corners = [vec2(left - room, top - room), vec2(right + room, bottom + room)];
             Rect::from_points(&corners.map(|corner| spot.in_window(corner, scale))).expand(6.0)
         };
@@ -2125,7 +2451,7 @@ impl App {
             ui.label(PICK_A_COLOUR);
             return;
         }
-        if !item.has_bleed(self.wanted) && !matches!(item.status, Status::Unreadable(_)) {
+        if !item.has_bleed(self.bleed_of(&item.path)) && !matches!(item.status, Status::Unreadable(_)) {
             ui.add(egui::Spinner::new().size(14.0));
             let text = match item {
                 Item { before: Some(_), mask: None, .. } => "Tracing…",
@@ -2186,6 +2512,7 @@ impl eframe::App for App {
         self.fix_all(ui.ctx());
         self.take_dropped(ui);
         self.check_merging(ui.ctx());
+        self.follow_marked(ui.ctx());
         worker::hand_back_if_let_go();
         self.undo_keys(ui);
 
@@ -2194,9 +2521,27 @@ impl eframe::App for App {
         self.checkers.backdrop = self.settings.backdrop;
         self.pages.show(ui, self.settings.backdrop);
         if !self.pages.is_asking() {
-            let brought = self.mails.show(ui, self.settings.backdrop);
+            let backdrop = self.settings.backdrop;
+            let mail_settings = |settings: &Settings| (settings.mail_summary, settings.mail_leaves_out.clone(), settings.mail_no_background);
+            let before = mail_settings(&self.settings);
+            self.mails.tabs = Mode::ALL.iter().map(|&(mode, name)| (name, mode == self.mode)).collect();
+            let (brought, target) = self.mails.show(ui, backdrop, &mut self.settings);
+            if let Some(at) = self.mails.go_to.take() {
+                self.go_to(Mode::ALL[at].0);
+            }
+            if mail_settings(&self.settings) != before {
+                self.keep_settings();
+            }
             if !brought.is_empty() {
-                self.drop_files(brought);
+                match target {
+                    mail_pick::Target::Here => self.drop_files(brought),
+                    mail_pick::Target::Bleed => self.move_to_mode((brought, Mode::Bleed)),
+                    mail_pick::Target::Single(sizes) => {
+                        self.pasted.extend(brought.iter().filter(|file| paste::is_pasted(file)).cloned());
+                        self.single.add_in_sizes(brought, sizes);
+                        self.go_to(Mode::Single);
+                    }
+                }
             }
         }
         if let Some(new) = self.changelog
@@ -2293,8 +2638,10 @@ impl eframe::App for App {
             && let Some(file) = self.with_colours()
         {
             let panel = Frame::new().fill(look.panel).inner_margin(Margin::symmetric(14, 14));
+            let before = edit::of(&file);
             let changed = egui::Panel::right("colour editor").resizable(false).exact_size(250.0).frame(panel).show(ui, |ui| self.colours.show(ui, &file)).inner;
             if changed {
+                self.history.push((parts::undo_tick(), Step::Edits(file.clone(), before)));
                 self.reopen_everywhere(ui.ctx(), &file);
             }
         }
@@ -2530,7 +2877,7 @@ mod tests {
     fn frame(ctx: &egui::Context, app: &mut App, events: Vec<Input>) {
         let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
         let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
-        let _ = ctx.run_ui(input, |ui| app.preview(ui));
+        ctx.run_ui(input, |ui| app.preview(ui)).textures_delta.clear();
     }
 
     fn button(pos: Pos2, button: PointerButton, pressed: bool) -> Input {
@@ -2565,6 +2912,7 @@ mod tests {
             loaded: true,
             batch: 1,
             used: 0,
+            pieces: None,
         });
         app.selected = Some("a.pdf".into());
         app
@@ -2749,14 +3097,14 @@ mod tests {
                 let (start, mut quiet) = (Instant::now(), 0);
                 while quiet < 5 {
                     let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1300.0, 1600.0))), ..Default::default() };
-                    let _ = ctx.run_ui(input, |ui| {
+                    ctx.run_ui(input, |ui| {
                         app.take_news();
                         app.make_card();
                         app.open_next();
                         app.find_next();
                         app.fix_all(ui.ctx());
                         app.show_bad_bar(ui);
-                    });
+                    }).textures_delta.clear();
                     quiet = if app.opening.is_none() && !app.cutting && app.fixing.is_none() && app.finding.is_none() { quiet + 1 } else { 0 };
                     assert!(start.elapsed().as_secs() < 60);
                 }
@@ -2805,7 +3153,7 @@ mod tests {
         let frame_of = |app: &mut App, height: f32, events: Vec<Input>| {
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1300.0, height)));
             let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 app.stop_looking_back(ui);
                 app.take_news();
                 app.make_card();
@@ -2815,7 +3163,7 @@ mod tests {
                 assert!(app.in_order().all(|(item, _)| item.loaded));
                 app.show_bad_bar(ui);
                 egui::CentralPanel::default().show(ui, |ui| app.preview(ui));
-            });
+            }).textures_delta.clear();
         };
         let frame = |app: &mut App, events| frame_of(app, 1600.0, events);
         // Too low for the whole list.
@@ -3016,14 +3364,14 @@ mod tests {
         let frame = |app: &mut App, events: Vec<Input>| {
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1300.0, 700.0)));
             let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 app.take_news();
                 app.make_card();
                 app.open_next();
                 app.find_next();
                 app.show_bad_bar(ui);
                 egui::CentralPanel::default().show(ui, |ui| app.preview(ui));
-            });
+            }).textures_delta.clear();
         };
         let settle = |app: &mut App| {
             let (start, mut quiet) = (Instant::now(), 0);
@@ -3113,12 +3461,12 @@ mod tests {
         let frame = |app: &mut App, height: f32, events: Vec<Input>| {
             let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1300.0, height)));
             let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
-            let _ = ctx.run_ui(input, |ui| {
+            ctx.run_ui(input, |ui| {
                 app.take_news();
                 app.make_card();
                 app.open_next();
                 app.show_bad_bar(ui);
-            });
+            }).textures_delta.clear();
         };
         app.add(vec![file.clone()]);
         let start = Instant::now();

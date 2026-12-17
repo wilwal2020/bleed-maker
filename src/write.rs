@@ -33,7 +33,7 @@ pub fn save_artwork(sheet: &Sheet, dpi: f64, to: &Path) -> std::io::Result<()> {
 
 /// Saves shapes as artwork, to open again.
 pub fn save_shapes(drawing: &Drawing, to: &Path) -> std::io::Result<()> {
-    save_layers(&[("Artwork", Art::Vector(drawing))], None, None, ARTWORK, to)
+    save_layers(&[("Artwork", Art::Vector(drawing))], None, None, None, ARTWORK, to)
 }
 
 /// `around` is a path that everything outside of is left out.
@@ -121,6 +121,38 @@ pub enum Art<'a> {
     /// Each logo as a picture of its own, in a group of its own, and all of them in one
     /// group.
     Grouped(&'a Group<'a>),
+    /// A picture or group with the vector artwork on top.
+    WithVector(&'a Art<'a>, Vector<'a>),
+}
+
+/// Vector artwork kept as it was, and where it goes.
+#[derive(Clone, Copy)]
+pub struct Vector<'a> {
+    pub kept: &'a crate::keep::Kept,
+    /// Only inside these: left, top, right and bottom, in pixels of the sheet.
+    pub clip: &'a [[usize; 4]],
+    /// The part of the sheet that is saved, in pixels.
+    pub area: [usize; 4],
+}
+
+impl Vector<'_> {
+    /// Draws the form with this name.
+    fn draw(&self, name: &str) -> String {
+        let [left, top, _, bottom] = self.area;
+        let high = points(bottom - top);
+        let clip: String = self
+            .clip
+            .iter()
+            .map(|&[l, t, r, b]| {
+                let (x, y) = (points(l) - points(left), high - (points(b) - points(top)));
+                format!("{x:.4} {y:.4} {:.4} {:.4} re\n", points(r - l), points(b - t))
+            })
+            .collect();
+        let clip = if clip.is_empty() { String::new() } else { format!("{clip}W n\n") };
+        // The top of the page is the top of the sheet.
+        let (dx, dy) = (-points(left), high + points(top) - self.kept.high);
+        format!("q\n{clip}1 0 0 1 {dx:.6} {dy:.6} cm\n/{name} Do\nQ\n")
+    }
 }
 
 /// The logos of a sheet, each with its place on it.
@@ -136,6 +168,7 @@ impl Art<'_> {
             Art::Picture(sheet) => std::borrow::Cow::Borrowed(*sheet),
             Art::Grouped(group) => std::borrow::Cow::Borrowed(group.sheet),
             Art::Vector(drawing) => std::borrow::Cow::Owned(drawing.to_sheet()),
+            Art::WithVector(art, _) => art.sheet(),
         }
     }
 }
@@ -144,7 +177,7 @@ impl Art<'_> {
 pub fn save_art(art: Art, around: Option<&[Shape]>, to: &Path) -> std::io::Result<()> {
     match art {
         Art::Picture(sheet) => save_picture(sheet, around, DPI, SIGNATURE, to),
-        Art::Vector(_) | Art::Grouped(_) => save_layers(&[("Artwork", art)], around, None, SIGNATURE, to),
+        Art::Vector(_) | Art::Grouped(_) | Art::WithVector(..) => save_layers(&[("Artwork", art)], around, None, None, SIGNATURE, to),
     }
 }
 
@@ -152,14 +185,21 @@ pub fn save_art(art: Art, around: Option<&[Shape]>, to: &Path) -> std::io::Resul
 /// mask lies on top. It is set to overprint, so it only ends up on the plate of its own spot
 /// colour, and the artwork below stays whole on the others. `around` goes around the
 /// highest artwork.
-pub fn save_together(arts: &[(&str, Art)], around: Option<&[Shape]>, mask: Option<(&[Shape], LineUp)>, to: &Path) -> std::io::Result<()> {
-    save_layers(arts, around, mask, SIGNATURE, to)
+pub fn save_together(
+    arts: &[(&str, Art)],
+    around: Option<&[Shape]>,
+    mask: Option<(&[Shape], LineUp)>,
+    mask_vector: Option<Vector>,
+    to: &Path,
+) -> std::io::Result<()> {
+    save_layers(arts, around, mask, mask_vector, SIGNATURE, to)
 }
 
 fn save_layers(
     arts: &[(&str, Art)],
     around: Option<&[Shape]>,
     mask: Option<(&[Shape], LineUp)>,
+    mask_vector: Option<Vector>,
     signature: &str,
     to: &Path,
 ) -> std::io::Result<()> {
@@ -167,6 +207,7 @@ fn save_layers(
         Art::Picture(sheet) => (sheet.width, sheet.height),
         Art::Grouped(group) => (group.sheet.width, group.sheet.height),
         Art::Vector(drawing) => (drawing.width, drawing.height),
+        Art::WithVector(art, _) => (art.sheet().width, art.sheet().height),
     };
     let (wide, high) = (points(w), points(h));
     let (mut page, mut spaces, mut extra) = (String::new(), String::new(), String::new());
@@ -192,7 +233,22 @@ fn save_layers(
         extra = format!(" /ExtGState << /op0 {apart} 0 R /op1 {over} 0 R >> /Properties <<{numbered} >>");
     }
     let mut pictures_used = String::new();
+    // Puts the objects of kept vector artwork in, and gives the number of its form.
+    let put_vector = |add: &mut dyn FnMut(Vec<u8>) -> usize, filled: &mut Vec<(usize, Vec<u8>)>, vector: &Vector| {
+        let first = add(Vec::new());
+        let (mut all, form) = vector.kept.numbered(first - 1);
+        let rest = all.split_off(1);
+        filled.push((first, all.remove(0)));
+        for object in rest {
+            add(object);
+        }
+        form
+    };
     for (i, (_, art)) in arts.iter().enumerate() {
+        let (art, vector) = match art {
+            Art::WithVector(inner, vector) => (*inner, Some(*vector)),
+            art => (art, None),
+        };
         if layered {
             page += &format!("/OC /MC{i} BDC\nq\n/op0 gs\n");
         }
@@ -208,6 +264,11 @@ fn save_layers(
                 let [inks, opacity] = pictures(sheet, opacity_at);
                 let inks = add(inks);
                 pictures_used += &format!(" /Im{i} {inks} 0 R");
+                if let Some(vector) = &vector {
+                    let form = put_vector(&mut add, &mut filled, vector);
+                    pictures_used += &format!(" /Fv{i} {form} 0 R");
+                    page += &vector.draw(&format!("Fv{i}"));
+                }
                 // Every picture of one artwork has the same.
                 if let Some(profile) = sheet.profile.as_ref().filter(|_| spaces.is_empty()) {
                     let (name, channels) = colours(sheet);
@@ -224,6 +285,7 @@ fn save_layers(
                 }
                 let own = if spaces.is_empty() { String::new() } else { format!(" /ColorSpace <<{spaces} >>") };
                 let (mut forms, mut inside) = (String::new(), String::new());
+                let shapes = vector.as_ref().map(|vector| (put_vector(&mut add, &mut filled, vector), vector));
                 for (n, (piece, [x, y])) in group.pieces.iter().enumerate() {
                     let opacity_at = add(Vec::new());
                     let [inks, opacity] = pictures(piece, opacity_at);
@@ -232,11 +294,16 @@ fn save_layers(
                     let (left, bottom) = (points(*x), high - points(y + piece.height));
                     let (wide, tall) = (points(piece.width), points(piece.height));
                     // A box around it as well, which programs such as Illustrator keep as a group.
-                    let content = format!(
+                    let mut content = format!(
                         "q\n{left:.6} {bottom:.6} {wide:.6} {tall:.6} re W n\n{wide:.6} 0 0 {tall:.6} {left:.6} {bottom:.6} cm\n/Im0 Do\nQ\n"
                     );
+                    let mut kept = String::new();
+                    if let Some((form, vector)) = &shapes {
+                        content += &format!("q\n{left:.6} {bottom:.6} {wide:.6} {tall:.6} re W n\n{}Q\n", vector.draw("Fv"));
+                        kept = format!(" /Fv {form} 0 R");
+                    }
                     let head = format!(
-                        "/Type /XObject /Subtype /Form /BBox [{left:.6} {bottom:.6} {:.6} {:.6}] /Resources << /XObject << /Im0 {inks} 0 R >>{own} >>",
+                        "/Type /XObject /Subtype /Form /BBox [{left:.6} {bottom:.6} {:.6} {:.6}] /Resources << /XObject << /Im0 {inks} 0 R{kept} >>{own} >>",
                         left + wide,
                         bottom + tall
                     );
@@ -256,6 +323,7 @@ fn save_layers(
                     page += &format!("{ink} k\n{}f*\n", path(&layer.shapes, high));
                 }
             }
+            Art::WithVector(..) => {}
         }
         if around.is_some() {
             page += "Q\n";
@@ -264,15 +332,25 @@ fn save_layers(
             page += "Q\nEMC\n";
         }
     }
-    if !pictures_used.is_empty() {
-        extra += &format!(" /XObject <<{pictures_used} >>");
-    }
     if let Some((mask, line_up)) = mask {
         let tint = add(spot_tint().into_bytes());
         spaces += &format!(" /{SPOT} [/Separation /{SPOT} /DeviceCMYK {tint} 0 R]");
         let [frame, path, dots] = [frame(line_up, wide, high), path(mask, high), dots(line_up, wide, high)];
         let i = arts.len();
-        page += &format!("/OC /MC{i} BDC\nq\n{frame}/op1 gs\n/{SPOT} cs 1.000000 scn\n{path}{dots}f*\nQ\nEMC\n");
+        let shapes = match &mask_vector {
+            // The artwork itself, in the spot colour.
+            Some(vector) => {
+                let form = put_vector(&mut add, &mut filled, vector);
+                pictures_used += &format!(" /Fm {form} 0 R");
+                let dots = if dots.is_empty() { String::new() } else { format!("{dots}f*\n") };
+                format!("{}{dots}", vector.draw("Fm"))
+            }
+            None => format!("{path}{dots}f*\n"),
+        };
+        page += &format!("/OC /MC{i} BDC\nq\n{frame}/op1 gs\n/{SPOT} cs 1.000000 scn\n{shapes}Q\nEMC\n");
+    }
+    if !pictures_used.is_empty() {
+        extra += &format!(" /XObject <<{pictures_used} >>");
     }
     for (at, object) in filled {
         objects[at - 1] = object;
@@ -390,11 +468,18 @@ pub fn save_mask(
     shapes: &[Shape],
     line_up: LineUp,
     (width, height): (usize, usize),
+    vector: Option<Vector>,
     to: &Path,
 ) -> std::io::Result<()> {
     let (wide, high) = (points(width), points(height));
-    let page = path(shapes, high) + &dots(line_up, wide, high);
-    let page = format!("/op0 gs\n/{SPOT} cs 1.000000 scn\n{page}f*\n");
+    let dots = dots(line_up, wide, high);
+    // The artwork itself in the spot colour, or the path that was traced around it.
+    let kept = vector.as_ref().map(|vector| vector.kept.numbered(10));
+    let page = match &vector {
+        Some(vector) => vector.draw("Fm") + &if dots.is_empty() { String::new() } else { format!("{dots}f*\n") },
+        None => format!("{}{dots}f*\n", path(shapes, high)),
+    };
+    let page = format!("/op0 gs\n/{SPOT} cs 1.000000 scn\n{page}");
     let page = match line_up.frame {
         true => format!("q\n{}{page}Q\n", frame(line_up, wide, high)),
         false => page,
@@ -414,7 +499,8 @@ pub fn save_mask(
         ),
         format!(
             "<< /ColorSpace << /{SPOT} 6 0 R >> /ExtGState << /op0 9 0 R >> \
-             /Properties << /MC0 10 0 R >> >>"
+             /Properties << /MC0 10 0 R >>{} >>",
+            kept.as_ref().map_or(String::new(), |(_, form)| format!(" /XObject << /Fm {form} 0 R >>"))
         ),
         String::new(),
         format!("[/Separation /{SPOT} /DeviceCMYK 8 0 R]"),
@@ -425,8 +511,9 @@ pub fn save_mask(
          /Dimmed false /Color [0 0 0] >>"
             .into(),
     ];
-    let mut objects = objects.map(String::into_bytes);
+    let mut objects = objects.map(String::into_bytes).to_vec();
     objects[4] = page;
+    objects.extend(kept.map(|(all, _)| all).unwrap_or_default());
     save_objects(&objects, SIGNATURE, to)
 }
 
@@ -500,7 +587,7 @@ mod tests {
         let file = std::env::temp_dir().join(format!("bleed-maker-mask-{}.pdf", std::process::id()));
         // Every corner of every path, on a page of 144 x 72 points.
         let made = |dots, frame| {
-            save_mask(std::slice::from_ref(&shape), LineUp { dots, frame, only_marked: false }, (600, 300), &file).unwrap();
+            save_mask(std::slice::from_ref(&shape), LineUp { dots, frame, only_marked: false }, (600, 300), None, &file).unwrap();
             let pdf = std::fs::read(&file).unwrap();
             let start = pdf.windows(14).position(|w| w == b"/FlateDecode /").expect("a page") + 14;
             let start = start + pdf[start..].windows(7).position(|w| w == b"stream\n").unwrap() + 7;
@@ -564,7 +651,7 @@ mod tests {
         for together in [false, true] {
             match together {
                 false => save_art(Art::Grouped(&group), None, &file).unwrap(),
-                true => save_together(&[("Artwork", Art::Grouped(&group))], None, Some((&[], LineUp::NOTHING)), &file).unwrap(),
+                true => save_together(&[("Artwork", Art::Grouped(&group))], None, Some((&[], LineUp::NOTHING)), None, &file).unwrap(),
             }
             let back = read_sheet(&file, false).unwrap();
             assert_eq!((back.width, back.height, &back.profile), (400, 300, &sheet.profile));
@@ -589,7 +676,7 @@ mod tests {
             let mask = layers.then_some((&around[..], LineUp::NOTHING));
             match layers {
                 false => save_art(Art::Picture(&sheet), Some(&around), &file).unwrap(),
-                true => save_together(&[("Artwork", Art::Picture(&sheet))], Some(&around), mask, &file).unwrap(),
+                true => save_together(&[("Artwork", Art::Picture(&sheet))], Some(&around), mask, None, &file).unwrap(),
             }
             let back = read_sheet(&file, false).unwrap();
             let filled = |x: usize, y: usize| back.pixels[y * 300 + x][4];

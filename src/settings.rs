@@ -41,6 +41,17 @@ pub struct Settings {
     pub divided: bool,
     /// A change to the bleed of one size of a single logo is made to every size.
     pub every_size: bool,
+    /// When all sizes of a single logo but one are removed, that one keeps the size of
+    /// the logo in its file.
+    pub last_size_original: bool,
+    /// The settings for saving are hidden: when adding bleed, for single logos, and for
+    /// vectors.
+    pub hide_saving: [bool; 3],
+    /// Mails that are dropped get a summary from Gemini, without these parts.
+    pub mail_summary: bool,
+    pub mail_leaves_out: Vec<crate::mail_sum::Field>,
+    /// The background of files in a mail is taken away before they are brought in.
+    pub mail_no_background: bool,
     pub new_logos: NewLogos,
     /// How wide the list of files on the left is.
     pub files_width: f32,
@@ -205,6 +216,11 @@ pub struct Saving {
     pub apart_single_files: bool,
     /// Keep the red, green and blue of RGB artwork that bleed is added to.
     pub keep_rgb: bool,
+    /// When adding bleed, vector artwork stays vector, with the bleed below it.
+    pub keep_vector: bool,
+    /// When adding bleed, what files with alignment marks get instead, if they get
+    /// something of their own.
+    pub marked: Option<Marked>,
     /// Where to save, or nothing for next to the artwork.
     pub folder: Option<PathBuf>,
     /// A folder of its own for adding bleed, for single logos and for vectors, instead of
@@ -219,6 +235,32 @@ pub struct Saving {
     pub together_ending: String,
     /// What makes the mask as large as the artwork, to line the two up.
     pub line_up: LineUp,
+}
+
+/// The settings that files with alignment marks keep when adding bleed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Marked {
+    pub output: Output,
+    pub apart: bool,
+    pub apart_files: bool,
+    /// In millimetres.
+    pub bleed: f32,
+    /// Leave the marks out.
+    pub no_marks: bool,
+    pub keep_vector: bool,
+}
+
+impl Marked {
+    /// Saving with these instead.
+    pub fn used_in(&self, saving: &Saving) -> Saving {
+        Saving {
+            bleed: self.output,
+            apart: self.apart,
+            apart_files: self.apart_files,
+            keep_vector: self.keep_vector,
+            ..saving.clone()
+        }
+    }
 }
 
 /// Ways to make the mask reach all the way to the corners of the sheet. Without one, a
@@ -308,6 +350,11 @@ impl Default for Settings {
             bad: BadBar::STANDARD,
             divided: false,
             every_size: false,
+            last_size_original: false,
+            mail_summary: true,
+            mail_no_background: true,
+            mail_leaves_out: Vec::new(),
+            hide_saving: [false; 3],
             files_width: crate::SIDE,
             seen_version: String::new(),
             look_for_updates: true,
@@ -337,6 +384,8 @@ impl Default for Saving {
             original_ending: " original".into(),
             together_ending: " bleed and mask".into(),
             keep_rgb: false,
+            keep_vector: false,
+            marked: None,
             line_up: LineUp { dots: true, frame: false, only_marked: false },
         }
     }
@@ -492,6 +541,50 @@ impl Settings {
             match key {
                 "sizes divided" => me.divided = value == "yes",
                 "bleed for every size" => me.every_size = value == "yes",
+                "last size keeps original size" => me.last_size_original = value == "yes",
+                "mail summary" => me.mail_summary = value == "yes",
+                "mail removes background" => me.mail_no_background = value == "yes",
+                "mail summary leaves out" => {
+                    me.mail_leaves_out = value.split(' ').filter_map(crate::mail_sum::Field::from_key).collect();
+                }
+                "hide saving" => {
+                    let hidden: Vec<bool> = value.split(' ').map(|on| on == "yes").collect();
+                    for (on, hidden) in me.hide_saving.iter_mut().zip(hidden) {
+                        *on = hidden;
+                    }
+                }
+                "keep vector" => me.saving.keep_vector = value == "yes",
+                "marked" if value == "yes" => {
+                    me.saving.marked.get_or_insert(Marked {
+                        output: me.saving.bleed,
+                        apart: false,
+                        apart_files: false,
+                        bleed: crate::DEFAULT_BLEED,
+                        no_marks: false,
+                        keep_vector: false,
+                    });
+                }
+                marked if marked.starts_with("marked ") => {
+                    if let Some(own) = &mut me.saving.marked {
+                        let yes = value == "yes";
+                        match &marked["marked ".len()..] {
+                            "apart" => own.apart = yes,
+                            "apart as files" => own.apart_files = yes,
+                            "remove marks" => own.no_marks = yes,
+                            "keep vector" => own.keep_vector = yes,
+                            "bleed width" => {
+                                let bleed = value.parse().ok().filter(|v: &f32| v.is_finite());
+                                own.bleed = bleed.unwrap_or(own.bleed).clamp(0.0, WIDEST);
+                            }
+                            option => {
+                                let at = OPTIONS.iter().position(|name| *name == option);
+                                if let Some(on) = at.and_then(|at| own.output.options().into_iter().nth(at)) {
+                                    *on = yes;
+                                }
+                            }
+                        }
+                    }
+                }
                 "merge spacing" => {
                     let gap = value.parse().ok().filter(|gap: &f64| gap.is_finite());
                     me.merge_gap = gap.unwrap_or(me.merge_gap).clamp(0.0, 200.0);
@@ -625,6 +718,12 @@ impl Settings {
         let lines = [
             ("sizes divided", yes_no(self.divided)),
             ("bleed for every size", yes_no(self.every_size)),
+            ("last size keeps original size", yes_no(self.last_size_original)),
+            ("hide saving", &self.hide_saving.map(yes_no).join(" ")),
+            ("mail summary", yes_no(self.mail_summary)),
+            ("mail removes background", yes_no(self.mail_no_background)),
+            ("mail summary leaves out", &self.mail_leaves_out.iter().map(|field| field.key()).collect::<Vec<_>>().join(" ")),
+            ("keep vector", yes_no(saving.keep_vector)),
             ("files width", &self.files_width.to_string()),
             ("version seen", &self.seen_version),
             ("look for updates", yes_no(self.look_for_updates)),
@@ -671,6 +770,17 @@ impl Settings {
         for (key, on) in saving.output_options() {
             text.push_str(&format!("{key}={}\n", yes_no(on)));
         }
+        if let Some(mut own) = saving.marked {
+            text.push_str("marked=yes\n");
+            let more = [("apart", own.apart), ("apart as files", own.apart_files), ("remove marks", own.no_marks), ("keep vector", own.keep_vector)];
+            for (name, on) in more {
+                text.push_str(&format!("marked {name}={}\n", yes_no(on)));
+            }
+            text.push_str(&format!("marked bleed width={}\n", own.bleed));
+            for (on, name) in own.output.options().into_iter().zip(OPTIONS) {
+                text.push_str(&format!("marked {name}={}\n", yes_no(*on)));
+            }
+        }
         for size in self.new_logos.sizes {
             text.push_str(&format!("new logo size={}\n", size.to_text()));
         }
@@ -706,6 +816,11 @@ mod tests {
             seen_version: "1.9.1".into(),
             look_for_updates: false,
             merge_gap: 2.5,
+            last_size_original: true,
+            hide_saving: [true, false, true],
+            mail_summary: false,
+            mail_no_background: false,
+            mail_leaves_out: vec![crate::mail_sum::Field::Amount, crate::mail_sum::Field::Address],
             merge_way: crate::merge::Arrange::Tallest,
             new_logos: NewLogos {
                 count: 3,
@@ -727,6 +842,15 @@ mod tests {
                 apart_single: true,
                 apart_single_files: false,
                 keep_rgb: true,
+                keep_vector: true,
+                marked: Some(Marked {
+                    output: Output { mask: false, together: true, ..Output::BOTH },
+                    apart: true,
+                    apart_files: false,
+                    bleed: 2.5,
+                    no_marks: true,
+                    keep_vector: false,
+                }),
                 folder: Some(r"D:\Trykk = klar\æøå".into()),
                 own_folders: [None, Some(r"E:\En = logo".into()), None],
                 grouped: true,

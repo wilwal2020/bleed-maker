@@ -18,7 +18,77 @@ pub struct Part {
 pub struct Mail {
     pub subject: String,
     pub from: String,
+    pub date: String,
+    /// What is written in it, also in mails that were sent along.
+    pub text: String,
     pub parts: Vec<Part>,
+}
+
+/// The text of a mail, as plain text and as a web page.
+#[derive(Default)]
+struct Texts {
+    plain: String,
+    html: String,
+}
+
+impl Texts {
+    fn add(own: &mut String, text: &str) {
+        let text = text.trim();
+        if !text.is_empty() {
+            if !own.is_empty() {
+                own.push_str("\n\n");
+            }
+            own.push_str(text);
+        }
+    }
+
+    fn text(self) -> String {
+        if self.plain.trim().is_empty() { without_tags(&self.html) } else { self.plain }
+    }
+}
+
+/// The words of a web page, a line for each paragraph.
+pub fn without_tags(html: &str) -> String {
+    // What is in these isn't text.
+    let mut out = html.to_owned();
+    for skipped in ["style", "script", "head"] {
+        let mut kept = String::new();
+        let mut from = out.as_str();
+        while let Some(start) = from.to_ascii_lowercase().find(&format!("<{skipped}")) {
+            kept.push_str(&from[..start]);
+            let end = from.to_ascii_lowercase()[start..].find(&format!("</{skipped}>")).map(|end| start + end + skipped.len() + 3);
+            from = end.map_or("", |end| &from[end..]);
+        }
+        kept.push_str(from);
+        out = kept;
+    }
+    let mut text = String::new();
+    let mut in_tag = false;
+    let mut tag = String::new();
+    for c in out.chars() {
+        match c {
+            '<' => (in_tag, tag) = (true, String::new()),
+            '>' if in_tag => {
+                in_tag = false;
+                let name = tag.trim_start_matches('/').split([' ', '/']).next().unwrap_or("").to_ascii_lowercase();
+                if ["br", "p", "div", "tr", "li", "h1", "h2", "h3", "table", "blockquote"].contains(&name.as_str()) {
+                    text.push('\n');
+                }
+            }
+            c if in_tag => tag.push(c),
+            c => text.push(c),
+        }
+    }
+    let text = text.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"");
+    let text = text.replace("&aring;", "å").replace("&oslash;", "ø").replace("&aelig;", "æ").replace("&Aring;", "Å").replace("&Oslash;", "Ø").replace("&AElig;", "Æ");
+    // Without empty lines one after another.
+    let mut lines: Vec<&str> = Vec::new();
+    for line in text.lines().map(str::trim) {
+        if !(line.is_empty() && lines.last().is_none_or(|last| last.is_empty())) {
+            lines.push(line);
+        }
+    }
+    lines.join("\n").trim().to_owned()
 }
 
 pub fn is_mail(file: &Path) -> bool {
@@ -38,7 +108,10 @@ pub fn read(file: &Path) -> Result<Mail, String> {
         let (headers, _) = split_entity(&bytes);
         mail.subject = header(&headers, "subject").map(decode_words).unwrap_or_default();
         mail.from = header(&headers, "from").map(decode_words).unwrap_or_default();
-        entity(&bytes, &mut mail.parts, 0);
+        mail.date = header(&headers, "date").map(decode_words).unwrap_or_default();
+        let mut texts = Texts::default();
+        entity(&bytes, &mut mail.parts, &mut texts, 0);
+        mail.text = texts.text();
     }
     name_without_clashes(&mut mail.parts);
     Ok(mail)
@@ -280,7 +353,7 @@ fn quoted_printable(text: &str, lines: bool) -> Vec<u8> {
 }
 
 /// Looks for what is attached in a part of a mail, and in what is in it.
-fn entity(raw: &[u8], parts: &mut Vec<Part>, depth: usize) {
+fn entity(raw: &[u8], parts: &mut Vec<Part>, texts: &mut Texts, depth: usize) {
     if depth > DEEPEST {
         return;
     }
@@ -290,8 +363,14 @@ fn entity(raw: &[u8], parts: &mut Vec<Part>, depth: usize) {
     let encoding = header(&headers, "content-transfer-encoding").unwrap_or("").trim().to_ascii_lowercase();
     if kind.starts_with("multipart/") {
         let Some(boundary) = detail(&details, "boundary") else { return };
+        // Of the same text in more ways, only one.
+        let one_of = kind == "multipart/alternative";
+        let mut alternatives = Texts::default();
         for part in split_parts(body, boundary.as_bytes()) {
-            entity(part, parts, depth + 1);
+            entity(part, parts, if one_of { &mut alternatives } else { texts }, depth + 1);
+        }
+        if one_of {
+            Texts::add(&mut texts.plain, &alternatives.text());
         }
         return;
     }
@@ -308,11 +387,23 @@ fn entity(raw: &[u8], parts: &mut Vec<Part>, depth: usize) {
     };
     // A mail that was sent along: what is in it.
     if kind == "message/rfc822" && !attached {
-        entity(&body, parts, depth + 1);
+        let (inner, _) = split_entity(&body);
+        let about: Vec<String> = ["from", "date", "subject"]
+            .iter()
+            .filter_map(|name| Some(format!("{}: {}", name, decode_words(header(&inner, name)?))))
+            .collect();
+        Texts::add(&mut texts.plain, &format!("--- Sent along ---\n{}", about.join("\n")));
+        entity(&body, parts, texts, depth + 1);
         return;
     }
     // The text itself.
     if kind.starts_with("text/") && name.is_none() && !attached {
+        let charset = detail(&details, "charset").unwrap_or_default();
+        let text = in_charset(&body, &charset);
+        match kind.as_str() {
+            "text/html" => Texts::add(&mut texts.html, &text),
+            _ => Texts::add(&mut texts.plain, &text),
+        }
         return;
     }
     if body.is_empty() {
@@ -390,6 +481,9 @@ fn outlook(file: &compound::File, storage: usize, mail: &mut Mail, depth: usize)
     if depth == 0 {
         mail.subject = text_of(file, storage, 0x0037).unwrap_or_default();
         mail.from = text_of(file, storage, 0x0C1A).unwrap_or_default();
+    }
+    if let Some(text) = text_of(file, storage, 0x1000) {
+        Texts::add(&mut mail.text, &text);
     }
     let mut attachments: Vec<(String, usize)> = file
         .children(storage)
@@ -573,6 +667,23 @@ mod compound {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_text_is_read_once_also_from_a_mail_sent_along() {
+        let mail = "From: shop@example.com\r\nSubject: Fwd\r\nContent-Type: multipart/mixed; boundary=a\r\n\r\n--a\r\n\
+             Content-Type: text/plain; charset=iso-8859-1\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nSe under =F8nsket\r\n--a\r\n\
+             Content-Type: message/rfc822\r\n\r\nFrom: kunde@example.com\r\nSubject: Bestilling\r\n\
+             Content-Type: multipart/alternative; boundary=b\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\nBestiller 40 stk, 28 cm\r\n\
+             --b\r\nContent-Type: text/html\r\n\r\n<html><head><style>p{}</style></head><p>Bestiller 40 stk, 28 cm</p></html>\r\n--b--\r\n--a--\r\n";
+        let file = std::env::temp_dir().join(format!("bleed-maker-text-{}.eml", std::process::id()));
+        std::fs::write(&file, mail).unwrap();
+        let read = read(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert!(read.text.contains("Se under ønsket"), "{}", read.text);
+        assert!(read.text.contains("from: kunde@example.com") && read.text.contains("subject: Bestilling"), "{}", read.text);
+        assert_eq!(read.text.matches("Bestiller 40 stk").count(), 1, "{}", read.text);
+        assert_eq!(without_tags("<style>x</style><p>Hei&nbsp;der</p><br>Ha det"), "Hei der\n\nHa det");
+    }
 
     #[test]
     fn attachments_come_out_of_a_mail() {

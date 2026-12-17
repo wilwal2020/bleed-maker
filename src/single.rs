@@ -70,6 +70,16 @@ pub struct Choices {
     pub fix: Fix,
     /// No empty space around the logo and its bleed.
     pub trim: bool,
+    /// The largest size of the logo, when this one is smaller: its bleed is made like
+    /// that one's and made smaller, so that every size looks the same.
+    pub like: Option<Size>,
+}
+
+impl Choices {
+    /// The same for the largest size.
+    pub fn of_largest(&self) -> Option<Self> {
+        self.like.filter(|like| *like != self.size).map(|size| Self { size, like: None, ..*self })
+    }
 }
 
 /// A logo the way it is in its file.
@@ -124,6 +134,22 @@ impl Source {
     /// Width and height of the logo in its file.
     fn logo_size(&self) -> [f64; 2] {
         [self.logo[2] - self.logo[0], self.logo[3] - self.logo[1]].map(|v| v as f64)
+    }
+
+    /// The size that fits a wish: a width, a height, or the largest that fits in both.
+    pub fn fitting(&self, width: Option<f32>, height: Option<f32>, bleed: f32, trim: bool) -> Size {
+        let sides = self.logo_size();
+        let (tall, cm) = match (width, height) {
+            (Some(w), Some(h)) => {
+                let tall = f64::from(h) / sides[1] < f64::from(w) / sides[0];
+                (tall, if tall { h } else { w })
+            }
+            (None, Some(h)) => (true, h),
+            (Some(w), None) => (false, w),
+            (None, None) => (false, 10.0),
+        };
+        let (least, most) = self.sizes(tall, trim);
+        Size { tall, cm: cm.clamp(least, most), bleed }
     }
 
     /// The size it has in its file, or the closest to that.
@@ -282,6 +308,49 @@ impl Placed {
         Made { choices: *choices, after: Arc::new(Preview::new(sheet)), mask: self.mask.clone(), logo: self.logo }
     }
 
+    /// Made with the bleed of a larger size of the same logo, made smaller, so that both
+    /// look the same. The logo itself and how far its bleed reaches stay its own.
+    pub fn make_like(&self, large: &Placed, choices: &Choices) -> Made {
+        let mut made = self.make(choices);
+        let [sl, st, sr, sb] = self.logo.map(|v| v as f64);
+        let [ll, lt, lr, lb] = large.logo.map(|v| v as f64);
+        if sr - sl < 2.0 || sb - st < 2.0 || lr - ll < 2.0 {
+            return made;
+        }
+        let (rx, ry) = ((lr - ll) / (sr - sl), (lb - lt) / (sb - st));
+        // As wide as this one's, in the pixels of the large one.
+        let fix = |logo| Fix { logo, ..choices.fix };
+        let fixes: Vec<Fix> = match choices.fix == Fix::nothing(choices.fix.logo) {
+            true => Vec::new(),
+            false => (0..large.logos.count()).map(fix).collect(),
+        };
+        let mut wide = large.sheet.clone();
+        add_bleed(&mut wide, pixels(choices.size.bleed) * rx as f32, &large.logos, &fixes);
+        let mut sheet = made.after.sheet().clone();
+        let (w, lw, lh) = (sheet.width, wide.width, wide.height);
+        let own = &self.sheet.pixels;
+        sheet.pixels.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+            for (x, pixel) in row.iter_mut().enumerate() {
+                // Only the bleed, where there was nothing.
+                if pixel[4] == 0 || own[y * w + x][4] > 0 {
+                    continue;
+                }
+                let bx = ll + (x as f64 + 0.5 - sl) * rx;
+                let by = lt + (y as f64 + 0.5 - st) * ry;
+                if bx < 0.0 || by < 0.0 || bx >= lw as f64 || by >= lh as f64 {
+                    continue;
+                }
+                // The nearest one, so that the colours stay real colours.
+                let there = wide.pixels[by as usize * lw + bx as usize];
+                if there[4] > 0 {
+                    pixel[..4].copy_from_slice(&there[..4]);
+                }
+            }
+        });
+        made.after = Arc::new(Preview::new(sheet));
+        made
+    }
+
     /// The part of the logo that matters most: the one with the worst bleed, or else the
     /// largest.
     fn main_part(&self) -> usize {
@@ -306,7 +375,11 @@ impl Placed {
 }
 
 pub fn make(source: &Source, choices: &Choices) -> Result<Made, String> {
-    Ok(Placed::new(source, choices)?.make(choices))
+    let own = Placed::new(source, choices)?;
+    match choices.of_largest() {
+        Some(largest) => Ok(own.make_like(&Placed::new(source, &largest)?, choices)),
+        None => Ok(own.make(choices)),
+    }
 }
 
 /// Left, top, right and bottom of everything that gets bleed.
@@ -477,7 +550,7 @@ mod tests {
         assert!((own.cm - cm(200.0)).abs() < 0.001 && own.name() == "1.7 cm tall");
 
         // At its own size nothing changes. The bleed of 11.8 pixels needs 12.
-        let made = make(&source, &Choices { size: own, fix: Fix::nothing(0), trim: true }).unwrap();
+        let made = make(&source, &Choices { size: own, fix: Fix::nothing(0), trim: true, like: None }).unwrap();
         let sheet = made.after.sheet();
         assert_eq!((sheet.width, sheet.height, made.logo), (424, 224, [12, 12, 412, 212]));
         assert_eq!(sheet.pixels[100 * 424 + 200], [0, 250, 250, 0, 255]);
@@ -489,7 +562,7 @@ mod tests {
         // Three times as large, by its width and with other bleed.
         for times in [3.0, 0.5] {
             let size = Size { tall: false, cm: cm(400.0 * times), bleed: 2.0 };
-            let made = make(&source, &Choices { size, fix: Fix::nothing(0), trim: true }).unwrap();
+            let made = make(&source, &Choices { size, fix: Fix::nothing(0), trim: true, like: None }).unwrap();
             let [left, top, right, bottom] = made.logo;
             // The soft edge of a larger one counts for a pixel on both sides.
             assert!((right - left).abs_diff((400.0 * times) as usize) <= 2, "{:?}", made.logo);
@@ -506,7 +579,7 @@ mod tests {
     fn no_bleed_at_all_can_be_chosen() {
         let source = logo();
         let size = source.own_size(true, 0.0, true);
-        let made = make(&source, &Choices { size, fix: Fix::nothing(0), trim: true }).unwrap();
+        let made = make(&source, &Choices { size, fix: Fix::nothing(0), trim: true, like: None }).unwrap();
         let sheet = made.after.sheet();
         assert_eq!((sheet.width, sheet.height, made.logo), (400, 200, [0, 0, 400, 200]));
     }
@@ -515,14 +588,14 @@ mod tests {
     fn the_empty_space_can_stay() {
         let source = logo();
         let size = Size { bleed: 5.0, ..source.own_size(false, 0.0, false) };
-        let (sheet, logo) = source.place(&Choices { size, fix: Fix::nothing(0), trim: false }).unwrap();
+        let (sheet, logo) = source.place(&Choices { size, fix: Fix::nothing(0), trim: false, like: None }).unwrap();
         // It had 60 pixels on the left, and needs 60 and some more.
         let grow = (sheet.width - 900) / 2;
         assert!((1..8).contains(&grow) && sheet.height == 700 + 2 * grow);
         assert_eq!(logo, [60 + grow, 100 + grow, 460 + grow, 300 + grow]);
         // Otherwise the page stays as it was.
         let size = Size { bleed: 2.0, ..size };
-        let (sheet, _) = source.place(&Choices { size, fix: Fix::nothing(0), trim: false }).unwrap();
+        let (sheet, _) = source.place(&Choices { size, fix: Fix::nothing(0), trim: false, like: None }).unwrap();
         assert!(sheet.pixels == source.preview.sheet().pixels);
     }
 

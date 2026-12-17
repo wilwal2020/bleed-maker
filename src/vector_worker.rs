@@ -140,7 +140,7 @@ fn save(todo: ToSave, saving: &Saving, made: &mut Made) -> Result<Vec<PathBuf>, 
     let area = drawing.area();
     let size = (drawing.width, drawing.height);
     let mask = output.mask.then(|| (Cow::Borrowed(&drawing.mask[..]), size));
-    let mut parts = Parts { original, art: None, mask, line_up: LineUp::NOTHING };
+    let mut parts = Parts { original, art: None, mask, line_up: LineUp::NOTHING, keep: None };
     let drawing = match output.trim {
         true => {
             parts = parts.cropped(area, output);

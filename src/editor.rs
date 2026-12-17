@@ -433,6 +433,9 @@ impl Editor {
                 News::Found(Some(at)) if at < self.draft.cut.points.len() => {
                     self.remember();
                     self.draft.cut.points.remove(at);
+                    if at < self.draft.cut.within.len() {
+                        self.draft.cut.within.remove(at);
+                    }
                 }
                 News::Separated(made) => {
                     self.separating -= 1;
@@ -602,7 +605,8 @@ impl Editor {
     }
 
     fn remember(&mut self) {
-        let edits = (left_out(&self.draft), self.draft.cut.points.clone(), self.draft.erased.clone(), self.draft.no_bleed.clone());
+        let points = (self.draft.cut.points.clone(), self.draft.cut.within.clone());
+        let edits = (left_out(&self.draft), points, self.draft.erased.clone(), self.draft.no_bleed.clone());
         self.before.push(Step::Edit(edits, self.chosen()));
     }
 
@@ -634,7 +638,8 @@ impl Editor {
         }
         let chosen = match self.before.pop() {
             Some(Step::Edit(((hidden, holes), points, erased, no_bleed), chosen)) => {
-                (self.draft.hidden, self.draft.holes, self.draft.cut.points, self.draft.erased) = (hidden, holes, points, erased);
+                (self.draft.hidden, self.draft.holes, self.draft.erased) = (hidden, holes, erased);
+                (self.draft.cut.points, self.draft.cut.within) = points;
                 self.draft.no_bleed = no_bleed;
                 chosen
             }
@@ -702,7 +707,9 @@ impl Editor {
                 _ => None,
             };
             if tool_button(ui, kind, self.kind == kind, why).clicked() && self.kind != kind {
-                if !(kind.selects() && self.kind.selects() && self.closed) {
+                // A selection stays for the background, which then only goes inside it.
+                let keeps = |kind: Kind| kind.selects() || kind == Kind::Background;
+                if !(keeps(kind) && keeps(self.kind) && self.closed) {
                     self.let_go();
                 }
                 self.kind = kind;
@@ -830,6 +837,7 @@ impl Editor {
             if ui.add_enabled(!self.draft.is_empty(), Button::new("Start over")).on_hover_text(about).clicked() {
                 self.remember();
                 (self.draft.hidden, self.draft.holes, self.draft.cut.points, self.draft.erased) = Default::default();
+                self.draft.cut.within.clear();
                 (self.draft.no_bleed, self.draft.no_marks) = Default::default();
             }
         });
@@ -840,6 +848,11 @@ impl Editor {
             ui.add(Label::new(RichText::new(text).weak()).wrap());
         };
         say(ui, "Click the background in the image to make it see-through. Click there again to bring it back.");
+        if self.closed {
+            ui.add_space(4.0);
+            let text = "Only inside what is selected, so other logos keep their background. Press Escape to use the whole image";
+            ui.add(Label::new(RichText::new(text).color(look(ui).accent)).wrap());
+        }
         ui.add_space(10.0);
         if self.is_pdf() {
             self.background_button(ui);
@@ -970,6 +983,17 @@ impl Editor {
         } else {
             let over = canvas.response.hover_pos().filter(|_| !moving).map(on_sheet);
             self.point(ui, &canvas, &spot, sheet, over);
+            if self.kind == Kind::Background && self.closed {
+                // What the background is taken away inside.
+                let scale = ui.ctx().pixels_per_point();
+                let painter = ui.painter().with_clip_rect(canvas.space);
+                for area in self.selected() {
+                    let mut points: Vec<Pos2> = area.iter().map(|&[x, y]| spot.in_window(vec2(x, y) * sheet, scale)).collect();
+                    points.extend(points.first().copied());
+                    painter.add(Shape::line(points.clone(), Stroke::new(1.5, Color32::WHITE)));
+                    painter.extend(Shape::dashed_line(&points, Stroke::new(1.5, Color32::BLACK), 5.0, 5.0));
+                }
+            }
             if self.kind == Kind::Background && !moving {
                 badge = Some(Badge::Wand);
             }
@@ -1252,7 +1276,12 @@ impl Editor {
         let Some(at) = pixel_at([shown.width, shown.height], over) else { return };
         if shown.pixels[at][4] > 0 {
             self.remember();
-            self.draft.cut.points.push(over);
+            // Only inside what is selected, so that other logos keep their background.
+            let within = if self.closed { self.selected() } else { Vec::new() };
+            let cut = &mut self.draft.cut;
+            cut.within.resize(cut.points.len(), Vec::new());
+            cut.points.push(over);
+            cut.within.push(within);
         } else if !self.draft.cut.points.is_empty() {
             let _ = self.todo.send(Todo::Find { at: over, cut: self.draft.cut.clone() });
         }
@@ -1329,7 +1358,7 @@ struct Chosen {
 enum Step {
     /// What was left out, the clicks on the background, what was deleted, the areas without
     /// bleed, and what was selected.
-    Edit((LeftOut, Vec<[f32; 2]>, Vec<Erase>, Vec<Vec<[f32; 2]>>), Chosen),
+    Edit((LeftOut, (Vec<[f32; 2]>, Vec<Vec<Vec<[f32; 2]>>>), Vec<Erase>, Vec<Vec<[f32; 2]>>), Chosen),
     Selection(Chosen),
 }
 

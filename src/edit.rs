@@ -99,6 +99,9 @@ pub fn erased(width: usize, height: usize, all: &[Erase]) -> Option<Vec<bool>> {
 pub struct Cut {
     /// Where it was clicked, from 0 to 1 across and down the picture.
     pub points: Vec<[f32; 2]>,
+    /// For each click, what was selected then: the background only goes inside that.
+    /// Nothing for the whole picture.
+    pub within: Vec<Vec<Vec<[f32; 2]>>>,
     /// How different a colour may be to still belong to it, from 0 to 100.
     pub tolerance: f32,
     /// Also where that colour is closed in by something else.
@@ -122,7 +125,7 @@ pub const MOST_SHAVE: f32 = 8.0;
 
 impl Default for Cut {
     fn default() -> Self {
-        Self { points: Vec::new(), tolerance: 12.0, everywhere: false, repair: 2, smooth: 0.0, feather: 0.0, shave: 0.0 }
+        Self { points: Vec::new(), within: Vec::new(), tolerance: 12.0, everywhere: false, repair: 2, smooth: 0.0, feather: 0.0, shave: 0.0 }
     }
 }
 
@@ -425,7 +428,13 @@ fn background(wide: usize, colours: &[Colour], opacity: &[u8], seen: &(impl Fn(C
     let high = colours.len() / wide;
     let (mut gone, mut behind) = (vec![0_u8; colours.len()], Vec::new());
     let much = cut.tolerance / 100.0 * 255.0 + 0.5;
-    for &[x, y] in cut.points.iter().take(250) {
+    for (click, &[x, y]) in cut.points.iter().enumerate().take(250) {
+        // Only inside what was selected for this click, if anything was.
+        let outlines = cut.within.get(click).filter(|outlines| !outlines.is_empty());
+        let inside = outlines.and_then(|outlines| {
+            let all: Vec<Erase> = outlines.iter().map(|outline| Erase { outline: outline.clone(), outside: false }).collect();
+            erased(wide, high, &all)
+        });
         let place = |v: f32, size: usize| ((v * size as f32) as usize).min(size - 1);
         let (x, y) = (place(x, wide), place(y, high));
         // One pixel can be off, so its neighbours count as well.
@@ -446,7 +455,7 @@ fn background(wide: usize, colours: &[Colour], opacity: &[u8], seen: &(impl Fn(C
         behind.push(like);
         let number = behind.len() as u8;
         let fits = |at: usize| {
-            opacity[at] > 0 && seen(colours[at]).iter().zip(like).all(|(a, b)| (a - b).abs() <= much)
+            inside.as_ref().is_none_or(|inside| inside[at]) && opacity[at] > 0 && seen(colours[at]).iter().zip(like).all(|(a, b)| (a - b).abs() <= much)
         };
         if cut.everywhere {
             gone.par_iter_mut().enumerate().filter(|(at, gone)| **gone == 0 && fits(*at)).for_each(|(_, gone)| *gone = number);
@@ -489,7 +498,8 @@ fn background(wide: usize, colours: &[Colour], opacity: &[u8], seen: &(impl Fn(C
 /// Whether the background is gone at this place, and the click that did it.
 pub fn click_at(wide: usize, colours: &[Colour], opacity: &[u8], seen: impl Fn(Colour) -> [f32; 3] + Sync, all: &Cut, at: usize) -> Option<usize> {
     (0..all.points.len()).find(|&i| {
-        let one = Cut { points: vec![all.points[i]], ..all.clone() };
+        let within = all.within.get(i).cloned().into_iter().collect();
+        let one = Cut { points: vec![all.points[i]], within, ..all.clone() };
         background(wide, colours, opacity, &seen, &one).0[at] > 0
     })
 }

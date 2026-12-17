@@ -217,7 +217,8 @@ impl App {
         });
         // How far it is.
         let all = self.in_order().map(|(item, card)| (item, card.logo(), card)).collect::<Vec<_>>();
-        let known = all.iter().filter(|(_, logo, card)| card.answer(*logo, self.wanted).is_some()).count();
+        let bleed_of = self.bleeds();
+        let known = all.iter().filter(|(item, logo, card)| card.answer(*logo, bleed_of(&item.path)).is_some()).count();
         let text = match self.settings.bad.auto {
             _ if all.is_empty() => String::new(),
             AutoFix::Pressed => String::new(),
@@ -414,10 +415,11 @@ impl App {
 
     /// Draws one logo with everything that belongs to it.
     fn show_card(&mut self, ui: &mut Ui, at: usize, number: usize) -> Option<Pressed> {
+        let bleed = self.bleed_of(&self.items[at].path);
         let item = &mut self.items[at];
         let (logo, logos) = item.cards.as_ref().map(|cards| (cards[number].logo(), cards[number].logos()))?;
         let (back, fixed, found) = (item.looking_back.contains(&logo), item.is_fixed(logo), item.is_found(logo));
-        let wanted = (self.wanted, Side::Bleed(item.shown_fix(logo)));
+        let wanted = (bleed, Side::Bleed(item.shown_fix(logo)));
         let old = fix_for(&item.fixes, logo);
         let outline = item.outline_of(logo);
         let path = &item.path;
@@ -474,7 +476,7 @@ impl App {
                 card.drawn = Some(wanted);
             }
             // Until the right one is ready the last one stays.
-            let original = (self.wanted, Side::Original(logo));
+            let original = (bleed, Side::Original(logo));
             // A held mouse button stays on this logo while it moves it, also past its edge.
             let held_here = over || canvas.response.is_pointer_button_down_on() || canvas.response.dragged();
             let wants_original = picking || held_here && canvas.held(ui, self.settings.original);
@@ -492,7 +494,11 @@ impl App {
                 // The wheel scrolls the list, unless this logo was clicked. With Ctrl it
                 // always zooms.
                 let zooms = focused && self.focus_ready && wheel.is_none() && over;
-                let spot = canvas.look(ui, &mut card.view, shown.size, 16.0, zooms);
+                // The close-ups lie along the left, so the logo fits beside them.
+                let beside = column.map_or(canvas.space, |column| {
+                    Rect::from_min_max(pos2(column.right(), canvas.space.top()), canvas.space.max)
+                });
+                let spot = canvas.part(beside).look(ui, &mut card.view, shown.size, 16.0, zooms);
                 if zooms {
                     ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
                 }
@@ -626,7 +632,7 @@ impl App {
         let place = Rect::from_min_size(pos2(left, sliders), vec2(width, f32::INFINITY));
         let outer = ui;
         // Whether Auto fix has its settings ready, or has used them, in the corner of the picture.
-        let ready = card.answer(logo, self.wanted).flatten().is_some_and(|fix| fix != Fix::nothing(logo));
+        let ready = card.answer(logo, bleed).flatten().is_some_and(|fix| fix != Fix::nothing(logo));
         let tag = match () {
             () if found => "Fixed",
             () if ready && self.settings.bad.auto != AutoFix::Pressed => "Fix ready",
@@ -724,9 +730,9 @@ impl App {
         let path = self.items[at].path.clone();
         let Some(card) = self.items[at].cards.as_ref().and_then(|cards| cards.get(card)) else { return };
         let (logo, [left, top, right, bottom]) = (card.logo(), card.shown().bad.area.map(|v| v as f32));
-        self.select(path);
+        self.select(path.clone());
         (self.shown, self.logo, self.wheel) = (Shown::Bleed, Some(logo), None);
-        let room = 2.0 * self.wanted / 25.4 * DPI as f32;
+        let room = 2.0 * self.bleed_of(&path) / 25.4 * DPI as f32;
         let size = vec2(right - left + room, bottom - top + room);
         // Above the bar with its buttons.
         let below = BUTTONS * scale;

@@ -32,24 +32,50 @@ pub enum Command {
 /// Those with more pixels aren't kept, to leave memory for something else.
 const KEEP: usize = 20_000_000;
 
-/// The last one that was placed. Its sliders may still be moving.
+/// The last ones that were placed, the latest last. Their sliders may still be moving.
+/// Two, as a smaller size is made with the largest one.
 #[derive(Default)]
-struct Last(Option<(PathBuf, Arc<Source>, Placed)>);
+struct Last(Vec<(PathBuf, Arc<Source>, Placed)>);
 
 impl Last {
-    fn get(&mut self, file: &Path, source: Arc<Source>, choices: &Choices) -> Result<&Placed, String> {
-        let fits = |(of, from, placed): &(PathBuf, Arc<Source>, Placed)| of == file && Arc::ptr_eq(from, &source) && placed.fits(choices);
-        if !self.0.as_ref().is_some_and(fits) {
-            // That one goes first, to make room.
-            self.0 = None;
-            let placed = Placed::new(&source, choices)?;
-            self.0 = Some((file.to_owned(), source, placed));
+    /// Where it is, once it is there.
+    fn find(&mut self, file: &Path, source: &Arc<Source>, choices: &Choices) -> Result<usize, String> {
+        let fits = |(of, from, placed): &(PathBuf, Arc<Source>, Placed)| of == file && Arc::ptr_eq(from, source) && placed.fits(choices);
+        if let Some(at) = self.0.iter().position(fits) {
+            let found = self.0.remove(at);
+            self.0.push(found);
+        } else {
+            // The oldest goes first, to make room.
+            if self.0.len() >= 2 {
+                self.0.remove(0);
+            }
+            let placed = Placed::new(source, choices)?;
+            self.0.push((file.to_owned(), source.clone(), placed));
         }
-        Ok(&self.0.as_ref().expect("made above").2)
+        Ok(self.0.len() - 1)
+    }
+
+    fn get(&mut self, file: &Path, source: Arc<Source>, choices: &Choices) -> Result<&Placed, String> {
+        let at = self.find(file, &source, choices)?;
+        Ok(&self.0[at].2)
+    }
+
+    /// Made like the largest size, if it isn't that.
+    fn make(&mut self, file: &Path, source: Arc<Source>, choices: &Choices) -> Result<Made, String> {
+        let Some(largest) = choices.of_largest() else { return Ok(self.get(file, source, choices)?.make(choices)) };
+        self.find(file, &source, choices)?;
+        self.find(file, &source, &largest)?;
+        let [own, large] = [0, 1].map(|at| &self.0[at].2);
+        Ok(own.make_like(large, choices))
     }
 
     fn make_room(&mut self) {
-        self.0.take_if(|(.., placed)| placed.pixels() > KEEP);
+        // The largest may stay a little longer, as the smaller ones need it.
+        self.0.retain(|(.., placed)| placed.pixels() <= KEEP * 2);
+        let total: usize = self.0.iter().map(|(.., placed)| placed.pixels()).sum();
+        if total > KEEP * 2 {
+            self.0.clear();
+        }
     }
 }
 
@@ -92,7 +118,7 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
                     Err(why) => tell(Event::Unreadable(file, why)),
                 },
                 Command::Make { file, number, source, choices } => {
-                    let result = unless_it_breaks(|| Ok(last.get(&file, source, &choices)?.make(&choices)));
+                    let result = unless_it_breaks(|| last.make(&file, source, &choices));
                     last.make_room();
                     tell(Event::Made(file, number, result));
                 }
@@ -133,8 +159,9 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
         sizes = source.first_sizes(&start, output.trim).into_iter().map(|size| (size, Fix::nothing(0), None)).collect();
     }
     let mut new = Vec::new();
+    let largest = largest_of(&source, sizes.iter().map(|(size, ..)| *size));
     for (size, fix, ready) in sizes {
-        let choices = Choices { size, fix, trim: output.trim };
+        let choices = Choices { size, fix, trim: output.trim, like: largest };
         let result = ready.filter(|ready| ready.choices == choices).map_or_else(|| make(&source, &choices), Ok)?;
         let original = match output.original {
             true => {
@@ -152,7 +179,7 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
         if pieces.len() > 1 && saving.apart_single_files {
             let original = original.as_ref().filter(|original| (original.width, original.height) == (sheet.width, sheet.height));
             let mask = output.mask.then_some(&result.mask[..]);
-            worker::save_each(&file, &label, saving, output, made, sheet, &pieces, original, mask, &mut new)?;
+            worker::save_each(&file, &label, saving, output, made, sheet, &pieces, original, mask, None, &mut new)?;
             continue;
         }
         let group = (pieces.len() > 1).then(|| Group { sheet, pieces: worker::grouped(sheet, &pieces, [0, 0]) });
@@ -162,10 +189,21 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
             art: output.bleed.then_some(art),
             mask: output.mask.then_some((Cow::Borrowed(&result.mask[..]), (sheet.width, sheet.height))),
             line_up: LineUp::NOTHING,
+            keep: None,
         };
         save_files(&file, &label, saving, output, made, parts, &mut new)?;
     }
     Ok(new)
+}
+
+/// The largest of these sizes, if there is more than one.
+pub fn largest_of(source: &Source, sizes: impl Iterator<Item = Size>) -> Option<Size> {
+    let all: Vec<Size> = sizes.collect();
+    let area = |size: &Size| {
+        let [wide, high] = source.both_sides(*size);
+        wide * high
+    };
+    (all.len() > 1).then(|| all.iter().copied().max_by(|a, b| area(a).total_cmp(&area(b)))).flatten()
 }
 
 #[cfg(test)]
