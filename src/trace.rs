@@ -27,6 +27,15 @@ const SHORT_ROOM: f64 = 1.5;
 /// Corners: how far to look along both sides, and how sharp the turn must be.
 const ARM: f64 = 6.0;
 const SHARP: f64 = 0.65; // radians, 37 degrees
+/// In an enlarged picture the arms are longer by the enlargement to this power.
+const ARM_GROWS: f64 = 0.75;
+/// Where sides meet only this far from the corner, the corner is moved there. In
+/// enlarged pictures it may be further, as they are rounded over more pixels.
+const MEETS: f64 = 1.2;
+const ROUNDING: f64 = 0.6;
+/// The edge next to a corner that was moved is left alone this far, as a share of how
+/// far the corner was moved.
+const ROUNDED: f64 = 2.5;
 /// How far along the edge to look for its direction.
 const DIRECTION: f64 = 9.0;
 /// Looks further than that where the edge is this jagged.
@@ -117,9 +126,15 @@ pub fn trace(sheet: &Sheet) -> Vec<Shape> {
 
 /// Traces where a value from 0 to 255 goes past the middle.
 pub fn trace_values(width: usize, height: usize, value: impl Fn(usize) -> u8 + Sync) -> Vec<Shape> {
+    trace_enlarged(width, height, 1.0, value)
+}
+
+/// As `trace_values`, for a picture that was made this many times larger, so that its
+/// corners are rounded off over more pixels.
+pub fn trace_enlarged(width: usize, height: usize, times: f64, value: impl Fn(usize) -> u8 + Sync) -> Vec<Shape> {
     let mut outlines = outlines(width as i64, height as i64, value);
     outlines.retain(|points| area(points).abs() >= SPECK);
-    outlines.into_par_iter().map(|points| Outline::new(points).fit()).collect()
+    outlines.into_par_iter().map(|points| Outline::new(points, times.max(1.0)).fit()).collect()
 }
 
 fn area(points: &[Point]) -> f64 {
@@ -265,10 +280,12 @@ struct Outline {
     around: f64,
     /// How far the path may be from each point.
     room: Vec<f64>,
+    /// How many times larger the picture was made.
+    times: f64,
 }
 
 impl Outline {
-    fn new(points: Vec<Point>) -> Self {
+    fn new(points: Vec<Point>, times: f64) -> Self {
         let mut far = Vec::with_capacity(points.len());
         let mut total = 0.0;
         for (i, &point) in points.iter().enumerate() {
@@ -276,7 +293,12 @@ impl Outline {
             total += distance(point, points[(i + 1) % points.len()]);
         }
         let room = vec![CLOSE; points.len()];
-        Self { points, far, around: total, room }
+        Self { points, far, around: total, room, times }
+    }
+
+    /// How far to look along both sides of a corner.
+    fn arm(&self) -> f64 {
+        ARM * self.times.powf(ARM_GROWS)
     }
 
     fn wrap(&self, i: isize) -> usize {
@@ -309,8 +331,22 @@ impl Outline {
         let corners = self.corners();
         self.measure_jaggedness(&corners);
         let count = self.points.len();
-        // Corners move to where their sides meet, the rest stays where it is.
+        // Corners move to where their sides meet, the rest stays where it is. The
+        // pixels rounded the edge off next to such a corner, so the path doesn't
+        // have to follow it there.
         for &(i, place) in &corners {
+            if place != self.points[i] {
+                let zone = (MEETS * self.times).max(ROUNDED * distance(place, self.points[i]));
+                for step in [-1, 1] {
+                    for k in 1..count as isize / 2 {
+                        let j = self.wrap(i as isize + step * k);
+                        if corners.iter().any(|c| c.0 == j) || distance(self.points[j], place) > zone {
+                            break;
+                        }
+                        self.room[j] = f64::INFINITY;
+                    }
+                }
+            }
             self.points[i] = place;
         }
         let mut stops: Vec<usize> = corners.iter().map(|&(i, _)| i).collect();
@@ -340,7 +376,7 @@ impl Outline {
     /// Where the edge turns sharply, and the exact place of each corner.
     fn corners(&self) -> Vec<(usize, Point)> {
         let count = self.points.len();
-        if self.around < 4.0 * ARM {
+        if self.around < 4.0 * self.arm() {
             return Vec::new();
         }
         let turn = |i: usize, reach: f64| -> f64 {
@@ -353,19 +389,19 @@ impl Outline {
                 _ => 0.0,
             }
         };
-        let turns: Vec<f64> = (0..count).into_par_iter().with_min_len(MANY).map(|i| turn(i, ARM)).collect();
+        let turns: Vec<f64> = (0..count).into_par_iter().with_min_len(MANY).map(|i| turn(i, self.arm())).collect();
         let mut found = Vec::new();
         for i in 0..count {
             if turns[i] < SHARP {
                 continue;
             }
             let sharpest = |step| {
-                self.side(i, step, ARM * 0.7)
+                self.side(i, step, self.arm() * 0.7)
                     .into_iter()
                     .all(|j| turns[j] < turns[i] || (turns[j] == turns[i] && j > i))
             };
             // On a curve the turn is spread out, at a corner it is all in one place.
-            if sharpest(-1) && sharpest(1) && turn(i, ARM / 2.0) > turns[i] * 0.62 {
+            if sharpest(-1) && sharpest(1) && turn(i, self.arm() / 2.0) > turns[i] * 0.62 {
                 found.push((i, self.meeting_point(i).unwrap_or(self.points[i])));
             }
         }
@@ -374,11 +410,19 @@ impl Outline {
 
     /// Where the two sides of a corner would meet if they carried on.
     fn meeting_point(&self, corner: usize) -> Option<Point> {
+        // Sharp corners are rounded off further along their sides, so look further
+        // out if the sides aren't straight close by.
+        [1.0, 2.0, 3.5].into_iter().find_map(|further| self.meeting_beyond(corner, further))
+    }
+
+    fn meeting_beyond(&self, corner: usize, further: f64) -> Option<Point> {
+        let here = self.points[corner];
+        let skip = MEETS * self.times.powf(ARM_GROWS) * further;
         let line = |step| {
             let points: Vec<Point> = self
-                .side(corner, step, ARM)
+                .side(corner, step, self.arm() + skip)
                 .into_iter()
-                .filter(|&i| distance(self.points[i], self.points[corner]) > 1.2)
+                .filter(|&i| distance(self.points[i], here) > skip)
                 .map(|i| self.points[i])
                 .collect();
             straight_line(&points)
@@ -390,7 +434,14 @@ impl Outline {
         }
         let gap = minus(b, a);
         let meet = along(a, along_a, (gap[0] * along_b[1] - gap[1] * along_b[0]) / cross);
-        (distance(meet, self.points[corner]) < 1.2).then_some(meet)
+        // Enlarged pictures are rounded off more, and sharp corners the most.
+        let away = |middle: Point, direction: Point| {
+            if dot(minus(middle, here), direction) < 0.0 { [-direction[0], -direction[1]] } else { direction }
+        };
+        let inside = dot(away(a, along_a), away(b, along_b)).clamp(-1.0, 1.0).acos();
+        let half = (inside / 2.0).sin().max(0.2);
+        let reach = MEETS + ROUNDING * (self.times - 1.0) * (1.0 / half - 0.5);
+        (distance(meet, here) < reach).then_some(meet)
     }
 
     /// Straight pixel steps can't be followed exactly without making the path

@@ -17,7 +17,7 @@ use crate::{
     image_file,
     preview::{Look, screen},
     sheet::{DPI, Pixel, Sheet, paint_over},
-    trace::{Point, Segment, Shape, trace_values},
+    trace::{Point, Segment, Shape, trace_enlarged},
 };
 
 /// How far colours carry on underneath others, in pixels.
@@ -261,7 +261,7 @@ impl Source {
         let bleed = pixels(choices.bleed);
         let edge = bleed.ceil() as usize + 2;
         let (wide, high) = (w + 2 * edge, h + 2 * edge);
-        let mut large = Flat::new(wide, high);
+        let mut large = Flat::new(wide, high, w as f64 / self.size.0.max(1) as f64);
         for y in 0..h {
             for x in 0..w {
                 let (from, to) = (y * w + x, (y + edge) * wide + x + edge);
@@ -282,7 +282,7 @@ impl Source {
             (fine != EMPTY).then(|| self.colours.fine[fine as usize].0)
         });
 
-        let outline = trace_values(wide, high, |at| large.value(at, large.colours[at] != EMPTY, |c| c != EMPTY));
+        let outline = trace_enlarged(wide, high, large.times, |at| large.value(at, large.colours[at] != EMPTY, |c| c != EMPTY));
         large.add_bleed(bleed);
         let layers = large.layers(swatches.len());
 
@@ -615,14 +615,17 @@ struct Flat {
     share: Vec<u8>,
     /// Next to a colour it flows into without a real edge.
     shading: Vec<bool>,
+    /// How many times larger the image was made than it is in the file.
+    times: f64,
 }
 
 impl Flat {
-    fn new(w: usize, h: usize) -> Self {
+    fn new(w: usize, h: usize, times: f64) -> Self {
         let count = w * h;
         Self {
             w,
             h,
+            times,
             colours: vec![EMPTY; count],
             other: vec![UNKNOWN; count],
             share: vec![255; count],
@@ -757,7 +760,7 @@ impl Flat {
             self.value(place, inside[at], |c| c == me || above(c))
         };
         let values: Vec<u8> = (0..near.len()).map(value).collect();
-        let shapes = trace_values(wide, high, |at| values[at]);
+        let shapes = trace_enlarged(wide, high, self.times, |at| values[at]);
         shapes.into_iter().map(|shape| moved(shape, |[x, y]| [x + left as f64, y + top as f64])).collect()
     }
 }
@@ -1062,7 +1065,7 @@ const ENOUGH: u32 = 1600;
 /// controls. The shapes are just as smooth.
 const PLENTY: f64 = 8e6;
 
-fn prepare(mut picture: image::RgbaImage, dpi: f64) -> Source {
+pub fn prepare(mut picture: image::RgbaImage, dpi: f64) -> Source {
     let (w, h) = picture.dimensions();
     let times = (ENOUGH / w.max(h).max(1)).clamp(1, 3);
     let smaller = (PLENTY / (f64::from(w) * f64::from(h))).sqrt();
@@ -1144,6 +1147,27 @@ mod tests {
             assert!(mixed <= 2, "{zoom}: {opacity:?}");
             let edge = (from[0] as f32 + opacity.iter().map(|&v| f32::from(v) / 255.0).sum::<f32>()) / zoom;
             assert!((edge - 1500.0).abs() < 0.6 + 1.0 / zoom, "{zoom}: {edge}");
+        }
+    }
+
+    #[test]
+    fn small_pictures_keep_square_corners() {
+        // A box with edges between pixels, in a picture small enough to be enlarged.
+        let cover = |from: f32, to: f32, at: u32| (to.min(at as f32 + 1.0) - from.max(at as f32)).clamp(0.0, 1.0);
+        let picture = image::RgbaImage::from_fn(150, 40, |x, y| {
+            let part = cover(7.5, 142.5, x) * cover(7.4, 22.4, y);
+            image::Rgba([0, 48, 73, (part * 255.0).round() as u8])
+        });
+        let source = prepare(picture, DPI);
+        let drawing = source.draw(&Choices::new(&source, 0.0));
+        let shapes = &drawing.layers[0].shapes;
+        assert_eq!(shapes.len(), 1);
+        let corners: Vec<Point> = points(&shapes[0]).map(|[x, y]| [x / drawing.scale / 3.0, y / drawing.scale / 3.0]).collect();
+        assert!(shapes[0].segments.iter().all(|s| matches!(s, Segment::Line(_))), "{:?}", shapes[0].segments);
+        assert_eq!(corners.len(), 4, "{corners:?}");
+        for [x, y] in corners {
+            let near = |v: f64, a: f64, b: f64| (v - a).abs() < 0.15 || (v - b).abs() < 0.15;
+            assert!(near(x, 7.5, 142.5) && near(y, 7.4, 22.4), "{x} {y}");
         }
     }
 

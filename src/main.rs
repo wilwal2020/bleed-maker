@@ -60,6 +60,8 @@ mod space;
 mod theme;
 mod thumb;
 mod trace;
+#[cfg(test)]
+mod vector_bench;
 mod twins;
 mod vector;
 mod vector_mode;
