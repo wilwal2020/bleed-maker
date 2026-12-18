@@ -1171,6 +1171,28 @@ mod tests {
         }
     }
 
+    #[test]
+    fn thin_lines_keep_square_ends() {
+        // A bar four pixels thick, and a dot: the bar's ends are square, the dot round.
+        let cover = |from: f32, to: f32, at: u32| (to.min(at as f32 + 1.0) - from.max(at as f32)).clamp(0.0, 1.0);
+        let picture = image::RgbaImage::from_fn(1000, 40, |x, y| {
+            let bar = cover(100.3, 400.3, x) * cover(10.4, 14.4, y);
+            let dot = ((x as f32 + 0.5 - 600.0).hypot(y as f32 + 0.5 - 20.0) - 3.75 + 0.5).clamp(0.0, 1.0);
+            image::Rgba([0, 0, 0, ((bar + 1.0 - dot).min(1.0) * 255.0).round() as u8])
+        });
+        let source = prepare(picture, DPI);
+        let drawing = source.draw(&Choices::new(&source, 0.0));
+        let mut shapes = drawing.layers[0].shapes.clone();
+        shapes.sort_by(|a, b| a.start[0].total_cmp(&b.start[0]));
+        let [bar, dot] = &shapes[..] else { panic!("{shapes:?}") };
+        // Every corner is there, close to where it should be.
+        let ends: Vec<Point> = points(bar).map(|p| p.map(|v| v / drawing.scale)).collect();
+        for corner in [[100.3, 10.4], [100.3, 14.4], [400.3, 10.4], [400.3, 14.4]] {
+            assert!(ends.iter().any(|&end| (end[0] - corner[0]).hypot(end[1] - corner[1]) < 0.6), "{corner:?} {:?}", bar.segments);
+        }
+        assert!(dot.segments.len() >= 4 && dot.segments.iter().all(|s| matches!(s, Segment::Curve(..))), "{:?}", dot.segments);
+    }
+
     /// Set VECTOR_IN to see how long a window full of a real image takes.
     #[test]
     #[ignore = "needs real images"]

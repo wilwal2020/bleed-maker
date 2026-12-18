@@ -46,6 +46,9 @@ const STEPPED: f64 = 0.12;
 /// leave specks and slivers in it.
 const NARROWEST_HOLE: f64 = 6.0;
 
+/// Round shapes shorter than this all the way round are small dots.
+const DOT: f64 = 100.0;
+
 /// How many points are worth another thread.
 const MANY: usize = 256;
 
@@ -343,7 +346,8 @@ impl Outline {
                         if corners.iter().any(|c| c.0 == j) || distance(self.points[j], place) > zone {
                             break;
                         }
-                        self.room[j] = f64::INFINITY;
+                        // It can't be further from the corner than this.
+                        self.room[j] = self.room[j].max(distance(self.points[j], place) + CLOSE);
                     }
                 }
             }
@@ -373,10 +377,33 @@ impl Outline {
         Shape { start, segments }
     }
 
-    /// Where the edge turns sharply, and the exact place of each corner.
+    /// Where the edge turns sharply, and the exact place of each corner. Corners close
+    /// together, as at the end of a thin line, are only told apart by looking less far,
+    /// and are kept if their sides can be followed to where they meet.
     fn corners(&self) -> Vec<(usize, Point)> {
+        let mut found = self.corners_within(self.arm(), false);
+        for arm in [ARM, ARM / 2.0] {
+            if arm >= self.arm() {
+                continue;
+            }
+            let near = |i: usize, j: usize| self.between(i, j).min(self.between(j, i)) < arm;
+            let closer = self.corners_within(arm, true);
+            // A corner whose sides didn't meet is two corners close together.
+            found.retain(|&(j, place)| place != self.points[j] || !closer.iter().any(|&(i, _)| near(i, j)));
+            let before = found.len();
+            for (i, place) in closer {
+                if !found[..before].iter().any(|&(j, _)| near(i, j)) {
+                    found.push((i, place));
+                }
+            }
+        }
+        found.sort_by_key(|&(i, _)| i);
+        found
+    }
+
+    fn corners_within(&self, arm: f64, must_meet: bool) -> Vec<(usize, Point)> {
         let count = self.points.len();
-        if self.around < 4.0 * self.arm() {
+        if self.around < 4.0 * arm {
             return Vec::new();
         }
         let turn = |i: usize, reach: f64| -> f64 {
@@ -389,38 +416,63 @@ impl Outline {
                 _ => 0.0,
             }
         };
-        let turns: Vec<f64> = (0..count).into_par_iter().with_min_len(MANY).map(|i| turn(i, self.arm())).collect();
+        let turns: Vec<f64> = (0..count).into_par_iter().with_min_len(MANY).map(|i| turn(i, arm)).collect();
         let mut found = Vec::new();
         for i in 0..count {
             if turns[i] < SHARP {
                 continue;
             }
             let sharpest = |step| {
-                self.side(i, step, self.arm() * 0.7)
+                self.side(i, step, arm * 0.7)
                     .into_iter()
                     .all(|j| turns[j] < turns[i] || (turns[j] == turns[i] && j > i))
             };
             // On a curve the turn is spread out, at a corner it is all in one place.
-            if sharpest(-1) && sharpest(1) && turn(i, self.arm() / 2.0) > turns[i] * 0.62 {
-                found.push((i, self.meeting_point(i).unwrap_or(self.points[i])));
+            // Corners close together are rounded off by more of their arms, but they
+            // must meet as well.
+            let spread = if must_meet { 0.4 } else { 0.62 };
+            if sharpest(-1) && sharpest(1) && turn(i, arm / 2.0) > turns[i] * spread {
+                match self.meeting_point(i, arm) {
+                    // Small round dots turn sharply too, but then no side is straight.
+                    Some(_) if must_meet && !self.straight_side(i) => {}
+                    Some(place) => found.push((i, place)),
+                    None if !must_meet => found.push((i, self.points[i])),
+                    None => {}
+                }
             }
         }
         found
     }
 
-    /// Where the two sides of a corner would meet if they carried on.
-    fn meeting_point(&self, corner: usize) -> Option<Point> {
-        // Sharp corners are rounded off further along their sides, so look further
-        // out if the sides aren't straight close by.
-        [1.0, 2.0, 3.5].into_iter().find_map(|further| self.meeting_beyond(corner, further))
+    /// Whether one side of a corner stays straight as far as corners are usually looked for.
+    fn straight_side(&self, corner: usize) -> bool {
+        [-1, 1].into_iter().any(|step| {
+            let here = self.points[corner];
+            let skip = MEETS * self.times.powf(ARM_GROWS);
+            let side: Vec<Point> = self
+                .side(corner, step, self.arm() + skip)
+                .into_iter()
+                .map(|i| self.points[i])
+                .filter(|&p| distance(p, here) > skip)
+                .collect();
+            side.len() >= 3 && distance(side[0], side[side.len() - 1]) > self.arm() * 0.8 && straight_line(&side).is_some()
+        })
     }
 
-    fn meeting_beyond(&self, corner: usize, further: f64) -> Option<Point> {
+    /// Where the two sides of a corner would meet if they carried on.
+    fn meeting_point(&self, corner: usize, arm: f64) -> Option<Point> {
+        // Sharp corners are rounded off further along their sides, so look further
+        // out if the sides aren't straight close by.
+        let tries: &[f64] = if arm < ARM { &[0.5, 1.0, 2.0] } else { &[1.0, 2.0, 3.5] };
+        tries.iter().find_map(|&further| self.meeting_beyond(corner, arm, further))
+    }
+
+    fn meeting_beyond(&self, corner: usize, arm: f64, further: f64) -> Option<Point> {
         let here = self.points[corner];
-        let skip = MEETS * self.times.powf(ARM_GROWS) * further;
+        let skip = MEETS * arm / ARM * further;
         let line = |step| {
             let points: Vec<Point> = self
-                .side(corner, step, self.arm() + skip)
+                .side(corner, step, arm + skip)
                 .into_iter()
                 .filter(|&i| distance(self.points[i], here) > skip)
                 .map(|i| self.points[i])
@@ -456,10 +508,47 @@ impl Outline {
             .with_min_len(MANY)
             .map(|i| {
                 let near = self.near(i, DIRECTION, |j| is_corner[j]);
-                let off = self.curve_through(i, &near).map_or(0.0, |bend| bend.off);
+                let off = self.steps(i, &near).unwrap_or(0.0);
                 (CLOSE + off * JAGGED).min(FURTHEST)
             })
             .collect();
+    }
+
+    /// How far nearby points are off a smooth bend through them, on average. A bend
+    /// that tightens, as where a straight edge goes round the end of a line, is smooth too:
+    /// only pixel steps count.
+    fn steps(&self, i: usize, near: &[usize]) -> Option<f64> {
+        if near.len() < 6 {
+            return self.curve_through(i, near).map(|bend| bend.off);
+        }
+        let at = |j: usize| {
+            let ahead = self.between(i, j);
+            if ahead > self.around / 2.0 { ahead - self.around } else { ahead }
+        };
+        // Least squares for p(t) = a + b t + c t2 + d t3, for x and y at once.
+        let mut sums = [[0.0; 4]; 4];
+        let mut right = [[0.0; 4]; 2];
+        for &j in near {
+            let t = at(j);
+            let powers = [1.0, t, t * t, t * t * t];
+            for r in 0..4 {
+                for c in 0..4 {
+                    sums[r][c] += powers[r] * powers[c];
+                }
+                right[0][r] += powers[r] * self.points[j][0];
+                right[1][r] += powers[r] * self.points[j][1];
+            }
+        }
+        let [x, y] = [solve(sums, right[0])?, solve(sums, right[1])?];
+        let off: f64 = near
+            .iter()
+            .map(|&j| {
+                let t = at(j);
+                let place = |c: [f64; 4]| c[0] + t * (c[1] + t * (c[2] + t * c[3]));
+                distance([place(x), place(y)], self.points[j]).powi(2)
+            })
+            .sum();
+        Some((off / near.len() as f64).sqrt())
     }
 
     /// Points on both sides of a point, stopping at `stop`.
@@ -542,7 +631,12 @@ impl Outline {
             }
             self.fit_curve(part, begin, finish, room)
         };
+        // A small dot needs four curves to stay round.
+        let longest = if smooth && self.around < DOT { (end / 4).max(2) } else { end };
         let piece = |from: usize, to: usize| {
+            if to - from > longest {
+                return None;
+            }
             let find = || piece_within(from, to, 1.0);
             *known_pieces.borrow_mut().entry((from as u64) << 32 | to as u64).or_insert_with(find)
         };
@@ -593,7 +687,9 @@ impl Outline {
             k += 1;
         }
         // Tiny pieces are only there to follow pixel steps.
-        let loose = |from, to| piece(from, to).or_else(|| piece_within(from, to, SHORT_ROOM));
+        let loose = |from: usize, to: usize| {
+            piece(from, to).or_else(|| (to - from <= longest).then(|| piece_within(from, to, SHORT_ROOM)).flatten())
+        };
         let mut k = 0;
         while k + 2 < stops.len() {
             let short = |a: usize, b: usize| distance(stop(stops[a]).0, stop(stops[b]).0) < SHORT;

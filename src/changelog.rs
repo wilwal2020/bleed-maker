@@ -30,6 +30,18 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.15.2",
+        hero: "Nightcrawler",
+        date: "18 December 2026",
+        changes: &[change(
+            "Square ends on thin lines in Image to vector",
+            "The ends of thin lines, such as rules, underlines and the feet of thin letters, came out round, as \
+             their two corners are so close together. Image to vector now tells them apart, so the ends are square \
+             again, while round ends and small dots stay round. Small dots are also rounder, and the edge follows \
+             tight bends more closely, such as where a straight side goes round the end of a line.",
+        )],
+    },
+    Release {
         version: "1.15.1",
         hero: "Cyclops",
         date: "18 December 2026",

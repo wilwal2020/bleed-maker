@@ -103,12 +103,86 @@ const LOGOS: &[(&str, &str)] = &[
   <rect x="150" y="345" width="100" height="16" rx="8" fill="#c9ada7"/>
 </svg>"##,
     ),
+    (
+        "rounded",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 240">
+  <rect x="10" y="10" width="80" height="80" rx="2" fill="#5e548e"/>
+  <rect x="110" y="10" width="80" height="80" rx="5" fill="#5e548e"/>
+  <rect x="210" y="10" width="80" height="80" rx="10" fill="#5e548e"/>
+  <rect x="310" y="10" width="80" height="80" rx="20" fill="#5e548e"/>
+  <rect x="10" y="120" width="180" height="50" rx="25" fill="#e07a5f"/>
+  <rect x="210" y="120" width="180" height="50" rx="4" fill="#3d405b"/>
+  <rect x="10" y="190" width="380" height="40" rx="8" fill="#81b29a"/>
+</svg>"##,
+    ),
+    (
+        "icons",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 140" fill="none" stroke="#14213d" stroke-width="7" stroke-linecap="round" stroke-linejoin="round">
+  <path d="M20,70 L70,25 L120,70 M35,58 L35,115 L105,115 L105,58 M60,115 L60,85 L80,85 L80,115"/>
+  <path d="M150,72 L180,102 L240,38"/>
+  <circle cx="310" cy="65" r="38"/>
+  <path d="M310,40 L310,65 L330,78"/>
+  <path d="M370,30 L400,30 M370,65 L400,65 M370,100 L400,100" stroke="#fca311" stroke-width="5"/>
+</svg>"##,
+    ),
+    (
+        "touching",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 260">
+  <polygon points="0,0 260,0 160,260 0,260" fill="#c1121f"/>
+  <polygon points="260,0 420,0 420,260 160,260" fill="#003049"/>
+  <circle cx="330" cy="90" r="60" fill="#fdf0d5"/>
+  <circle cx="330" cy="90" r="42" fill="#669bbc"/>
+  <circle cx="330" cy="90" r="24" fill="#c1121f"/>
+  <text x="85" y="150" font-family="Arial" font-weight="700" font-size="54" fill="#fdf0d5" text-anchor="middle">RØD</text>
+</svg>"##,
+    ),
+    (
+        "smalltext",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 200">
+  <text x="20" y="40" font-family="Arial" font-weight="700" font-size="28" fill="#222">Bold heading 28</text>
+  <text x="20" y="75" font-family="Arial" font-size="18" fill="#222">Regular text at eighteen, gjpq</text>
+  <text x="20" y="102" font-family="Georgia" font-size="14" fill="#222">Serif text at fourteen with fine feet</text>
+  <text x="20" y="124" font-family="Arial" font-size="11" fill="#222">Small print at eleven: 0123456789 @ www.example.no</text>
+  <text x="20" y="160" font-family="Arial Narrow, Arial" font-weight="700" font-size="30" letter-spacing="-1" fill="#d00000">TIGHT LETTERS</text>
+  <text x="20" y="188" font-family="Courier New" font-size="16" fill="#3a0ca3">mono % &amp; # ( ) { }</text>
+</svg>"##,
+    ),
+    (
+        "fine",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 220">
+  <g stroke="#1b263b">
+    <line x1="20" y1="20" x2="380" y2="20" stroke-width="0.6"/>
+    <line x1="20" y1="35" x2="380" y2="35" stroke-width="1"/>
+    <line x1="20" y1="50" x2="380" y2="50" stroke-width="1.6"/>
+    <line x1="20" y1="65" x2="380" y2="70" stroke-width="1"/>
+    <line x1="20" y1="90" x2="380" y2="130" stroke-width="2"/>
+  </g>
+  <g fill="#e63946">
+    <circle cx="40" cy="170" r="1.5"/><circle cx="60" cy="170" r="2.5"/><circle cx="80" cy="170" r="4"/><circle cx="105" cy="170" r="6"/>
+  </g>
+  <rect x="150" y="150" width="100" height="50" fill="#457b9d"/>
+  <rect x="160" y="160" width="80" height="1" fill="#ffffff"/>
+  <rect x="160" y="170" width="80" height="2" fill="#ffffff"/>
+  <rect x="160" y="182" width="80" height="3" fill="#ffffff"/>
+  <path d="M280,200 L300,150 L320,200 M330,200 L350,150 L370,200" fill="none" stroke="#2a9d8f" stroke-width="3"/>
+</svg>"##,
+    ),
+    (
+        "emblem",
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 360">
+  <path d="M180,15 L330,70 L310,230 Q290,300 180,345 Q70,300 50,230 L30,70 Z" fill="#2b2d42"/>
+  <path d="M180,40 L305,85 L288,222 Q270,282 180,320 Q90,282 72,222 L55,85 Z" fill="none" stroke="#edf2f4" stroke-width="5"/>
+  <path d="M120,200 Q180,90 240,200 Q180,170 120,200 Z" fill="#ef233c"/>
+  <circle cx="180" cy="135" r="14" fill="#edf2f4"/>
+  <text x="180" y="265" font-family="Georgia" font-weight="700" font-size="34" fill="#edf2f4" text-anchor="middle">FALK</text>
+</svg>"##,
+    ),
 ];
 
 /// The longest side of the pictures that are traced.
-const SIZES: [u32; 4] = [150, 300, 600, 1200];
-/// The result is compared at this width, at 300 pixels per inch.
-const WIDE: usize = 1000;
+const SIZES: [u32; 4] = [600, 1000, 1600, 2400];
+/// The result is compared at this many times the size of the picture.
+const LARGER: f32 = 2.0;
 /// Differences in colour smaller than this are the inks, not the shapes.
 const INKS: f32 = 0.1;
 /// Pixels this close to an edge of the drawing count for how far the edges are off.
@@ -158,7 +232,7 @@ fn on_white(p: [u8; 4]) -> [f32; 3] {
 }
 
 pub struct Score {
-    /// How far the edges are off, on average, in pixels at 300 per inch.
+    /// How far the edges are off, on average, in pixels of the result.
     pub offset: f64,
     /// Pixels that are clearly wrong further than BAND pixels from any edge of the drawing:
     /// lost or added details, and wrong colours. Per thousand pixels of the logo.
@@ -255,8 +329,11 @@ pub fn run(only: Option<&str>, out: Option<&std::path::Path>) -> Vec<(String, Sc
     let options = Arc::new(options());
     let mut cases = Vec::new();
     for &(name, svg) in LOGOS.iter().filter(|(name, _)| only.is_none_or(|only| only.split(',').any(|o| o == *name))) {
-        let sizes = std::env::var("BENCH_SIZES").ok();
-        for size in SIZES.into_iter().filter(|s| sizes.as_ref().is_none_or(|o| o.split(',').any(|o| o == s.to_string()))) {
+        let sizes: Vec<u32> = match std::env::var("BENCH_SIZES") {
+            Ok(sizes) => sizes.split(',').filter_map(|s| s.parse().ok()).collect(),
+            Err(_) => SIZES.to_vec(),
+        };
+        for &size in &sizes {
             for jpeg in [false, true] {
                 cases.push((name, svg, size, jpeg));
             }
@@ -272,7 +349,7 @@ pub fn run(only: Option<&str>, out: Option<&std::path::Path>) -> Vec<(String, Sc
             let picture = if jpeg { as_jpeg(&picture, 80) } else { picture };
             let source = prepare(picture.clone(), 300.0);
             let mut choices = Choices::new(&source, 0.0);
-            choices.width = WIDE as f32 / 300.0 * 25.4;
+            choices.width = w as f32 * LARGER / 300.0 * 25.4;
             let drawing = source.draw(&choices);
             let sheet = drawing.to_sheet();
             let made: Vec<[f32; 3]> = sheet
@@ -313,7 +390,10 @@ pub fn report(scores: &[(String, Score)]) {
     for (label, s) in scores {
         println!("{label:<22} {:>7.3} {:>7.2} {:>9.2} {:>9} {:>7}", s.offset, s.bad, s.blunders, s.segments, s.colours);
     }
-    for size in SIZES {
+    let mut sizes: Vec<u32> = scores.iter().filter_map(|(label, _)| label.split(' ').nth(1)?.parse().ok()).collect();
+    sizes.sort();
+    sizes.dedup();
+    for size in sizes {
         for jpeg in [false, true] {
             let these: Vec<&Score> = scores
                 .iter()
@@ -353,3 +433,31 @@ fn vector_bench() {
     report(&scores);
 }
 
+
+/// Traces one drawing, set in SHAPE, of SIZE pixels across, and prints its path in
+/// pixels of the picture.
+#[test]
+#[ignore = "for looking at one shape"]
+fn one_shape() {
+    let svg = std::env::var("SHAPE").unwrap();
+    let size: u32 = std::env::var("SIZE").ok().and_then(|v| v.parse().ok()).unwrap_or(600);
+    let tree = resvg::usvg::Tree::from_str(&svg, &options()).unwrap();
+    let h = (size as f32 * tree.size().height() / tree.size().width()).round() as u32;
+    let source = prepare(render(&tree, size, h), 300.0);
+    let times = source.image.width as f64 / f64::from(size);
+    let mut choices = Choices::new(&source, 0.0);
+    choices.width = size as f32 / 300.0 * 25.4;
+    let drawing = source.draw(&choices);
+    let at = |p: crate::trace::Point| p.map(|v| (v / drawing.scale / times * 100.0).round() / 100.0);
+    for layer in &drawing.layers {
+        for shape in &layer.shapes {
+            println!("shape from {:?}", at(shape.start));
+            for segment in &shape.segments {
+                match *segment {
+                    crate::trace::Segment::Line(p) => println!("   line {:?}", at(p)),
+                    crate::trace::Segment::Curve(a, b, p) => println!("   curve {:?} {:?} {:?}", at(a), at(b), at(p)),
+                }
+            }
+        }
+    }
+}
