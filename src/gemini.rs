@@ -199,6 +199,8 @@ pub struct Ask {
     pub extra: String,
     /// The result is made as large as the original again.
     pub keep_size: bool,
+    /// A picture that shows what is wanted, such as a font, sent along with the one to change.
+    pub reference: Option<std::path::PathBuf>,
 }
 
 const KEEP: &str = "Keep the exact design: the same shapes, outlines, colours, composition and lettering. \
@@ -245,7 +247,12 @@ pub fn prompt(ask: &Ask) -> Option<String> {
              keep the colours as close to the original as possible.{reads}"
         ),
     };
-    Some(words + &also)
+    let reference = match ask.reference {
+        Some(_) => " A second picture is attached only as a reference for what the customer wants, such as a font or a look. \
+                    Use it only as the instructions say. The result is the first picture, changed only as asked.",
+        None => "",
+    };
+    Some(words + reference + &also)
 }
 
 /// Whether the answer should have see-through parts.
@@ -254,9 +261,13 @@ pub fn wants_see_through(ask: &Ask) -> bool {
 }
 
 /// The request for this PNG. `shape` is the ratio it was padded out to.
-pub fn body(ask: &Ask, png: &[u8], shape: (u32, u32)) -> String {
+pub fn body(ask: &Ask, png: &[u8], shape: (u32, u32), reference: Option<&[u8]>) -> String {
     let data = base64::engine::general_purpose::STANDARD.encode(png);
     let mut input = vec![json!({"type": "image", "mime_type": "image/png", "data": data})];
+    if let Some(reference) = reference {
+        let data = base64::engine::general_purpose::STANDARD.encode(reference);
+        input.push(json!({"type": "image", "mime_type": "image/png", "data": data}));
+    }
     input.extend(prompt(ask).map(|text| json!({"type": "text", "text": text})));
     let mut format = json!({"type": "image", "image_size": ask.size.name(), "mime_type": "image/png"});
     let mut request = json!({"model": MODEL, "store": false, "input": input});
@@ -361,8 +372,8 @@ mod tests {
 
     #[test]
     fn requests_ask_for_what_was_chosen() {
-        let ask = Ask { task: Task::Background, size: Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
-        let sent: Value = serde_json::from_str(&body(&ask, b"png", (5, 4))).unwrap();
+        let ask = Ask { task: Task::Background, size: Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false, reference: None };
+        let sent: Value = serde_json::from_str(&body(&ask, b"png", (5, 4), None)).unwrap();
         assert_eq!(sent["model"], MODEL);
         assert_eq!(sent["store"], false);
         assert_eq!(sent["response_format"]["background"], "transparent");
@@ -374,7 +385,7 @@ mod tests {
         assert!(!sent.to_string().contains("checkerboard") && !sent.to_string().contains("white background"));
 
         let upscale = Ask { task: Task::Upscale, size: Size::Four, ..ask.clone() };
-        let sent: Value = serde_json::from_str(&body(&upscale, b"png", (5, 4))).unwrap();
+        let sent: Value = serde_json::from_str(&body(&upscale, b"png", (5, 4), None)).unwrap();
         // Drawn again, not only made larger.
         assert!(sent.get("generation_config").is_none());
         assert!(sent["input"][1]["text"].as_str().unwrap().contains("Redraw"));
@@ -382,7 +393,7 @@ mod tests {
         assert_eq!(sent["response_format"]["image_size"], "4K");
 
         let both = Ask { task: Task::CleanCutout, ..ask.clone() };
-        let sent: Value = serde_json::from_str(&body(&both, b"png", (1, 1))).unwrap();
+        let sent: Value = serde_json::from_str(&body(&both, b"png", (1, 1), None)).unwrap();
         assert_eq!(sent["response_format"]["background"], "transparent");
         assert!(sent["input"][1]["text"].as_str().unwrap().contains("remove its background"));
         assert_eq!(Task::from_key(Task::CleanCutout.key()), Some(Task::CleanCutout));
@@ -391,14 +402,21 @@ mod tests {
         assert!(wants_see_through(&vector) && prompt(&vector).unwrap().contains("higher resolution"));
 
         let own = Ask { task: Task::Own, extra: "Make the outline even.".into(), ..ask.clone() };
-        let sent: Value = serde_json::from_str(&body(&own, b"png", (1, 1))).unwrap();
+        let sent: Value = serde_json::from_str(&body(&own, b"png", (1, 1), None)).unwrap();
         assert_eq!(sent["input"][1]["text"], "Make the outline even.");
         let more = Ask { task: Task::Clean, extra: "Keep the shine.".into(), ..ask.clone() };
         assert!(prompt(&more).unwrap().ends_with(" Also: Keep the shine."));
         assert!(prompt(&more).unwrap().contains("same thickness all the way round"));
 
+        // A reference picture goes second, before the words, which say what it is.
+        let with = Ask { task: Task::Clean, extra: "Use the font of the reference.".into(), reference: Some("ref.png".into()), ..ask.clone() };
+        let sent: Value = serde_json::from_str(&body(&with, b"png", (1, 1), Some(b"ref"))).unwrap();
+        assert_eq!(sent["input"][1]["type"], "image");
+        let words = sent["input"][2]["text"].as_str().unwrap();
+        assert!(words.contains("second picture is attached only as a reference") && words.ends_with("Also: Use the font of the reference."), "{words}");
+
         let clean = Ask { task: Task::Clean, text: "TEST SHOP".into(), ..ask };
-        let sent: Value = serde_json::from_str(&body(&clean, b"png", (1, 1))).unwrap();
+        let sent: Value = serde_json::from_str(&body(&clean, b"png", (1, 1), None)).unwrap();
         assert_eq!(sent["response_format"]["background"], "opaque");
         assert!(sent["input"][1]["text"].as_str().unwrap().contains("\"TEST SHOP\""));
     }

@@ -98,6 +98,8 @@ struct Open {
     summing: Summing,
     /// The suggestions that were followed.
     followed: Vec<usize>,
+    /// Parts to show as a reference beside the work.
+    refer: Vec<PathBuf>,
 }
 
 impl Drop for Open {
@@ -112,7 +114,62 @@ fn can_be_used(name: &str) -> bool {
     is_image(name) || is_pdf(name) || is_mail(name)
 }
 
+/// Pictures in the text of mails that were left out when a mail was brought in, such as
+/// the logos in signatures. They start unticked the next time. Kept by their contents.
+struct LeftOut {
+    /// Where they are kept. Nothing while testing.
+    file: Option<PathBuf>,
+    /// The latest last.
+    pictures: Vec<u64>,
+}
+
+/// How many are remembered.
+const MOST_LEFT_OUT: usize = 2000;
+
+impl LeftOut {
+    fn load() -> Self {
+        if cfg!(test) {
+            return Self { file: None, pictures: Vec::new() };
+        }
+        let file = PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("Bleed Maker").join("mail pictures left out.txt");
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let pictures = text.lines().filter_map(|line| u64::from_str_radix(line.trim(), 16).ok()).collect();
+        Self { file: Some(file), pictures }
+    }
+
+    fn of(bytes: &[u8]) -> u64 {
+        ((bytes.len() as u64) << 32) | u64::from(crate::ai_worker::crc32(bytes))
+    }
+
+    fn has(&self, bytes: &[u8]) -> bool {
+        self.pictures.contains(&Self::of(bytes))
+    }
+
+    /// Learns from what was brought in: pictures in the text that were left out start
+    /// unticked from now on, and those that were brought in don't.
+    fn learn(&mut self, mail: &Mail, chosen: &[usize]) {
+        let before = self.pictures.clone();
+        for (at, part) in mail.parts.iter().enumerate().filter(|(_, part)| part.inline && is_image(Path::new(&part.name))) {
+            let picture = Self::of(&part.bytes);
+            self.pictures.retain(|known| *known != picture);
+            if !chosen.contains(&at) {
+                self.pictures.push(picture);
+            }
+        }
+        let extra = self.pictures.len().saturating_sub(MOST_LEFT_OUT);
+        self.pictures.drain(..extra);
+        if self.pictures != before
+            && let Some(file) = &self.file
+        {
+            let text: String = self.pictures.iter().map(|picture| format!("{picture:x}\n")).collect();
+            let _ = file.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::write(file, text);
+        }
+    }
+}
+
 pub struct MailPick {
+    left_out: LeftOut,
     tell: Sender<News>,
     news: Receiver<News>,
     ctx: egui::Context,
@@ -127,12 +184,16 @@ pub struct MailPick {
     pub tabs: Vec<(&'static str, bool)>,
     /// The tab that was clicked at the top of the mail.
     pub go_to: Option<usize>,
+    /// A mail that was brought in says that PMS 100 is white.
+    pub says_white: bool,
+    /// Pictures of mails to show beside the work, as a reference.
+    pub references: Vec<PathBuf>,
 }
 
 impl MailPick {
     pub fn new(ctx: &egui::Context) -> Self {
         let (tell, news) = channel();
-        Self { tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), reading: 0, summarise: false, no_background: false, tabs: Vec::new(), go_to: None }
+        Self { left_out: LeftOut::load(), tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), reading: 0, summarise: false, no_background: false, tabs: Vec::new(), go_to: None, says_white: false, references: Vec::new() }
     }
 
     /// Reads the mail, and asks what to bring in once it is read.
@@ -188,7 +249,9 @@ impl MailPick {
         let usable: Vec<bool> = mail.parts.iter().map(|part| can_be_used(&part.name)).collect();
         // Pictures in the text are mostly signatures, unless there is nothing else.
         let attached = mail.parts.iter().zip(&usable).any(|(part, &usable)| usable && !part.inline);
-        let chosen = mail.parts.iter().zip(&usable).map(|(part, &usable)| usable && (!part.inline || !attached && part.bytes.len() > 20_000)).collect();
+        // So are pictures that were left out of mails before.
+        let wanted = |part: &mail::Part| !part.inline || !attached && part.bytes.len() > 20_000 && !self.left_out.has(&part.bytes);
+        let chosen = mail.parts.iter().zip(&usable).map(|(part, &usable)| usable && wanted(part)).collect();
         let wanted = Arc::new(AtomicBool::new(true));
         let parts: Vec<(usize, String, Vec<u8>)> =
             mail.parts.iter().enumerate().filter(|(at, _)| usable[*at]).map(|(at, part)| (at, part.name.clone(), part.bytes.clone())).collect();
@@ -204,7 +267,7 @@ impl MailPick {
                 ctx.request_repaint();
             }
         });
-        let mut open = Open { file, mail, chosen, pictures, wanted, summing: Summing::Off, followed: Vec::new() };
+        let mut open = Open { file, mail, chosen, pictures, wanted, summing: Summing::Off, followed: Vec::new(), refer: Vec::new() };
         if self.summarise {
             self.summarise_mail(&mut open);
         }
@@ -244,6 +307,9 @@ impl MailPick {
             ui.set_width((room.x - 160.0).clamp(400.0, 780.0));
             open.show(ui, room.y - 280.0, more, backdrop, settings, &self.tabs, &mut self.go_to)
         });
+        if let Some(open) = self.waiting.front_mut() {
+            self.references.append(&mut open.refer);
+        }
         let done = match shown.inner {
             None if shown.should_close() => Some(Done::Cancel),
             done => done,
@@ -280,8 +346,17 @@ impl MailPick {
             }
         };
         let Some(open) = self.waiting.pop_front() else { return nothing };
+        self.left_out.learn(&open.mail, &parts);
+        self.says_white |= says_pms_100_white(&open.mail.text);
         (open.files(&parts), target)
     }
+}
+
+/// Whether a mail says that PMS 100 is to be white, as in "pms100=hvit" or "PMS 100 er hvit".
+fn says_pms_100_white(text: &str) -> bool {
+    let text: String = text.to_lowercase().split_whitespace().collect();
+    let text = text.replace("pantone", "pms").replace(':', "=").replace("=er", "=").replace("er", "=").replace("is", "=");
+    ["pms100=hvit", "pms100=white", "pms100c=hvit", "pms100c=white", "pms100u=hvit", "pms100u=white"].iter().any(|said| text.contains(said))
 }
 
 /// A small picture of a part, without its background if it has one and that is wanted.
@@ -443,6 +518,26 @@ impl Open {
         done
     }
 
+    /// The sizes the summary of the mail asks for these parts as single logos, if they are
+    /// the same for all of them.
+    fn single_sizes(&self, chosen: &[usize]) -> Vec<Wish> {
+        let Summing::Done(summary) = &self.summing else { return Vec::new() };
+        let names: Vec<&str> = chosen.iter().map(|&at| self.mail.parts[at].name.as_str()).collect();
+        let mut found: Vec<Vec<Wish>> = Vec::new();
+        for suggestion in summary.suggestions(&self.names()) {
+            if let Suggestion::Single { file, sizes } = suggestion
+                && file.as_deref().is_none_or(|file| names.contains(&file))
+                && !found.contains(&sizes)
+            {
+                found.push(sizes);
+            }
+        }
+        match found.len() {
+            1 => found.remove(0),
+            _ => Vec::new(),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn show(&mut self, ui: &mut Ui, high: f32, more: usize, backdrop: Backdrop, settings: &mut Settings, tabs: &[(&str, bool)], go_to: &mut Option<usize>) -> Option<Done> {
         let mut done = None;
@@ -482,8 +577,12 @@ impl Open {
                 for at in order {
                     let part = &self.mail.parts[at];
                     let on = self.chosen[at];
-                    if tile(ui, part, usable[at], on, self.pictures[at].as_ref(), backdrop) {
+                    let (clicked, refer) = tile(ui, part, usable[at], on, self.pictures[at].as_ref(), backdrop);
+                    if clicked {
                         self.chosen[at] = !on;
+                    }
+                    if refer && let Ok(file) = keep_file(&part.name, &part.bytes) {
+                        self.refer.push(file);
                     }
                 }
             });
@@ -509,14 +608,33 @@ impl Open {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let chosen: Vec<usize> = (0..self.chosen.len()).filter(|&at| self.chosen[at]).collect();
                 let text = if count == 1 { "Bring in 1 file".into() } else { format!("Bring in {count} files") };
-                let add = ui.add_enabled(count > 0, primary(ui, &text).min_size(vec2(140.0, 36.0))).clicked();
+                let sizes = self.single_sizes(&chosen);
+                let about = match sizes.is_empty() {
+                    true => "Brings them in to Add bleed as single logos, without alignment marks".to_owned(),
+                    false => {
+                        let sizes: Vec<String> = sizes.iter().map(|size| size.name()).collect();
+                        format!("Brings them in to Add bleed as single logos, without alignment marks, in the sizes the mail asks for: {}", sizes.join(", "))
+                    }
+                };
+                // In Add bleed, most files of mails are single logos. Elsewhere they go to the tab.
+                let in_bleed = tabs.first().is_some_and(|&(_, open)| open);
+                let wide = vec2(140.0, 36.0);
+                let (add, single) = if in_bleed {
+                    let single = ui.add_enabled(count > 0, primary(ui, "Bring in as single logo").min_size(wide)).on_hover_text(&about).clicked();
+                    let sorts = "Brings them in to Add bleed, which sorts them by their alignment marks";
+                    (ui.add_enabled(count > 0, Button::new(&text).min_size(wide)).on_hover_text(sorts).clicked(), single)
+                } else {
+                    let add = ui.add_enabled(count > 0, primary(ui, &text).min_size(wide)).clicked();
+                    (add, ui.add_enabled(count > 0, Button::new("As single logo").min_size(vec2(110.0, 36.0))).on_hover_text(&about).clicked())
+                };
                 let enter = count > 0 && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let close = if self.followed.is_empty() { "Cancel" } else { "Close" };
                 let cancel = ui.add(Button::new(close).min_size(vec2(90.0, 36.0))).clicked();
-                let chosen = || (0..self.chosen.len()).filter(|&at| self.chosen[at]).collect();
                 match () {
-                    () if add || enter => done = Some(Done::Bring(Target::Here, chosen())),
+                    () if single || enter && in_bleed => done = Some(Done::Bring(Target::Single(sizes), chosen)),
+                    () if add || enter => done = Some(Done::Bring(Target::Here, chosen)),
                     () if cancel => done = Some(Done::Cancel),
                     () => {}
                 }
@@ -535,7 +653,8 @@ fn size_text(bytes: usize) -> String {
 }
 
 /// One part, to click. Tells whether it was.
-fn tile(ui: &mut Ui, part: &mail::Part, usable: bool, on: bool, picture: Option<&Option<Shown>>, backdrop: Backdrop) -> bool {
+/// Whether it was clicked, and whether it is to be shown as a reference.
+fn tile(ui: &mut Ui, part: &mail::Part, usable: bool, on: bool, picture: Option<&Option<Shown>>, backdrop: Backdrop) -> (bool, bool) {
     let sense = if usable { Sense::click() } else { Sense::hover() };
     let (place, response) = ui.allocate_exact_size(TILE, sense);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, usable, on, &part.name));
@@ -601,7 +720,56 @@ fn tile(ui: &mut Ui, part: &mail::Part, usable: bool, on: bool, picture: Option<
     } else {
         ui.label(RichText::new(&part.name).weak());
     }
-    let response = response.on_hover_text(&part.name);
+    let can_show = usable && matches!(picture, Some(Some(_)));
+    let hover = if can_show { format!("{}\nRight-click to show it beside your work, as a reference", part.name) } else { part.name.clone() };
+    let response = response.on_hover_text(hover);
     let response = if usable { response.on_hover_cursor(CursorIcon::PointingHand) } else { response };
-    usable && (response.clicked() || ticked != on)
+    let mut refer = false;
+    if can_show {
+        response.context_menu(|ui| {
+            if ui.button("Show as a reference").on_hover_text("In a window beside your work, such as a picture of how the print should look").clicked() {
+                refer = true;
+                ui.close();
+            }
+        });
+    }
+    (usable && (response.clicked() || ticked != on), refer)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mail_can_say_that_pms_100_is_white() {
+        for text in ["trykkes i 3f og 5 f, pms100=hvit, skal på", "PMS 100 er hvit", "Pantone 100 C = white", "pms 100: hvit"] {
+            assert!(says_pms_100_white(text), "{text}");
+        }
+        for text in ["pms 1000 = hvit", "pms 100 = gul", "Prøvde å se om jeg fant PMS, men nei..", "hvit tekst"] {
+            assert!(!says_pms_100_white(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn pictures_left_out_of_a_mail_start_unticked_next_time() {
+        let part = |name: &str, bytes: &[u8], inline: bool| mail::Part { name: name.into(), bytes: bytes.to_vec(), inline };
+        let signature = vec![7; 30_000];
+        let logo = vec![9; 40_000];
+        let mail = Mail { parts: vec![part("image001.png", &signature, true), part("image002.png", &logo, true)], ..Mail::default() };
+        let ctx = egui::Context::default();
+        let mut pick = MailPick::new(&ctx);
+        pick.open(PathBuf::from("first.eml"), Mail { parts: mail.parts.clone(), ..Mail::default() });
+        // With nothing attached, both large pictures in the text start ticked.
+        assert_eq!(pick.waiting[0].chosen, vec![true, true]);
+        // Only the logo is brought in.
+        let open = pick.waiting.pop_front().unwrap();
+        pick.left_out.learn(&open.mail, &[1]);
+        pick.open(PathBuf::from("second.eml"), Mail { parts: mail.parts.clone(), ..Mail::default() });
+        assert_eq!(pick.waiting[0].chosen, vec![false, true], "the signature starts unticked");
+        // Brought in after all, it is ticked again the time after.
+        let open = pick.waiting.pop_front().unwrap();
+        pick.left_out.learn(&open.mail, &[0, 1]);
+        pick.open(PathBuf::from("third.eml"), mail);
+        assert_eq!(pick.waiting[0].chosen, vec![true, true]);
+    }
 }

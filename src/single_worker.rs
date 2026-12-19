@@ -25,6 +25,8 @@ pub enum Command {
     Make { file: PathBuf, number: u64, source: Arc<Source>, choices: Choices, extra: Arc<Extra> },
     /// Find the settings that make the bleed of this one better.
     AutoFix { file: PathBuf, number: u64, source: Arc<Source>, choices: Choices },
+    /// The same for one part of the logo, on the largest size.
+    AutoFixPart { file: PathBuf, part: usize, source: Arc<Source>, choices: Choices },
     /// Find the parts with bad bleed on this size, the largest.
     FindBad { file: PathBuf, source: Arc<Source>, choices: Choices },
     /// Find the colour that most of its edge has.
@@ -99,6 +101,7 @@ pub enum Event {
     Made(PathBuf, u64, Result<Made, String>),
     /// Nothing if there are no streaks.
     AutoFix(PathBuf, u64, Option<Fix>),
+    AutoFixPart(PathBuf, usize, Option<Fix>),
     Outline(PathBuf, u64, [u8; 3]),
     /// The parts with bad bleed on a size, a small picture of the size, and where the
     /// logo is on it.
@@ -135,6 +138,12 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
                     let found = unless_it_breaks(|| Ok(last.get(&file, source, &on)?.auto_fix()));
                     last.make_room();
                     tell(Event::AutoFix(file, number, found.unwrap_or(None)));
+                }
+                Command::AutoFixPart { file, part, source, choices } => {
+                    let on = choices.of_largest().unwrap_or(choices);
+                    let found = unless_it_breaks(|| Ok(last.get(&file, source, &on)?.auto_fix_part(part)));
+                    last.make_room();
+                    tell(Event::AutoFixPart(file, part, found.unwrap_or(None)));
                 }
                 Command::FindBad { file, source, choices } => {
                     let found = unless_it_breaks(|| {
@@ -195,7 +204,7 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
         let label = format!(" {}", size.name());
         // Each logo in a group or a file of its own.
         let pieces: Vec<worker::Piece> = match saving.apart_single {
-            true => worker::pieces_of(sheet).into_iter().map(worker::Piece::one).collect(),
+            true => worker::join_pieces(worker::pieces_of(sheet), &extra.joins_on(result.logo)),
             false => Vec::new(),
         };
         if pieces.len() > 1 && saving.apart_single_files {

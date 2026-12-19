@@ -584,7 +584,7 @@ impl Piece {
     }
 
     /// The box of its logo at this place, if it has one there.
-    fn part_at(&self, [x, y]: [usize; 2]) -> Option<[usize; 4]> {
+    pub fn part_at(&self, [x, y]: [usize; 2]) -> Option<[usize; 4]> {
         self.parts.iter().copied().find(|&[left, top, right, bottom]| (left..right).contains(&x) && (top..bottom).contains(&y))
     }
 

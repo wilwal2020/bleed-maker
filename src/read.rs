@@ -38,6 +38,30 @@ pub type Result<T> = std::result::Result<T, String>;
 /// Why something can't go on an RGB sheet.
 pub const HAS_INKS: &str = "It has inks";
 
+/// Whether the spot colour PMS 100 is painted white, as the settings say.
+static PMS_100_WHITE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_pms_100_white(on: bool) {
+    PMS_100_WHITE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether a spot colour of this name is painted white: PMS 100, if that was chosen, as
+/// PANTONE 100 C, Pantone 100 U, PMS 100 and the like.
+fn is_white_spot(name: &[u8]) -> bool {
+    PMS_100_WHITE.load(std::sync::atomic::Ordering::Relaxed) && is_pms_100(name)
+}
+
+fn is_pms_100(name: &[u8]) -> bool {
+    let name = String::from_utf8_lossy(name).replace("#20", " ").to_uppercase();
+    let words: Vec<&str> = name.split(|c: char| !c.is_ascii_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    match words.as_slice() {
+        [brand, "100", after @ ..] if matches!(*brand, "PANTONE" | "PMS") => {
+            after.len() <= 1 && after.iter().all(|end| matches!(*end, "C" | "U" | "M" | "CP" | "UP" | "CV" | "CVC" | "CVU"))
+        }
+        _ => false,
+    }
+}
+
 /// Red, green and blue become inks. They can also be kept, if nothing on the page
 /// has inks.
 pub fn read_sheet(file: &Path, keep_rgb: bool) -> Result<Sheet> {
@@ -243,7 +267,7 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
         };
         painter.find_pictures(&bytes, resources, 0);
         let (fill, line) = (Paint::new(rgb), Paint::new(rgb));
-        let state = State { matrix, clip: None, fill, line, line_width: 1.0, text: TextState::default() };
+        let state = State { matrix, clip: None, unmasked: None, fill, line, line_width: 1.0, text: TextState::default() };
         painter.run(&bytes, resources, state)?;
         let picture_dpi = painter.largest.map(|(_, dpi)| dpi);
         let mut colours: Vec<([u8; 4], usize)> = painter.tally.into_iter().filter(|(_, count)| *count > 0).collect();
@@ -508,6 +532,8 @@ impl TextState {
 struct State {
     matrix: Matrix,
     clip: Option<Arc<Mask>>,
+    /// The clip as it was before an opacity mask was added to it, while there is one.
+    unmasked: Option<Option<Arc<Mask>>>,
     fill: Paint,
     line: Paint,
     line_width: f64,
@@ -667,7 +693,7 @@ impl<'a> Painter<'a, '_> {
                 }
                 "w" => now.line_width = n(0)?,
                 "gs" => {
-                    self.graphics_state(resource(self.doc, resources, b"ExtGState", name(0)), &mut now)?;
+                    self.graphics_state(resource(self.doc, resources, b"ExtGState", name(0)), resources, &mut now)?;
                 }
 
                 // Shapes. Points are stored already moved to sheet pixels.
@@ -835,7 +861,7 @@ impl<'a> Painter<'a, '_> {
         }
     }
 
-    fn graphics_state(&self, object: Option<&Object>, now: &mut State) -> Result<()> {
+    fn graphics_state(&mut self, object: Option<&'a Object>, resources: Option<&'a Dictionary>, now: &mut State) -> Result<()> {
         let Some(dict) = object.and_then(|o| resolve(self.doc, o).as_dict().ok()) else { return Ok(()) };
         for (key, opacity) in [(&b"ca"[..], &mut now.fill.opacity), (b"CA", &mut now.line.opacity)] {
             if let Some(value) = get(self.doc, dict, key).and_then(number) {
@@ -853,10 +879,82 @@ impl<'a> Painter<'a, '_> {
             let blend = Blend::from_name(blend).ok_or_else(|| unsupported("a blend mode"))?;
             (now.fill.blend, now.line.blend) = (blend, blend);
         }
-        if get(self.doc, dict, b"SMask").is_some_and(|m| m.as_dict().is_ok()) {
-            return Err(unsupported("an opacity mask"));
+        match get(self.doc, dict, b"SMask") {
+            Some(Object::Dictionary(mask)) => {
+                let mask = self.opacity_mask(mask, resources, now)?;
+                let before = now.unmasked.take().unwrap_or_else(|| now.clip.clone());
+                let mut clip = mask;
+                if let Some(old) = &before {
+                    clip.data_mut().par_iter_mut().zip(old.data()).for_each(|(a, &b)| {
+                        *a = (u16::from(*a) * u16::from(b) / 255) as u8;
+                    });
+                }
+                now.clip = Some(Arc::new(clip));
+                now.unmasked = Some(before);
+            }
+            Some(Object::Name(none)) if none == b"None" => {
+                if let Some(before) = now.unmasked.take() {
+                    now.clip = before;
+                }
+            }
+            _ => {}
         }
         Ok(())
+    }
+
+    /// How much of what comes next shows: the lightness or the opacity of a group that is
+    /// drawn by itself for that.
+    fn opacity_mask(&mut self, mask: &'a Dictionary, resources: Option<&'a Dictionary>, now: &State) -> Result<Mask> {
+        let doc = self.doc;
+        let by_alpha = get(doc, mask, b"S").and_then(|o| o.as_name().ok()) == Some(b"Alpha");
+        if get(doc, mask, b"TR").is_some_and(|t| t.as_name().is_err()) {
+            return Err(unsupported("an opacity mask with adjusted levels"));
+        }
+        let group = mask.get(b"G").map_err(|_| unsupported("an opacity mask without contents"))?;
+        // What shows where the group has nothing.
+        let behind = match get(doc, mask, b"BC").map(|b| numbers(doc, b)).unwrap_or_default()[..] {
+            _ if by_alpha => 0.0,
+            [gray] => gray,
+            [r, g, b] => 0.3 * r + 0.59 * g + 0.11 * b,
+            [c, m, y, k] => 0.3 * (1.0 - c) * (1.0 - k) + 0.59 * (1.0 - m) * (1.0 - k) + 0.11 * (1.0 - y) * (1.0 - k),
+            _ => 0.0,
+        } as f32;
+
+        // The group is drawn on an empty sheet, and counts as no part of the page.
+        let size = self.sheet.pixels.len();
+        let pixels = std::mem::replace(&mut self.sheet.pixels, vec![[0; 5]; size]);
+        let marks = std::mem::take(&mut self.sheet.marks);
+        let parts = self.parts.take();
+        let tally = std::mem::take(&mut self.tally);
+        let left_out = std::mem::take(&mut self.left_out);
+        let holes = std::mem::take(&mut self.holes);
+        let recolour = std::mem::take(&mut self.recolour);
+        let white = std::mem::replace(&mut self.white, false);
+        let (count, is_hole, shapes, largest, was_rgb) = (self.count, self.is_hole, self.shapes, self.largest, self.was_rgb);
+        let mut inner = now.clone();
+        (inner.clip, inner.unmasked) = (None, None);
+        (inner.fill.opacity, inner.line.opacity) = (1.0, 1.0);
+        (inner.fill.blend, inner.line.blend) = (Blend::Normal, Blend::Normal);
+        let drawn = self.object(group, resources, &inner);
+        let layer = std::mem::replace(&mut self.sheet.pixels, pixels);
+        self.sheet.marks = marks;
+        (self.parts, self.tally, self.left_out, self.holes, self.recolour, self.white) = (parts, tally, left_out, holes, recolour, white);
+        (self.count, self.is_hole, self.shapes, self.largest, self.was_rgb) = (count, is_hole, shapes, largest, was_rgb);
+        drawn?;
+
+        let mut mask = self.empty_mask()?;
+        mask.data_mut().par_iter_mut().zip(&layer).for_each(|(shown, &[c, m, y, k, a])| {
+            let opacity = f32::from(a) / 255.0;
+            let value = if by_alpha {
+                opacity
+            } else {
+                let [c, m, y, k] = [c, m, y, k].map(|v| 1.0 - f32::from(v) / 255.0);
+                let light = 0.3 * c * k + 0.59 * m * k + 0.11 * y * k;
+                light * opacity + behind * (1.0 - opacity)
+            };
+            *shown = (value * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        });
+        Ok(mask)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -968,6 +1066,10 @@ impl<'a> Painter<'a, '_> {
                     }
                 }
                 b"CalRGB" => Some(Space::Rgb),
+                // Painted white, whatever it would look like.
+                b"Separation" if at(1).and_then(|name| name.as_name().ok()).is_some_and(is_white_spot) => {
+                    Some(Space::Spot([0.0; 4], [0.0; 4]))
+                }
                 b"Separation" if at(2)?.as_name().ok()? == b"DeviceCMYK" => {
                     let function = at(3)?.as_dict().ok()?;
                     let value = |key: &[u8]| get(self.doc, function, key).and_then(number);
@@ -1053,11 +1155,17 @@ impl<'a> Painter<'a, '_> {
         // Some templates have plain black targets in the corners, where artwork never is.
         let corner = 1.2 / 2.54 * self.dpi as f32;
         let in_corner = (b.right() <= corner || b.left() >= w - corner) && (b.bottom() <= corner || b.top() >= h - corner);
+        // The lighter black, 30 % of each under full black, also when it is no spot colour.
+        let lighter = least > 60.0 && most - least < 40.0 && near_edge;
         let black = match paint.space {
-            Space::Spot(..) => least > 60.0 && most - least < 40.0 && near_edge,
-            _ => least > 100.0 || in_corner,
+            Space::Spot(..) => lighter,
+            _ => least > 100.0 || in_corner || lighter,
         };
-        let is_mark = paint.shade.is_none() && b.width() <= max && b.height() <= max && k > 250.0 && black;
+        // Some templates also have a long line along an edge, in that black.
+        let (across, down) = (b.width() / w, b.height() / h);
+        let edge_line = lighter && (b.height() <= max && across > 0.5 || b.width() <= max && down > 0.5);
+        let small = b.width() <= max && b.height() <= max;
+        let is_mark = paint.shade.is_none() && (small || edge_line) && k > 250.0 && black;
         self.shapes |= !is_mark && !is_hole;
         let area = [left as usize, top as usize, right as usize, bottom as usize];
         let all_white = self.white && !is_mark && !is_hole;
@@ -1145,8 +1253,8 @@ impl<'a> Painter<'a, '_> {
                 now.text.matrix = Matrix([1.0, 0.0, 0.0, 1.0, x, 0.0]).then(now.text.matrix);
                 continue;
             }
-            let Ok(codes) = part.as_str() else { continue };
-            for &code in codes {
+            let Ok(text) = part.as_str() else { continue };
+            for (code, single) in font.codes(text) {
                 let t = &now.text;
                 let place = Matrix([t.size * t.stretch, 0.0, 0.0, t.size, 0.0, t.rise])
                     .then(t.matrix)
@@ -1158,7 +1266,7 @@ impl<'a> Painter<'a, '_> {
                     self.fill(&shape, FillRule::Winding, now.fill, &now.clip)?;
                 }
                 let t = &mut now.text;
-                let space = if code == b' ' { t.word_space } else { 0.0 };
+                let space = if single && code == u32::from(b' ') { t.word_space } else { 0.0 };
                 let x = (font.width(code) * t.size + t.char_space + space) * t.stretch;
                 t.matrix = Matrix([1.0, 0.0, 0.0, 1.0, x, 0.0]).then(t.matrix);
             }
@@ -1194,6 +1302,8 @@ impl<'a> Painter<'a, '_> {
                 let (opacity, blend) = (now.fill.opacity, now.fill.blend);
                 let alone = stream.dict.has(b"Group") && (opacity < 1.0 || blend != Blend::Normal);
                 let mut inner = now.clone();
+                // An opacity mask from outside is for the group as a whole, and stays.
+                inner.unmasked = None;
                 if alone {
                     // What is in it starts afresh.
                     (inner.fill.opacity, inner.line.opacity) = (1.0, 1.0);
@@ -1553,6 +1663,33 @@ pub mod tests {
         // Yellow mixed with half magenta on the left, black on half magenta on the right.
         assert_eq!(at(25, 60), [0, 128, 255, 0, 255]);
         assert_eq!(at(75, 60), [0, 128, 0, 255, 255]);
+    }
+
+    #[test]
+    fn pms_100_can_be_white() {
+        for name in [b"PANTONE 100 C".as_slice(), b"PANTONE#20100#20C", b"Pantone 100 U", b"PMS 100", b"PANTONE 100 CP"] {
+            assert!(is_pms_100(name), "{}", String::from_utf8_lossy(name));
+        }
+        for name in [b"PANTONE 1001 C".as_slice(), b"PANTONE 100 C 2", b"PMS 300", b"Pink", b"PANTONE Yellow C"] {
+            assert!(!is_pms_100(name), "{}", String::from_utf8_lossy(name));
+        }
+        // With it on, a box in PMS 100 is white. Its other colour is a Lab one.
+        let mut doc = Document::with_version("1.4");
+        let numbers = |v: &[f64]| Object::Array(v.iter().map(|&v| Object::Real(v)).collect());
+        let lab = Object::Array(vec!["Lab".into(), dictionary! { "WhitePoint" => numbers(&[0.9505, 1.0, 1.089]) }.into()]);
+        let tint = dictionary! { "FunctionType" => 2, "Domain" => numbers(&[0.0, 1.0]), "C0" => numbers(&[100.0, 0.0, 0.0]), "C1" => numbers(&[91.0, -6.0, 67.0]), "N" => 1 };
+        let spot = Object::Array(vec!["Separation".into(), "PANTONE 100 C".into(), lab, tint.into()]);
+        page_with(dictionary! { "ColorSpace" => dictionary! { "P" => spot } }, "/P cs 1 scn 10 10 80 60 re f", &mut doc);
+        let draw = || {
+            let drawn = draw_page(&doc, None, false, 72.0, &Edits::default(), false).unwrap();
+            drawn.sheet.pixels[40 * drawn.sheet.width + 50]
+        };
+        let yellow = draw();
+        assert!(yellow[2] > 60 && yellow[4] == 255, "{yellow:?}");
+        set_pms_100_white(true);
+        let white = draw();
+        set_pms_100_white(false);
+        assert_eq!(white, [0, 0, 0, 0, 255]);
     }
 
     #[test]

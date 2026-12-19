@@ -93,8 +93,8 @@ pub struct Wishes {
 
 /// Asks for images and PDFs.
 pub fn choose_files(title: &str) -> Option<Vec<PathBuf>> {
-    let kinds: Vec<&str> = KINDS.into_iter().chain(["pdf", "ai", "eml", "msg"]).collect();
-    crate::icon::dialog().set_title(title).add_filter("Images, PDFs, Illustrator files and mails", &kinds).pick_files()
+    let kinds: Vec<&str> = KINDS.into_iter().chain(["pdf", "ai", "eps", "eml", "msg", "zip"]).collect();
+    crate::icon::dialog().set_title(title).add_filter("Images, PDFs, Illustrator files, mails and zip files", &kinds).pick_files()
 }
 
 /// What was done with the list.
@@ -260,6 +260,20 @@ pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, r
         }
     }
     picked
+}
+
+/// Starts dragging files of a list that can only be dragged to the tabs.
+pub fn start_dragging(ui: &Ui, files: Vec<PathBuf>, from: Mode) {
+    ui.data_mut(|d| d.insert_temp(dragged_id(), Dragged { files, from }));
+}
+
+/// Files of such a list that are let go on a tab, and that tab.
+pub fn dragged_out(ui: &Ui, from: Mode) -> Option<(Vec<PathBuf>, Mode)> {
+    let moved = dragged(ui.ctx()).filter(|dragged| dragged.from == from)?;
+    match drag_files(ui, &[], &[], Rect::NOTHING, moved)? {
+        Picked::Move(files, mode) => Some((files, mode)),
+        _ => None,
+    }
 }
 
 /// Files dragged in the list: a line where they would go, or the tab they would go to.

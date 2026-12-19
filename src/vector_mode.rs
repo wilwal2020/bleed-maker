@@ -100,6 +100,8 @@ pub struct VectorMode {
     /// Something to say for a moment.
     pub message: Option<String>,
     bleed: f32,
+    /// The smallest detail that new images start with: the one chosen last.
+    pub smallest: f32,
     /// Since when something is being opened or drawn.
     busy: Option<Instant>,
     /// How many images are kept in memory.
@@ -150,7 +152,7 @@ impl VectorMode {
             return;
         }
     }
-    pub fn new(ctx: &egui::Context, bleed: f32, room: usize) -> Self {
+    pub fn new(ctx: &egui::Context, bleed: f32, smallest: f32, room: usize) -> Self {
         let wake = ctx.clone();
         let (commands, events) = vector_worker::start(move || wake.request_repaint());
         Self {
@@ -162,6 +164,7 @@ impl VectorMode {
             sent: None,
             message: None,
             bleed,
+            smallest,
             busy: None,
             room,
             saving: false,
@@ -292,12 +295,12 @@ impl VectorMode {
     }
 
     fn take(&mut self, event: Event) {
-        let bleed = self.bleed;
+        let (bleed, smallest) = (self.bleed, self.smallest);
         let (path, status) = match event {
             Event::Opened(path, source, photo) => {
                 self.busy = None;
                 if let Some(item) = self.items.iter_mut().find(|i| i.path == path) {
-                    item.choices.get_or_insert_with(|| Choices::new(&source, bleed));
+                    item.choices.get_or_insert_with(|| Choices { smallest, ..Choices::new(&source, bleed) });
                     item.source = Some(source);
                     item.thumb = Some(Thumb::new(&*photo));
                     item.photo = Some(Picture::new(photo));
@@ -528,13 +531,17 @@ impl VectorMode {
                 }
                 ui.add_space(14.0);
                 sizes(ui, source, choices);
-                let fresh = Choices { width: choices.width, ..Choices::new(source, choices.bleed) };
+                let fresh = Choices { width: choices.width, smallest: self.smallest, ..Choices::new(source, choices.bleed) };
                 ui.add_space(14.0);
                 if ui.add_enabled(*choices != fresh, Button::new("Start over")).clicked() {
                     *choices = fresh;
                 }
             });
         });
+        // Kept for the next images, unless it only grew with the width.
+        if choices.smallest != before.smallest && choices.width == before.width {
+            self.smallest = choices.smallest;
+        }
         if *choices != before {
             item.status.save_again();
             if choices.width != before.width {
@@ -892,7 +899,7 @@ mod tests {
         });
         picture.save(&file).unwrap();
         let ctx = Context::default();
-        let mut mode = VectorMode::new(&ctx, 0.6, 2);
+        let mut mode = VectorMode::new(&ctx, 0.6, 0.3, 2);
         mode.add(vec![file.clone(), "notes.txt".into()]);
         finish(&mut mode);
         std::fs::remove_file(&file).unwrap();

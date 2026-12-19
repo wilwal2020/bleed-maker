@@ -26,14 +26,33 @@ const DEEPEST: usize = 60;
 
 /// The document with everything that its pages need.
 pub fn open(file: &Path) -> Result<Document, String> {
+    if crate::eps::is_eps(file) {
+        return crate::eps::open(file);
+    }
     is_readable(file)?;
     if let Some(doc) = Source::open(file).and_then(|mut source| source.document()) {
         return Ok(doc);
     }
+    if is_postscript_ai(file) {
+        // Its drawing may be the same as that of an EPS file from Illustrator.
+        return crate::eps::open(file).map_err(|_| TOO_OLD.into());
+    }
     Document::load(file).map_err(|e| format!("Can't read this PDF ({e})"))
 }
 
-/// Older Illustrator files, and those saved without a PDF inside, can't be read.
+const TOO_OLD: &str = "This Illustrator file is too old to read. Save it again in Illustrator, \
+                       with Create PDF Compatible File ticked";
+
+/// An Illustrator file saved without a PDF inside, as PostScript.
+fn is_postscript_ai(file: &Path) -> bool {
+    let is_ai = file.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("ai"));
+    let mut start = [0; 1024];
+    let read = if is_ai { std::fs::File::open(file).and_then(|mut f| std::io::Read::read(&mut f, &mut start)).unwrap_or(0) } else { 0 };
+    is_ai && !start[..read].windows(5).any(|part| part == b"%PDF-") && crate::eps::is_postscript(&start[..read])
+}
+
+/// Older Illustrator files, and those saved without a PDF inside, can't be read, unless
+/// they are PostScript.
 fn is_readable(file: &Path) -> Result<(), String> {
     let is_ai = file.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("ai"));
     if !is_ai {
@@ -41,16 +60,17 @@ fn is_readable(file: &Path) -> Result<(), String> {
     }
     let mut start = [0; 1024];
     let read = std::fs::File::open(file).and_then(|mut f| std::io::Read::read(&mut f, &mut start)).unwrap_or(0);
-    if !start[..read].windows(5).any(|part| part == b"%PDF-") {
-        return Err("This Illustrator file is too old to read. Save it again in Illustrator, \
-                    with Create PDF Compatible File ticked"
-            .into());
+    if !start[..read].windows(5).any(|part| part == b"%PDF-") && !crate::eps::is_postscript(&start[..read]) {
+        return Err(TOO_OLD.into());
     }
     Ok(())
 }
 
 /// How many pages there are, if it can be read.
 pub fn count_pages(file: &Path) -> Option<u32> {
+    if crate::eps::is_eps(file) || is_postscript_ai(file) {
+        return Some(1);
+    }
     let count = Source::open(file).and_then(|mut source| {
         let root = source.read(source.root?)?;
         let pages = source.read(root.as_dict().ok()?.get(b"Pages").ok()?.as_reference().ok()?)?;

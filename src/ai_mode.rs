@@ -22,7 +22,7 @@ use crate::{
     Mode,
     ai_http::Stop,
     ai_key,
-    ai_worker::{self, CHANGED_A_LOT, Command, Event, Setup, is_svg},
+    ai_worker::{self, CHANGED_A_LOT, Command, Event, Setup, Turn, is_svg},
     gemini::{self, Ask, Size, Task},
     image_file::{is_image, is_pdf},
     look::{self, bold, look, number, tick},
@@ -295,6 +295,18 @@ pub struct AiMode {
     clearing: bool,
     rate_asked: bool,
     clock: u64,
+    /// Logos cut out of a file in another tab, to be put back there once they are cleaned.
+    parts: Vec<PathBuf>,
+    /// Those that are finished: what was sent, and the new file or why there is none.
+    parts_done: Vec<(PathBuf, Result<PathBuf, String>)>,
+    /// Files that were made here by turning a picture, which are turned again in place.
+    turned: Vec<PathBuf>,
+    /// Pictures that are being turned.
+    turning: Vec<PathBuf>,
+    /// A picture sent along with each one, to show what is wanted, and a small picture of it.
+    reference: Option<(PathBuf, Option<Thumb>)>,
+    /// Pictures to show in the window beside the work.
+    pub to_show: Vec<PathBuf>,
 }
 
 impl AiMode {
@@ -331,6 +343,12 @@ impl AiMode {
             clearing: false,
             rate_asked: false,
             clock: 0,
+            parts: Vec::new(),
+            parts_done: Vec::new(),
+            turned: Vec::new(),
+            turning: Vec::new(),
+            reference: None,
+            to_show: Vec::new(),
         }
     }
 
@@ -414,7 +432,9 @@ impl AiMode {
     fn to_send(&self) -> Vec<PathBuf> {
         let task = self.prefs.task;
         let has_it = |item: &Item| self.items.iter().any(|made| made.of.as_ref() == Some(&item.path) && made.task == Some(task));
-        let waiting = self.items.iter().filter(|item| item.of.is_none() && item.can_send() && !has_it(item));
+        // Not the reference picture, which goes along with the others.
+        let is_reference = |item: &Item| self.reference.as_ref().is_some_and(|(path, _)| *path == item.path);
+        let waiting = self.items.iter().filter(|item| item.of.is_none() && item.can_send() && !has_it(item) && !is_reference(item));
         waiting.map(|item| item.path.clone()).collect()
     }
 
@@ -426,10 +446,64 @@ impl AiMode {
         self.items.iter().any(Item::busy) || !self.asking.is_empty()
     }
 
+    /// Whether a key was added, so that something can be sent.
+    pub fn has_key(&self) -> bool {
+        self.has_key
+    }
+
+    /// Whether every file is to be asked about before it is sent.
+    pub fn asks_each(&self) -> bool {
+        self.prefs.ask_each
+    }
+
+    /// About what cleaning up a logo at this size costs, in kroner.
+    pub fn cost_of_part(&self, size: Size) -> String {
+        gemini::kroner(gemini::estimate(Task::CleanCutout, size) * self.prefs.rate)
+    }
+
+    /// Sends a logo that was cut out of a file in another tab, to be cleaned up and lose
+    /// its background. `take_parts` gives it back once it is done.
+    pub fn send_part(&mut self, crop: PathBuf, size: Size) -> Result<(), String> {
+        if !self.has_key {
+            return Err("Add your Google API key in AI clean-up first".into());
+        }
+        let waiting = self.items.iter().filter(|item| item.busy()).count() as f64;
+        let estimate = gemini::estimate(Task::CleanCutout, size) * self.prefs.rate;
+        if self.prefs.today() + waiting * self.prefs.estimate() + estimate > self.prefs.limit + 0.001 {
+            let limit = gemini::kroner(self.prefs.limit);
+            return Err(format!("Today's limit of {limit} is reached. Change it in AI clean-up to send more"));
+        }
+        if !self.items.iter().any(|item| item.path == crop) {
+            self.items.push(Item::new(crop.clone()));
+        }
+        self.parts.retain(|part| *part != crop);
+        self.parts.push(crop.clone());
+        let ask = Ask { task: Task::CleanCutout, size, text: String::new(), see_through: false, extra: String::new(), keep_size: false, reference: None };
+        let round = self.stop.round();
+        if let Some(item) = self.find(&crop) {
+            (item.state, item.sent_as) = (State::Queued, Some(ask.task));
+            let _ = self.commands.send(Command::Run { file: crop, ask, round });
+        }
+        Ok(())
+    }
+
+    /// Logos sent from another tab that are finished: what was sent, and the new file.
+    pub fn take_parts(&mut self) -> Vec<(PathBuf, Result<PathBuf, String>)> {
+        std::mem::take(&mut self.parts_done)
+    }
+
+    /// When a logo sent from another tab is done, says so.
+    fn part_done(&mut self, path: &Path, result: Result<PathBuf, String>) {
+        if let Some(at) = self.parts.iter().position(|part| part == path) {
+            self.parts.remove(at);
+            self.parts_done.push((path.to_owned(), result));
+        }
+    }
+
     fn ask(&self) -> Ask {
         let extra = if self.prefs.task == Task::Own { &self.prefs.own } else { &self.prefs.extra };
         let (task, size, text) = (self.prefs.task, self.prefs.size, self.text.trim().to_string());
-        Ask { task, size, text, see_through: false, extra: one_line(extra), keep_size: self.prefs.keep_size }
+        Ask { task, size, text, see_through: false, extra: one_line(extra), keep_size: self.prefs.keep_size, reference: self.reference.as_ref().map(|(path, _)| path.clone()) }
     }
 
     // ---------------------------------------------------------------- work
@@ -469,6 +543,11 @@ impl AiMode {
     fn take(&mut self, event: Event) {
         match event {
             Event::Opened(path, opened) => {
+                if let Some((reference, thumb)) = &mut self.reference
+                    && *reference == path
+                {
+                    *thumb = Some(Thumb::new(&*opened.photo));
+                }
                 let Some(item) = self.find(&path) else { return };
                 item.thumb.get_or_insert_with(|| Thumb::new(&*opened.photo));
                 (item.picture, item.size, item.opening) = (Some(Picture::new(opened.photo)), Some(opened.size), false);
@@ -501,7 +580,7 @@ impl AiMode {
                 let task = original.sent_as.take().unwrap_or(self.prefs.task);
                 (original.state, original.made) = (State::Done, Some(made.file.clone()));
                 let mut new = Item::new(made.file.clone());
-                new.of = Some(path);
+                new.of = Some(path.clone());
                 new.state = State::Ready;
                 new.thumb = Some(Thumb::new(&*made.opened.photo));
                 new.picture = Some(Picture::new(made.opened.photo));
@@ -510,9 +589,10 @@ impl AiMode {
                 // Below its original, after those made of it before.
                 let after = self.items.iter().rposition(|item| item.of.as_ref() == new.of.as_ref()).unwrap_or(at);
                 self.items.insert((after + 1).min(self.items.len()), new);
-                if made.changed > CHANGED_A_LOT {
+                if made.changed > CHANGED_A_LOT && !self.parts.contains(&path) {
                     self.message = Some("The AI changed this one a lot. Check the shapes and letters".into());
                 }
+                self.part_done(&path, Ok(made.file.clone()));
                 // Shown at once, if nothing else was looked at meanwhile.
                 if self.selected.as_ref() == self.items.get(at).map(|item| &item.path) {
                     self.select(made.file);
@@ -524,19 +604,133 @@ impl AiMode {
                     self.prefs.save_to(&self.prefs_at);
                 }
                 if let Some(item) = self.find(&path) {
-                    item.state = State::Failed(why);
+                    item.state = State::Failed(why.clone());
                 }
+                self.part_done(&path, Err(why));
             }
             Event::Stopped(path) => {
                 if let Some(item) = self.find(&path) {
                     item.state = State::Stopped;
                 }
+                self.part_done(&path, Err("Stopped".into()));
             }
             Event::Rate(rate) => {
                 (self.prefs.rate, self.prefs.rate_day) = (rate, today());
                 self.prefs.save_to(&self.prefs_at);
             }
             Event::KeyTested(result) => (self.guide.testing, self.guide.tested) = (false, Some(result)),
+            Event::Turned(old, result) => {
+                self.turning.retain(|path| *path != old);
+                match result {
+                    Ok(new) => self.put_in_place_of(&old, new),
+                    Err(why) => self.message = Some(format!("The picture wasn't turned: {why}")),
+                }
+            }
+        }
+    }
+
+    /// Turns or flips a picture. The first time into a new file beside it, which takes its
+    /// place in the list, and after that in that file.
+    fn turn(&mut self, path: PathBuf, how: Turn) {
+        if self.turning.contains(&path) {
+            return;
+        }
+        let to = match self.turned.contains(&path) {
+            true => path.clone(),
+            false => {
+                let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+                let folder = path.parent().map(Path::to_owned).unwrap_or_default();
+                let named = |n: u32| match n {
+                    1 => folder.join(format!("{stem} (turned).png")),
+                    n => folder.join(format!("{stem} (turned {n}).png")),
+                };
+                (1..1000).map(named).find(|path| !path.exists() && !self.has(path)).unwrap_or_else(|| named(1000))
+            }
+        };
+        self.turning.push(path.clone());
+        let _ = self.opener.send(Command::Turn { file: path, how, to });
+    }
+
+    /// Sends this picture along with each one from now on, to show what is wanted.
+    fn use_as_reference(&mut self, path: PathBuf) {
+        if !is_image(&path) && !is_pdf(&path) {
+            self.message = Some("Only a picture or a PDF can be a reference".into());
+            return;
+        }
+        let _ = self.opener.send(Command::Open(path.clone()));
+        self.reference = Some((path, None));
+    }
+
+    /// The place to give a reference picture, below the words for the AI.
+    fn reference_controls(&mut self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        let about = "A picture that shows what the customer wants, such as a font or how the logo should look. \
+                     It is sent along with each picture. Say above how the AI should use it";
+        ui.label(RichText::new("Reference picture (optional)").small().weak()).on_hover_text(about);
+        let mut remove = false;
+        match &self.reference {
+            Some((path, thumb)) => {
+                ui.horizontal(|ui| {
+                    let (place, _) = ui.allocate_exact_size(vec2(48.0, 36.0), Sense::hover());
+                    if let Some(thumb) = thumb {
+                        let size = thumb.size() * (place.width() / thumb.size().x).min(place.height() / thumb.size().y);
+                        let place = Rect::from_center_size(place.center(), size);
+                        let whole = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+                        ui.painter().image(thumb.texture(ui.ctx()).id(), place, whole, egui::Color32::WHITE);
+                    }
+                    ui.painter().rect_stroke(place, 0.0, Stroke::new(1.0, look(ui).edge), egui::StrokeKind::Outside);
+                    remove = ui.small_button("Remove").on_hover_text("Sends no reference picture any more").clicked();
+                    ui.add(Label::new(RichText::new(file_name(path)).small()).truncate());
+                });
+            }
+            None => {
+                let mut chosen = None;
+                ui.horizontal(|ui| {
+                    if ui.small_button("Choose…").on_hover_text(about).clicked() {
+                        let kinds: Vec<&str> = crate::image_file::KINDS.into_iter().chain(["pdf"]).collect();
+                        chosen = crate::icon::dialog().set_title("Choose a reference picture").add_filter("Images and PDFs", &kinds).pick_file();
+                    }
+                    if ui.small_button("Paste").on_hover_text("Pastes a copied picture as the reference").clicked() {
+                        match crate::paste::paste() {
+                            Ok(crate::paste::Pasted::Image(path)) => chosen = Some(path),
+                            Ok(crate::paste::Pasted::Files(files)) => chosen = files.into_iter().next(),
+                            Err(why) => self.message = Some(why),
+                        }
+                    }
+                });
+                ui.label(RichText::new("Or right-click a picture in the list").small().weak());
+                if let Some(path) = chosen {
+                    self.use_as_reference(path);
+                }
+            }
+        }
+        if remove {
+            self.reference = None;
+        }
+    }
+
+    /// A file that was turned takes the place of the one it was made of.
+    fn put_in_place_of(&mut self, old: &Path, new: PathBuf) {
+        if !self.turned.contains(&new) {
+            self.turned.push(new.clone());
+        }
+        for item in &mut self.items {
+            if item.path == old {
+                item.path = new.clone();
+                (item.picture, item.thumb, item.opening, item.size) = (None, None, false, None);
+                if !item.busy() {
+                    item.state = State::Opening;
+                }
+            }
+            if item.of.as_deref() == Some(old) {
+                item.of = Some(new.clone());
+            }
+            if item.made.as_deref() == Some(old) {
+                item.made = Some(new.clone());
+            }
+        }
+        if self.selected.as_deref() == Some(old) {
+            self.selected = Some(new);
         }
     }
 
@@ -612,6 +806,23 @@ impl AiMode {
         look::backdrop_controls(right, backdrop);
         if right.button("API key").on_hover_text("Change or forget the Google API key").clicked() {
             (self.guide_open, self.guide) = (true, Guide::default());
+        }
+        // Photos taken sideways are turned before they are sent. Right to left here.
+        let turnable = self.items.iter().find(|item| Some(&item.path) == self.selected.as_ref()).filter(|item| {
+            !item.busy() && !is_svg(&item.path) && !matches!(item.state, State::Unreadable(_) | State::Opening) && !self.turning.contains(&item.path)
+        });
+        let turnable = turnable.map(|item| item.path.clone());
+        right.add_space(8.0);
+        for (how, name, about) in [
+            (Turn::Flip, "Flip", "Flips the picture as in a mirror, in a copy of the file"),
+            (Turn::Right, "Turn right", "Turns the picture a quarter to the right, in a copy of the file"),
+            (Turn::Left, "Turn left", "Turns the picture a quarter to the left, in a copy of the file"),
+        ] {
+            if right.add_enabled(turnable.is_some(), Button::new(name)).on_hover_text(about).clicked()
+                && let Some(path) = turnable.clone()
+            {
+                self.turn(path, how);
+            }
         }
         let made = self.selected.as_ref().is_some_and(|s| self.items.iter().any(|item| &item.path == s && item.of.is_some()));
         let both = made && self.selected.as_ref().and_then(|s| self.pair_of(s)).is_some();
@@ -857,8 +1068,17 @@ impl AiMode {
                     picked = Some(item.path.clone());
                 }
                 row.context_menu(|ui| menu = file_menu(ui, item, self.busy()).or(menu.take()));
+                // Dragged to another tab, it is used there.
+                if row.drag_started() && !matches!(item.state, State::Unreadable(_) | State::Opening) {
+                    crate::parts::start_dragging(ui, vec![item.path.clone()], Mode::Ai);
+                }
             }
         });
+        if let Some((files, mode)) = crate::parts::dragged_out(ui, Mode::Ai) {
+            // The other tabs take the picture a vector was traced from, and trace it themselves.
+            let files = files.into_iter().map(|file| if is_svg(&file) { file.with_extension("png") } else { file }).collect();
+            wishes.moved = Some((files, mode));
+        }
         if let Some(path) = picked {
             self.select(path);
         }
@@ -872,10 +1092,13 @@ impl AiMode {
             }
             Some(Menu::Move(path, mode)) => wishes.moved = Some((vec![path], mode)),
             Some(Menu::Show(path)) => show_in_folder(&path),
+            Some(Menu::Turn(path, how)) => self.turn(path, how),
+            Some(Menu::Reference(path)) => self.use_as_reference(path),
+            Some(Menu::ShowBeside(path)) => self.to_show.push(path),
             None => {}
         }
         ui.add_space(6.0);
-        let hint = "Right-click a new file to use it in Add bleed or Image to vector.";
+        let hint = "Right-click a file to turn it. Drag a new file to a tab at the top, or right-click it, to use it in Add bleed or Image to vector.";
         ui.add(Label::new(RichText::new(hint).small().weak()).wrap());
         wishes
     }
@@ -934,6 +1157,7 @@ impl AiMode {
                     let field = TextEdit::multiline(words).hint_text(hint).desired_rows(rows).desired_width(f32::INFINITY);
                     let about = "In English works best. Sent to Google with the picture";
                     ui.add(field).on_hover_text(about);
+                    self.reference_controls(ui);
                     ui.add_space(8.0);
                     tick(ui, &mut self.prefs.ask_each, "Ask before each file is sent");
                     ui.horizontal(|ui| {
@@ -1187,6 +1411,9 @@ enum Menu {
     Remove(PathBuf),
     Move(PathBuf, Mode),
     Show(PathBuf),
+    Turn(PathBuf, Turn),
+    Reference(PathBuf),
+    ShowBeside(PathBuf),
 }
 
 fn file_menu(ui: &mut Ui, item: &Item, busy: bool) -> Option<Menu> {
@@ -1201,6 +1428,20 @@ fn file_menu(ui: &mut Ui, item: &Item, busy: bool) -> Option<Menu> {
     }
     if ui.button("Show in folder").clicked() {
         picked = Some(Menu::Show(item.path.clone()));
+    }
+    ui.separator();
+    // Photos taken sideways are turned before they are sent.
+    let turnable = usable && !item.busy() && !is_svg(&item.path);
+    for (how, name) in [(Turn::Left, "Turn left"), (Turn::Right, "Turn right"), (Turn::Flip, "Flip, as in a mirror")] {
+        if ui.add_enabled(turnable, Button::new(name)).clicked() {
+            picked = Some(Menu::Turn(item.path.clone(), how));
+        }
+    }
+    if ui.add_enabled(usable, Button::new("Use as reference picture")).on_hover_text("Sent along with each picture, to show what is wanted").clicked() {
+        picked = Some(Menu::Reference(item.path.clone()));
+    }
+    if ui.add_enabled(usable, Button::new("Show as a reference")).on_hover_text("In a window beside your work, on every tab").clicked() {
+        picked = Some(Menu::ShowBeside(item.path.clone()));
     }
     ui.separator();
     // Add bleed sorts files by their alignment marks itself.
@@ -1313,7 +1554,7 @@ fn row(ui: &mut Ui, item: &Item, chosen: bool, backdrop: Backdrop) -> egui::Resp
     if matches!(item.state, State::Waiting(..)) {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
-    let row = shown.response.interact(Sense::click()).on_hover_text(item.path.display().to_string());
+    let row = shown.response.interact(Sense::click_and_drag()).on_hover_text(item.path.display().to_string());
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, chosen, file_name(&item.path)));
     row
 }
@@ -1349,6 +1590,134 @@ mod tests {
         assert_eq!(Prefs::parse(&prefs.to_text()), prefs);
         assert!(!prefs.to_text().to_lowercase().contains("key="));
         assert_eq!(Prefs::parse("rate=nonsense\nlimit=-3"), Prefs::default());
+    }
+
+    #[test]
+    fn a_logo_from_another_tab_comes_back_there() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-ai-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("part 2 for AI.png");
+        made_up_logo(&file, (240, 160));
+        let back = image::RgbaImage::from_pixel(480, 320, image::Rgba([20, 30, 210, 255]));
+        let google = pretend(vec![(200, answer_with(&back))], Duration::from_millis(50));
+        let ctx = egui::Context::default();
+        let setup = Setup { server: google.server.clone(), key: Some("made-up-key-for-tests-0000000000".into()) };
+        let mut mode = AiMode::with(&ctx, setup, true, folder.join("ai.txt"));
+        mode.prefs = Prefs { ask_each: true, rate: 10.0, rate_day: today(), task: Task::Upscale, ..Prefs::default() };
+        mode.send_part(file.clone(), Size::Two).unwrap();
+        let mut done = Vec::new();
+        for _ in 0..1000 {
+            mode.work();
+            done.extend(mode.take_parts());
+            if !done.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(done.len(), 1, "it never finished");
+        let (sent, made) = done.pop().unwrap();
+        assert_eq!(sent, file);
+        let made = made.unwrap();
+        assert!(made.file_name().unwrap().to_string_lossy().contains("AI clean, no background"), "{made:?}");
+        assert_eq!(image::open(&made).unwrap().width(), 480);
+        // Cleaned up without its background, whatever is chosen here, and at the size asked.
+        let asked = google.asked.lock().unwrap();
+        assert!(asked[0].1.contains("\"image_size\":\"2K\""), "{}", &asked[0].1[..200]);
+        assert!(asked[0].1.contains("transparent"));
+        drop(asked);
+        // Nothing is sent without a key.
+        mode.has_key = false;
+        assert!(mode.send_part(file, Size::One).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_reference_picture_goes_along_but_is_not_sent_itself() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-ai-reference-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (file, reference) = (folder.join("logo.png"), folder.join("old sign.png"));
+        made_up_logo(&file, (240, 160));
+        made_up_logo(&reference, (2400, 1600));
+        let back = image::RgbaImage::from_pixel(480, 320, image::Rgba([20, 30, 210, 255]));
+        let google = pretend(vec![(200, answer_with(&back))], Duration::from_millis(20));
+        let ctx = egui::Context::default();
+        let setup = Setup { server: google.server.clone(), key: Some("made-up-key-for-tests-0000000000".into()) };
+        let mut mode = AiMode::with(&ctx, setup, true, folder.join("ai.txt"));
+        mode.prefs = Prefs { ask_each: false, rate: 10.0, rate_day: today(), ..Prefs::default() };
+        mode.add(vec![file.clone(), reference.clone()]);
+        mode.use_as_reference(reference.clone());
+        for _ in 0..1000 {
+            mode.work();
+            if mode.items.iter().all(|item| item.state == State::Ready) && mode.reference.as_ref().is_some_and(|(_, thumb)| thumb.is_some()) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(mode.to_send(), vec![file.clone()], "the reference is not sent on its own");
+        mode.send(mode.to_send());
+        for _ in 0..1000 {
+            mode.work();
+            if mode.items.len() == 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let asked = google.asked.lock().unwrap();
+        let sent: serde_json::Value = serde_json::from_str(&asked[0].1).unwrap();
+        assert_eq!(sent["input"][1]["type"], "image", "the reference goes second");
+        // Made small, as it only shows what is wanted.
+        use base64::Engine as _;
+        let data = base64::engine::general_purpose::STANDARD.decode(sent["input"][1]["data"].as_str().unwrap()).unwrap();
+        assert_eq!(image::load_from_memory(&data).unwrap().width(), 1024);
+        drop(asked);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_sideways_photo_is_turned_into_a_new_file_in_its_place() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-ai-turn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("photo.png");
+        // A red corner at the top left.
+        let picture = image::RgbaImage::from_fn(300, 200, |x, y| image::Rgba(if x < 30 && y < 30 { [220, 20, 30, 255] } else { [240; 4] }));
+        picture.save(&file).unwrap();
+        let ctx = egui::Context::default();
+        let mut mode = AiMode::with(&ctx, Setup::default(), true, folder.join("ai.txt"));
+        // Not asked for the rate, which would go out to the bank.
+        mode.prefs = Prefs { rate: 10.0, rate_day: today(), ..Prefs::default() };
+        mode.add(vec![file.clone()]);
+        let until = |mode: &mut AiMode, done: &dyn Fn(&AiMode) -> bool| {
+            for _ in 0..1000 {
+                mode.work();
+                if done(mode) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("it never finished");
+        };
+        until(&mut mode, &|mode| mode.items[0].state == State::Ready);
+        mode.turn(file.clone(), Turn::Right);
+        let turned = folder.join("photo (turned).png");
+        until(&mut mode, &|mode| mode.items[0].path == turned && mode.items[0].state == State::Ready);
+        assert_eq!(mode.items.len(), 1, "it takes the place of the original");
+        assert_eq!(mode.selected(), Some(&*turned));
+        assert_eq!(mode.items[0].size, Some((200, 300)));
+        // Turned right, the top left corner is now at the top right.
+        let new = image::open(&turned).unwrap().into_rgba8();
+        assert_eq!(new.get_pixel(190, 10).0, [220, 20, 30, 255]);
+        // The original is as it was, and the next turn is done in the same file.
+        assert_eq!(image::open(&file).unwrap().into_rgba8(), picture);
+        mode.turn(turned.clone(), Turn::Flip);
+        until(&mut mode, &|mode| mode.turning.is_empty() && mode.items[0].state == State::Ready);
+        assert_eq!(mode.items[0].path, turned);
+        let new = image::open(&turned).unwrap().into_rgba8();
+        assert_eq!(new.get_pixel(10, 10).0, [220, 20, 30, 255]);
+        assert!(!folder.join("photo (turned) (turned).png").exists());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

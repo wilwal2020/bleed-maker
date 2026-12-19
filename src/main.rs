@@ -11,6 +11,7 @@ mod card;
 mod clean;
 mod colours;
 mod edit;
+mod eps;
 mod editor;
 mod even;
 mod follow;
@@ -42,6 +43,7 @@ mod near;
 mod page;
 mod pages;
 mod parts;
+mod part_ai;
 mod paste;
 mod picker;
 mod picture;
@@ -49,6 +51,7 @@ mod pdf;
 mod pieces;
 mod preview;
 mod read;
+mod reference;
 mod settings;
 mod shade;
 mod sheet;
@@ -68,6 +71,7 @@ mod vector_mode;
 mod vector_worker;
 mod worker;
 mod write;
+mod zip;
 
 use std::{
     path::{Path, PathBuf},
@@ -529,6 +533,16 @@ struct App {
     /// The bleed for files with alignment marks while it is dragged.
     /// The group of logos that was clicked last, by a place in it, and its file.
     group_pick: Option<(PathBuf, [usize; 2])>,
+    /// The box drawn with Shift to join groups, from where it started to the pointer.
+    boxing: Option<[Pos2; 2]>,
+    /// Pictures shown beside the work, such as how the print should look.
+    references: reference::References,
+    /// Logos of Single logo that are being cleaned up with AI.
+    part_jobs: Vec<part_ai::Job>,
+    /// One that waits for a yes before it is sent, and at what size.
+    part_asking: Option<(part_ai::Job, gemini::Size)>,
+    /// Cleaned-up logos that were put back: the file, which part, and the new file.
+    put_back: (Sender<(PathBuf, Option<usize>, Result<PathBuf, String>)>, Receiver<(PathBuf, Option<usize>, Result<PathBuf, String>)>),
     /// The file being opened right now.
     opening: Option<PathBuf>,
     /// How many files fit in memory.
@@ -660,6 +674,8 @@ impl App {
     fn new(ctx: &egui::Context) -> Self {
         set_style(ctx);
         let settings = Settings::load();
+        let smallest = settings.vector_smallest;
+        read::set_pms_100_white(settings.saving.pms_100_white);
         theme::wear(ctx, settings.theme, &settings.own_themes);
         let wake = ctx.clone();
         let (commands, [cuts, finds], events) = worker::start(move || wake.request_repaint());
@@ -711,6 +727,11 @@ impl App {
             bleed: settings.bleed_width,
             wanted: settings.bleed_width,
             group_pick: None,
+            boxing: None,
+            references: reference::References::new(),
+            part_jobs: Vec::new(),
+            part_asking: None,
+            put_back: std::sync::mpsc::channel(),
             opening: None,
             room: files_that_fit(),
             shown: Shown::Bleed,
@@ -749,7 +770,7 @@ impl App {
             single_bar: single_bar::SingleBar::default(),
             is_single_bar: false,
             closed: None,
-            vectors: VectorMode::new(ctx, DEFAULT_BLEED, files_that_fit() * 3),
+            vectors: VectorMode::new(ctx, DEFAULT_BLEED, smallest, files_that_fit() * 3),
             single: SingleMode::new(ctx),
             ai: AiMode::new(ctx),
         }
@@ -776,6 +797,14 @@ impl App {
 
     /// Adds files to the list on screen, once it is known how many pages they have.
     fn bring_in(&mut self, files: Vec<PathBuf>) {
+        // What is in zip files comes in as if it was dropped.
+        let (zips, mut files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|file| zip::is_zip(file));
+        for zip in zips {
+            match zip::take_out(&zip) {
+                Ok(inside) => files.extend(inside),
+                Err(why) => self.message = Some((why, Instant::now())),
+            }
+        }
         // Mails ask what in them to bring in.
         let (mails, files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|file| mail::is_mail(file));
         for mail in mails {
@@ -1190,6 +1219,100 @@ impl App {
     }
 
     /// Adds what was looked into, and passes on what the other modes have to say.
+    /// Sends a logo that was asked to be cleaned up with AI in Single logo, and puts what
+    /// comes back where it was.
+    fn clean_parts(&mut self, ui: &Ui) {
+        let say = |why: String| Some((why, Instant::now()));
+        if let Some((file, part)) = self.single.ai_wish.take() {
+            match self.single.cut_for_ai(&file, part) {
+                _ if !self.ai.has_key() => self.message = say("Add your Google API key in AI clean-up first".into()),
+                Ok((job, size)) if self.ai.asks_each() => self.part_asking = Some((job, size)),
+                Ok((job, size)) => self.send_part(job, size),
+                Err(why) => self.message = say(why),
+            }
+        }
+        self.ask_to_send_part(ui);
+        for (crop, result) in self.ai.take_parts() {
+            let Some(at) = self.part_jobs.iter().position(|job| job.crop == crop) else { continue };
+            let job = self.part_jobs.remove(at);
+            match result {
+                Ok(made) => {
+                    let (news, wake) = (self.put_back.0.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let result = worker::unless_it_breaks(|| part_ai::put_back(&job, &made));
+                        let _ = news.send((job.file.clone(), job.part, result));
+                        wake.request_repaint();
+                    });
+                }
+                Err(why) => {
+                    self.single.cleaning.retain(|(file, part)| (file, *part) != (&job.file, job.part));
+                    self.message = say(format!("The logo wasn't cleaned up: {why}"));
+                }
+            }
+        }
+        while let Ok((file, part, result)) = self.put_back.1.try_recv() {
+            self.single.cleaning.retain(|(old, was)| (old, *was) != (&file, part));
+            match result {
+                Ok(new) => {
+                    let name = parts::file_name(&new);
+                    self.single.swap_file(ui.ctx(), &file, new, &self.settings);
+                    self.message = say(format!("Cleaned up with AI and put back, in a new file: {name}"));
+                }
+                Err(why) => self.message = say(why),
+            }
+        }
+    }
+
+    fn send_part(&mut self, job: part_ai::Job, size: gemini::Size) {
+        match self.ai.send_part(job.crop.clone(), size) {
+            Ok(()) => {
+                self.single.cleaning.push((job.file.clone(), job.part));
+                self.part_jobs.push(job);
+            }
+            Err(why) => self.message = Some((why, Instant::now())),
+        }
+    }
+
+    /// Asks before a logo is sent to be cleaned up, if every file is to be asked about.
+    fn ask_to_send_part(&mut self, ui: &Ui) {
+        let Some((job, size)) = &self.part_asking else { return };
+        let look = look(ui);
+        let frame = Frame::new().fill(look.header).stroke(Stroke::new(1.0, look.edge)).inner_margin(Margin::same(20));
+        let what = match job.part {
+            Some(part) => format!("Part {} of {}", part + 1, parts::file_name(&job.file)),
+            None => parts::file_name(&job.file),
+        };
+        let cost = format!("Clean up, no background · {} · about {}", size.name(), self.ai.cost_of_part(*size));
+        let mut answer = None;
+        let shown = egui::Modal::new(egui::Id::unique("send a part to clean up")).frame(frame).show(ui.ctx(), |ui| {
+            ui.set_width(420.0);
+            ui.label(bold("Send this logo to Google?", 16.0));
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(what).truncate());
+            ui.label(RichText::new(cost).small().weak());
+            ui.add_space(8.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add(parts::primary(ui, "Send").min_size(vec2(80.0, 0.0))).clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Don't send").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if shown.should_close() && answer.is_none() {
+            answer = Some(false);
+        }
+        match answer {
+            Some(true) => {
+                let (job, size) = self.part_asking.take().expect("it was there");
+                self.send_part(job, size);
+            }
+            Some(false) => self.part_asking = None,
+            None => {}
+        }
+    }
+
     fn take_pages(&mut self) {
         // Also for a mail that is opened before the mail window was first shown.
         (self.mails.summarise, self.mails.no_background) = (self.settings.mail_summary, self.settings.mail_no_background);
@@ -1198,9 +1321,15 @@ impl App {
         }
         for ready in self.pages.take() {
             match ready {
-                Ready::Add(files, mode) => {
+                Ready::Add(files, to) => {
                     self.pasted.extend(files.iter().filter(|file| paste::is_pasted(file)).cloned());
-                    self.add_to(mode, files);
+                    // Sizes from a mail are for single logos.
+                    if to.sizes.is_empty() {
+                        self.add_to(to.mode, files);
+                    } else {
+                        self.single.add_in_sizes(files, to.sizes);
+                        self.go_to(Mode::Single);
+                    }
                 }
                 Ready::Problem(why) => self.message = Some((why, Instant::now())),
             }
@@ -1955,7 +2084,9 @@ impl App {
         let artwork = on_screen.unwrap_or(example).to_owned();
         let close = page.show(ui, &mut self.settings, &artwork, self.problem.as_deref());
         page.unsaved |= self.settings != before;
-        if self.settings.saving.keep_rgb != before.saving.keep_rgb {
+        read::set_pms_100_white(self.settings.saving.pms_100_white);
+        let white = self.settings.saving.pms_100_white != before.saving.pms_100_white;
+        if self.settings.saving.keep_rgb != before.saving.keep_rgb || white {
             self.open_again(ui.ctx());
             self.single.open_again(ui.ctx());
         }
@@ -2325,8 +2456,13 @@ impl App {
 
     fn preview(&mut self, ui: &mut Ui) {
         let (mut canvas, below) = Canvas::board(ui);
-        // Dragging draws a lasso then.
-        canvas.drags = !(self.lassoing && self.logo.is_some());
+        // Dragging draws a lasso then, and with Shift a box around groups to join.
+        let shift = ui.input(|i| i.modifiers.shift);
+        let joining = self.settings.saving.apart && self.shown == Shown::Bleed && !self.lassoing;
+        if !joining || !shift {
+            self.boxing = None;
+        }
+        canvas.drags = !(self.lassoing && self.logo.is_some()) && !(joining && (shift || self.boxing.is_some()));
         status_line(ui, below, |ui| self.say_what_to_do(ui));
         self.space = canvas.space.size() * ui.ctx().pixels_per_point();
         let picking = self.picking.as_ref().is_some_and(|(file, _)| Some(file) == self.selected.as_ref());
@@ -2535,6 +2671,38 @@ impl App {
                             _ => {}
                         }
                         self.group_pick = Some((item.path.clone(), at));
+                    }
+                }
+                // A box drawn with Shift joins all the groups with a logo in it.
+                let response = &canvas.response;
+                if response.drag_started() && ui.input(|i| i.modifiers.shift) && !self.lassoing {
+                    let start = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
+                    self.boxing = start.map(|start| [start, start]);
+                }
+                if let Some([start, end]) = &mut self.boxing {
+                    if let Some(pointer) = response.interact_pointer_pos().filter(|_| response.dragged()) {
+                        *end = pointer;
+                    }
+                    let area = Rect::from_two_pos(*start, *end);
+                    frame.rect_filled(area, 0.0, accent.gamma_multiply(0.12));
+                    frame.rect_stroke(area, 0.0, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+                    if !response.dragged() {
+                        let [from, to] = [area.min, area.max].map(|corner| spot.on_sheet(corner, scale).to_pos2());
+                        let inside = Rect::from_min_max(from, to);
+                        let middle = |[left, top, right, bottom]: [usize; 4]| [(left + right) / 2, (top + bottom) / 2];
+                        let caught: Vec<[usize; 2]> = groups
+                            .iter()
+                            .filter_map(|group| group.parts.iter().map(|&part| middle(part)).find(|&[x, y]| inside.contains(egui::pos2(x as f32, y as f32))))
+                            .collect();
+                        if caught.len() > 1 {
+                            let mut joins = worker::joins_of(&item.path);
+                            self.history.push((parts::undo_tick(), Step::Joins(item.path.clone(), joins.clone())));
+                            self.group_pick = Some((item.path.clone(), caught[0]));
+                            joins.push(caught);
+                            worker::set_joins(&item.path, joins);
+                            item.status.save_again();
+                        }
+                        self.boxing = None;
                     }
                 }
             }
@@ -2792,6 +2960,7 @@ impl eframe::App for App {
         self.single_bar_work(ui);
         self.vectors.work();
         self.ai.work();
+        self.clean_parts(ui);
         self.take_pages();
         self.close_saved(saving);
         self.use_tools(ui);
@@ -2820,19 +2989,32 @@ impl eframe::App for App {
             if mail_settings(&self.settings) != before {
                 self.keep_settings();
             }
+            let shown: Vec<PathBuf> = self.mails.references.drain(..).chain(self.ai.to_show.drain(..)).collect();
+            if !shown.is_empty() {
+                self.references.add(ui.ctx(), shown);
+            }
+            if std::mem::take(&mut self.mails.says_white) && !self.settings.saving.pms_100_white {
+                let said = "The mail says PMS 100 is white. Tick “PMS 100 is white” in Settings, under Pantone colours";
+                self.message = Some((said.into(), Instant::now()));
+            }
             if !brought.is_empty() {
                 match target {
-                    // What was done to them on the way in stays.
+                    // What was done to them on the way in stays. PDFs of more pages first ask
+                    // which of them to bring in.
                     mail_pick::Target::Here => self.bring_in(brought),
-                    mail_pick::Target::Bleed => self.move_to_mode((brought, Mode::Bleed)),
+                    mail_pick::Target::Bleed => {
+                        self.pasted.extend(brought.iter().filter(|file| paste::is_pasted(file)).cloned());
+                        self.pages.look_into(brought, Mode::Bleed);
+                        self.go_to_tab(Mode::Bleed);
+                    }
                     mail_pick::Target::Single(sizes) => {
                         self.pasted.extend(brought.iter().filter(|file| paste::is_pasted(file)).cloned());
-                        self.single.add_in_sizes(brought, sizes);
-                        self.go_to(Mode::Single);
+                        self.pages.look_into(brought, pages::To { mode: Mode::Single, sizes });
                     }
                 }
             }
         }
+        self.references.show(ui.ctx());
         if let Some(new) = self.changelog
             && changelog::show(ui, new)
         {
@@ -2921,6 +3103,10 @@ impl eframe::App for App {
             }
             Mode::Vector => {
                 controls.show(ui, |ui| self.vectors.controls(ui));
+                if self.vectors.smallest != self.settings.vector_smallest {
+                    self.settings.vector_smallest = self.vectors.smallest;
+                    self.keep_settings();
+                }
             }
             Mode::Ai => {
                 controls.show(ui, |ui| self.ai.controls(ui));
@@ -3234,6 +3420,53 @@ mod tests {
         frame(&ctx, &mut app, vec![Input::PointerMoved(there)]);
         assert_eq!(app.view.middle, vec2(1560.0, 1020.0));
         assert_eq!(times_drawn(&app), (3, 5));
+    }
+
+    #[test]
+    fn a_box_drawn_with_shift_joins_groups() {
+        let ctx = egui::Context::default();
+        let mut app = open_app(&ctx);
+        let path = PathBuf::from(format!("join-box-{}.pdf", std::process::id()));
+        app.items[0].path = path.clone();
+        app.selected = Some(path.clone());
+        app.settings.saving.apart = true;
+        // Three squares in a row.
+        let mut art = sheet::Sheet::new(3000, 2000);
+        for (i, pixel) in art.pixels.iter_mut().enumerate() {
+            let (x, y) = (i % 3000, i / 3000);
+            if (950..1050).contains(&y) && [1200..1300, 1450..1550, 1700..1800].iter().any(|span| span.contains(&x)) {
+                *pixel = [0, 200, 0, 0, 255];
+            }
+        }
+        app.items[0].logos = Some(Arc::new(Logos::find(&art)));
+        app.items[0].after.as_mut().unwrap().picture = Picture::new(Arc::new(Preview::new(art)));
+        app.view = View { middle: vec2(1500.0, 1000.0), zoom: Some(1.0) };
+        for _ in 0..500 {
+            frame(&ctx, &mut app, vec![]);
+            let found = app.items[0].pieces.as_ref().is_some_and(|(_, found)| found.lock().unwrap().is_some());
+            if found {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        frame(&ctx, &mut app, vec![]);
+        let shift = |events: Vec<Input>| std::iter::once(Input::ModifiersChanged(egui::Modifiers::SHIFT)).chain(events).collect();
+        let press = |pos, pressed| Input::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: egui::Modifiers::SHIFT };
+        // Around the first two, which are left of the middle of the window.
+        let centre = ctx.content_rect().center().y;
+        let (from, to) = (Pos2::new(60.0, centre - 120.0), Pos2::new(470.0, centre + 120.0));
+        let view = app.view;
+        frame(&ctx, &mut app, shift(vec![Input::PointerMoved(from)]));
+        frame(&ctx, &mut app, shift(vec![press(from, true)]));
+        for step in 1..=5 {
+            frame(&ctx, &mut app, shift(vec![Input::PointerMoved(from + (to - from) * step as f32 / 5.0)]));
+        }
+        frame(&ctx, &mut app, shift(vec![press(to, false)]));
+        assert_eq!(app.view.middle, view.middle, "the view stays where it is");
+        let joins = worker::joins_of(&path);
+        worker::set_joins(&path, Vec::new());
+        assert_eq!(joins.len(), 1);
+        assert_eq!(joins[0].len(), 2);
     }
 
     #[test]

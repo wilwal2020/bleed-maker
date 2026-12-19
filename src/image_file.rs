@@ -25,7 +25,7 @@ pub fn is_image(file: &Path) -> bool {
 
 /// PDFs, and Illustrator files, which have a PDF inside.
 pub fn is_pdf(file: &Path) -> bool {
-    file.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("pdf") || kind.eq_ignore_ascii_case("ai"))
+    file.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("pdf") || kind.eq_ignore_ascii_case("ai")) || crate::eps::is_eps(file)
 }
 
 fn is_svg(file: &Path) -> bool {
@@ -86,6 +86,14 @@ pub struct Opened {
 pub fn open(file: &Path) -> Result<Opened, String> {
     let mut opened = open_plain(file)?;
     opened.edit(&edit::of(file));
+    Ok(opened)
+}
+
+/// An image with what was deleted from it, but with its background, as the background
+/// that was taken out here is often what the AI should do better.
+pub fn open_with_background(file: &Path) -> Result<Opened, String> {
+    let mut opened = open_plain(file)?;
+    opened.edit(&Edits { cut: Default::default(), ..edit::of(file) });
     Ok(opened)
 }
 

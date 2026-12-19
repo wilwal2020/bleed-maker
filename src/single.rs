@@ -19,7 +19,7 @@ use crate::{
     read::draw_sheet,
     settings::{MOST_SIZES, NewLogos},
     sheet::{DPI, Pixel, Sheet},
-    trace::trace_mask,
+    trace::{Segment, trace_mask},
     worker::{self, Mask, Suspect, is_ours, pixels},
 };
 
@@ -135,6 +135,16 @@ impl Source {
         let logo = find_logo(&sheet).ok_or("There is nothing in this file to add bleed to")?;
         let sheet = Sheet { marks: Vec::new(), under_marks: Vec::new(), ..sheet };
         Ok(Self { pdf, keep_rgb, marks, preview: Arc::new(Preview::new(sheet)), logo, dpi, of_pictures })
+    }
+
+    /// Pixels per inch at the size it has in the file.
+    pub fn dpi(&self) -> f64 {
+        self.dpi
+    }
+
+    /// Whether it was drawn from a PDF, an Illustrator file or an EPS.
+    pub fn is_drawn(&self) -> bool {
+        self.pdf.is_some()
     }
 
     /// Width and height of the logo in its file.
@@ -363,6 +373,21 @@ impl Placed {
             (0..large_middles.len()).min_by(|a, b| distance(&large_middles[*a]).total_cmp(&distance(&large_middles[*b])))
         };
         let mut made = self.make_with(choices, scaled(choices.fix, 1.0 / rx), extra, &to_largest, 1.0 / rx);
+        // The path is that of the large one too, made smaller, so that a small size keeps
+        // all that the large one has, also details too small to trace at its own size.
+        let place = |[x, y]: [f64; 2]| [sl + (x - ll) / rx, st + (y - lt) / ry];
+        let smaller = |shape: &crate::trace::Shape| crate::trace::Shape {
+            start: place(shape.start),
+            segments: shape
+                .segments
+                .iter()
+                .map(|segment| match *segment {
+                    Segment::Line(to) => Segment::Line(place(to)),
+                    Segment::Curve(a, b, to) => Segment::Curve(place(a), place(b), place(to)),
+                })
+                .collect(),
+        };
+        made.mask = Arc::new(large.mask.iter().map(smaller).collect());
         // As wide as this one's, in the pixels of the large one.
         let mut wide = large.sheet.clone();
         let width = pixels(choices.size.bleed) * rx as f32;
@@ -423,6 +448,12 @@ impl Placed {
         Some(Fix { logo: 0, ..fix })
     }
 
+    /// The same for one part of the logo, counted in its parts.
+    pub fn auto_fix_part(&self, part: usize) -> Option<Fix> {
+        let fix = auto_fix(&self.sheet, [0, 0], pixels(self.size.bleed), &self.logos, part)?;
+        Some(Fix { logo: part, lasso: 0, ..fix })
+    }
+
     /// The colour that most of its edge has.
     pub fn outline(&self) -> [u8; 3] {
         outline_colour(&self.sheet, [0, 0], &self.logos, self.main_part())
@@ -455,9 +486,20 @@ pub fn make(source: &Source, choices: &Choices, extra: &Extra) -> Result<Made, S
 pub struct Extra {
     pub lassos: Vec<Lasso>,
     pub parts: Vec<Fix>,
+    /// Logos that are saved in one group, when each is in a group of its own: a place in
+    /// each, from 0 to 1 across and down the logo, so that it is the same at every size.
+    /// Only for saving, so not part of what makes the bleed.
+    pub joins: Vec<Vec<[f32; 2]>>,
 }
 
 impl Extra {
+    /// The joins, as places on a sheet whose logo is here.
+    pub fn joins_on(&self, logo: [usize; 4]) -> Vec<Vec<[usize; 2]>> {
+        let [left, top, right, bottom] = logo.map(|v| v as f32);
+        let at = |[x, y]: [f32; 2]| [(left + x * (right - left)).max(0.0) as usize, (top + y * (bottom - top)).max(0.0) as usize];
+        self.joins.iter().map(|join| join.iter().map(|&place| at(place)).collect()).collect()
+    }
+
     /// What tells this apart from others, nothing for nothing.
     pub fn key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -693,6 +735,33 @@ mod tests {
     }
 
     #[test]
+    fn a_small_size_has_the_path_of_the_largest() {
+        // A dot beside the logo, that is only large enough to trace at the large size.
+        let mut source = logo();
+        let mut sheet = source.preview.sheet().clone();
+        for y in 200..204 {
+            for x in 470..474 {
+                sheet.pixels[y * 900 + x] = [0, 250, 250, 0, 255];
+            }
+        }
+        source.logo = find_logo(&sheet).unwrap();
+        source.preview = Arc::new(Preview::new(sheet));
+        let large = Size { tall: false, cm: cm(1240.0), bleed: 1.0 };
+        let small = Size { tall: false, cm: cm(100.0), bleed: 1.0 };
+        let path = |size: Size, like: Option<Size>| {
+            let choices = Choices { size, fix: Fix::nothing(0), trim: true, like, extra: 0 };
+            make(&source, &choices, &Extra::default()).unwrap()
+        };
+        let (big, alone, like_large) = (path(large, None), path(small, None), path(small, Some(large)));
+        assert!(alone.mask.len() < big.mask.len(), "{} {}", alone.mask.len(), big.mask.len());
+        assert_eq!(like_large.mask.len(), big.mask.len());
+        // In the same place as its own, at its own size.
+        let bounds = |made: &Made| crate::vector::bounds(made.mask.iter()).unwrap();
+        let [own, like] = [bounds(&alone), bounds(&like_large)];
+        assert!(own.iter().zip(like).all(|(a, b)| a.abs_diff(b) <= 3), "{own:?} {like:?}");
+    }
+
+    #[test]
     fn a_lasso_changes_only_its_own_part() {
         let source = logo();
         let size = source.own_size(true, 1.0, true);
@@ -703,7 +772,7 @@ mod tests {
         assert!(source.edge_colour(&lasso.points).is_some());
         let plain = make(&source, &choices, &Extra::default()).unwrap();
         let all = make(&source, &Choices { fix: Fix { solid: Some(solid), ..Fix::nothing(0) }, ..choices }, &Extra::default()).unwrap();
-        let extra = Extra { lassos: vec![lasso], parts: Vec::new() };
+        let extra = Extra { lassos: vec![lasso], ..Extra::default() };
         let some = make(&source, &Choices { extra: extra.key(), ..choices }, &extra).unwrap();
         let [plain, all, some] = [&plain, &all, &some].map(|made| made.after.sheet().clone());
         let at = |sheet: &Sheet, x: usize| sheet.pixels[112 * sheet.width + x];
@@ -744,7 +813,7 @@ mod tests {
             // The part on the right on the largest size.
             let placed = Placed::new(&source, &Choices { size: large, like: None, ..choices }).unwrap();
             let right = (0..placed.logos.count()).max_by_key(|&logo| placed.logos.area(logo)[0]).unwrap();
-            let extra = Extra { lassos: Vec::new(), parts: vec![Fix { logo: right, solid: Some(solid), ..Fix::nothing(right) }] };
+            let extra = Extra { parts: vec![Fix { logo: right, solid: Some(solid), ..Fix::nothing(right) }], ..Extra::default() };
             let own = make(&source, &Choices { extra: extra.key(), ..choices }, &extra).unwrap();
             let [plain, own] = [&plain, &own].map(|made| made.after.sheet().clone());
             let [left, top, right, bottom] = Placed::new(&source, &choices).unwrap().logo;

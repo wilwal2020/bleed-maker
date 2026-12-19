@@ -30,6 +30,69 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.16.0",
+        hero: "Hulk",
+        date: "19 December 2026",
+        changes: &[
+            change(
+                "Clean up one logo with AI and put it back",
+                "Click a logo in a single logo, even one of many in a file, and click Clean up with AI. Only that \
+                 logo is sent, cleaned up with its background taken away, and put back exactly where it was. The \
+                 other logos stay as they are. The result is a new file, named (AI cleaned logo), which takes the \
+                 place of the old one in the list with the same sizes; the customer's file isn't changed. Clicking \
+                 the whole logo cleans up all of it. Your API key, the daily limit and Ask before each file is sent \
+                 still count.",
+            ),
+            change(
+                "Turn, flip and a reference picture in AI clean-up",
+                "Turn left, Turn right and Flip are at the top of AI clean-up and when you right-click a file, for \
+                 photos that came in sideways or mirrored. A reference picture, such as a font or a look the \
+                 customer wants, can be chosen or pasted under Anything else?, or picked by right-clicking a picture \
+                 in the list. It goes along with each picture you send. Files can also be dragged from AI clean-up \
+                 to the Add bleed or Image to vector tab at the top.",
+            ),
+            change(
+                "A Reference window",
+                "Right-click a picture in a mail, or a file in AI clean-up, and choose Show as a reference. It opens \
+                 in a window you can move and resize, which stays on every tab, so you can look at it while you \
+                 work.",
+            ),
+            change(
+                "Mails",
+                "In Add bleed, the mail chooser's main button is now Bring in as single logo, with the sizes the \
+                 mail asks for. Pictures in a mail's text that you leave out, such as logos in signatures, are \
+                 remembered and start unticked next time. Mails with PDFs of many pages bring them in again.",
+            ),
+            change(
+                "PMS 100 can be white",
+                "Some customers use PMS 100 for white. Tick PMS 100 is white in Settings, under Pantone colours, and \
+                 it comes out white. When a mail says so and the tick is off, a note tells you.",
+            ),
+            change(
+                "More files open",
+                "Zip files open straight away, with the files in them. EPS files open. PDFs and Illustrator files \
+                 that failed or came in empty now open, among them ones with embedded fonts of other kinds \
+                 and see-through masks.",
+            ),
+            change(
+                "Alignment marks",
+                "Registration marks no longer get bleed. Some shapes were taken for alignment marks when they were \
+                 not, and a black stripe along the top is now counted as a mark.",
+            ),
+            change(
+                "Single logos",
+                "Auto fix shows when one part of a logo is clicked, and fixes only that part. The smaller sizes get \
+                 the outline of the largest, so small letters are no longer lost. With Each logo in a movable group, \
+                 Shift and click, or Shift and drag a box, puts logos in one group, also in files without marks, \
+                 and each logo keeps its outline in its own group.",
+            ),
+            change(
+                "Image to vector",
+                "Smallest detail starts at 0,1 mm and remembers the last one you chose.",
+            ),
+        ],
+    },
+    Release {
         version: "1.15.2",
         hero: "Nightcrawler",
         date: "18 December 2026",

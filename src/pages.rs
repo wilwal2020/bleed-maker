@@ -20,6 +20,7 @@ use eframe::egui::{
 use crate::{
     Mode,
     image_file::is_pdf,
+    mail_sum::Wish,
     look::{self, bold, look},
     parts::{file_name, primary},
     pieces,
@@ -28,24 +29,37 @@ use crate::{
     worker::unless_it_breaks,
 };
 
+/// Where files go: a mode, and for a single logo the sizes a mail asked for, if any.
+#[derive(Clone)]
+pub struct To {
+    pub mode: Mode,
+    pub sizes: Vec<Wish>,
+}
+
+impl From<Mode> for To {
+    fn from(mode: Mode) -> Self {
+        Self { mode, sizes: Vec::new() }
+    }
+}
+
 /// What can happen to files that are brought in.
 pub enum Ready {
-    Add(Vec<PathBuf>, Mode),
+    Add(Vec<PathBuf>, To),
     Problem(String),
 }
 
 enum News {
     /// Files that can be added right away, and PDFs with this many pages.
-    Counted { files: Vec<PathBuf>, many: Vec<(PathBuf, u32)>, mode: Mode },
+    Counted { files: Vec<PathBuf>, many: Vec<(PathBuf, u32)>, to: To },
     /// Nothing if it can't be drawn.
     Page(PathBuf, u32, Option<Thumb>),
-    Taken(Result<Vec<PathBuf>, String>, Mode),
+    Taken(Result<Vec<PathBuf>, String>, To),
 }
 
 /// A PDF whose pages are being chosen.
 struct Chooser {
     file: PathBuf,
-    mode: Mode,
+    to: To,
     count: u32,
     chosen: BTreeSet<u32>,
     /// A picture of each page that was drawn.
@@ -87,14 +101,15 @@ impl Pages {
     }
 
     /// Looks into files before they are added to this mode.
-    pub fn look_into(&mut self, files: Vec<PathBuf>, mode: Mode) {
+    pub fn look_into(&mut self, files: Vec<PathBuf>, to: impl Into<To>) {
+        let to = to.into();
         self.busy += 1;
         self.start(move |_| {
             let count = |file: &Path| if is_pdf(file) { pieces::count_pages(file) } else { 1 };
             let counted = files.into_iter().map(|file| (count(&file), file));
             let (many, files): (Vec<_>, Vec<_>) = counted.partition(|(count, _)| *count > 1);
             let many = many.into_iter().map(|(count, file)| (file, count)).collect();
-            Some(News::Counted { files: files.into_iter().map(|(_, file)| file).collect(), many, mode })
+            Some(News::Counted { files: files.into_iter().map(|(_, file)| file).collect(), many, to })
         });
     }
 
@@ -103,13 +118,13 @@ impl Pages {
         let mut ready = Vec::new();
         while let Ok(news) = self.news.try_recv() {
             match news {
-                News::Counted { files, many, mode } => {
+                News::Counted { files, many, to } => {
                     self.busy -= 1;
                     if !files.is_empty() {
-                        ready.push(Ready::Add(files, mode));
+                        ready.push(Ready::Add(files, to.clone()));
                     }
                     let chooser = |(file, count)| {
-                        Chooser { file, mode, count, chosen: (1..=count).collect(), thumbs: BTreeMap::new(), open: None }
+                        Chooser { file, to: to.clone(), count, chosen: (1..=count).collect(), thumbs: BTreeMap::new(), open: None }
                     };
                     self.waiting.extend(many.into_iter().map(chooser));
                 }
@@ -118,10 +133,10 @@ impl Pages {
                         chooser.thumbs.insert(page, thumb);
                     }
                 }
-                News::Taken(made, mode) => {
+                News::Taken(made, to) => {
                     self.busy -= 1;
                     ready.push(match made {
-                        Ok(files) => Ready::Add(files, mode),
+                        Ok(files) => Ready::Add(files, to),
                         Err(why) => Ready::Problem(why),
                     });
                 }
@@ -165,10 +180,10 @@ impl Pages {
             && let Some(chooser) = self.waiting.pop_front()
             && add
         {
-            let (file, mode) = (chooser.file.clone(), chooser.mode);
+            let (file, to) = (chooser.file.clone(), chooser.to.clone());
             let pages: Vec<u32> = chooser.chosen.iter().copied().collect();
             self.busy += 1;
-            self.start(move |_| Some(News::Taken(unless_it_breaks(|| pieces::take_pages(&file, &pages)), mode)));
+            self.start(move |_| Some(News::Taken(unless_it_breaks(|| pieces::take_pages(&file, &pages)), to)));
         }
     }
 }

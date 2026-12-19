@@ -157,6 +157,10 @@ impl Page {
             }
             let about = "For images and PDFs that you add bleed to. Artwork that is CMYK always stays CMYK.";
             ui.add(Label::new(RichText::new(about).weak()).wrap());
+            heading(ui, "Pantone colours");
+            look::tick(ui, &mut settings.saving.pms_100_white, "PMS 100 is white");
+            let about = "Pantone and other spot colours become CMYK. With this, the pale yellow PMS 100 becomes white instead, as customers often use it for white.";
+            ui.add(Label::new(RichText::new(about).weak()).wrap());
             line_up(ui, settings);
             heading(ui, "Bad bleed list");
             look::tick(ui, &mut settings.bad.follow, "Keep the buttons and sliders in view");

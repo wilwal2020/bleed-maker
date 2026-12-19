@@ -42,6 +42,17 @@ pub enum Command {
     Rate,
     /// Asks Google whether this key works. Costs nothing.
     TestKey(String),
+    /// Turns or flips a picture, into the file `to`.
+    Turn { file: PathBuf, how: Turn, to: PathBuf },
+}
+
+/// How a picture is turned before it is sent, when it was taken sideways.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Turn {
+    Left,
+    Right,
+    /// As in a mirror.
+    Flip,
 }
 
 /// A picture as it is on screen, and its size.
@@ -63,6 +74,8 @@ pub enum Event {
     /// Kroner for a dollar.
     Rate(f64),
     KeyTested(Result<(), String>),
+    /// A picture that was turned, and the file it is in now.
+    Turned(PathBuf, Result<PathBuf, String>),
 }
 
 /// A new file.
@@ -124,14 +137,19 @@ pub fn start(setup: Setup, stop: Arc<Stop>, wake: impl Fn() + Send + 'static) ->
                     }
                 }
                 Command::TestKey(key) => tell(Event::KeyTested(test_key(&setup, &key, &stop))),
+                Command::Turn { file, how, to } => {
+                    let turned = unless_it_breaks(|| turn(&file, how, &to));
+                    tell(Event::Turned(file, turned));
+                }
             }
         }
     });
     (commands, events)
 }
 
-/// The picture as it looks, with the background taken away if that was done here.
-fn pixels(file: &Path) -> Result<RgbaImage, String> {
+/// The picture as it looks, with what was deleted here taken away, but not the background
+/// that was removed: the AI does that better from the original.
+pub fn pixels(file: &Path) -> Result<RgbaImage, String> {
     Ok(pixels_and_dpi(file)?.0)
 }
 
@@ -143,14 +161,26 @@ fn pixels_and_dpi(file: &Path) -> Result<(RgbaImage, f64), String> {
         let picture = RgbaImage::from_raw(sheet.width as u32, sheet.height as u32, pixels).ok_or("Can't open this PDF")?;
         Ok((picture, crate::sheet::DPI))
     } else {
-        let opened = image_file::open(file)?;
+        let opened = image_file::open_with_background(file)?;
         let dpi = opened.dpi;
         Ok((opened.to_screen(), dpi))
     }
 }
 
+/// Turns or flips a picture into a new file, which keeps its size on paper. What was deleted
+/// from it stays deleted, but its background stays, as for sending.
+fn turn(file: &Path, how: Turn, to: &Path) -> Result<PathBuf, String> {
+    let (picture, dpi) = pixels_and_dpi(file)?;
+    let picture = match how {
+        Turn::Left => image::imageops::rotate270(&picture),
+        Turn::Right => image::imageops::rotate90(&picture),
+        Turn::Flip => image::imageops::flip_horizontal(&picture),
+    };
+    write(to, &with_dpi(png(&picture)?, dpi))
+}
+
 /// A PNG that says how many pixels make an inch, so that it is printed at that size.
-fn with_dpi(png: Vec<u8>, dpi: f64) -> Vec<u8> {
+pub fn with_dpi(png: Vec<u8>, dpi: f64) -> Vec<u8> {
     // Right after the header, which is always the first part.
     const AFTER_HEADER: usize = 8 + 25;
     if png.len() < AFTER_HEADER || !png.starts_with(b"\x89PNG") || !dpi.is_finite() || dpi <= 0.0 {
@@ -167,7 +197,7 @@ fn with_dpi(png: Vec<u8>, dpi: f64) -> Vec<u8> {
     [&png[..AFTER_HEADER], &chunk, &png[AFTER_HEADER..]].concat()
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0_u32;
     for &byte in bytes {
         crc ^= u32::from(byte);
@@ -269,7 +299,7 @@ fn test_key(setup: &Setup, key: &str, stop: &Stop) -> Result<(), String> {
 }
 
 /// The colour most of the edge of a picture has, to pad it out with and to see it on.
-fn edge_colour(picture: &RgbaImage) -> [u8; 4] {
+pub fn edge_colour(picture: &RgbaImage) -> [u8; 4] {
     let (w, h) = picture.dimensions();
     let edge = (0..w).flat_map(|x| [(x, 0), (x, h - 1)]).chain((0..h).flat_map(|y| [(0, y), (w - 1, y)]));
     // Colours that are close count as one.
@@ -284,7 +314,7 @@ fn edge_colour(picture: &RgbaImage) -> [u8; 4] {
     most.map_or([255; 4], |(sum, count)| sum.map(|v| (v / count.max(1)) as u8))
 }
 
-fn png(picture: &RgbaImage) -> Result<Vec<u8>, String> {
+pub fn png(picture: &RgbaImage) -> Result<Vec<u8>, String> {
     let mut bytes = Cursor::new(Vec::new());
     DynamicImage::ImageRgba8(picture.clone()).write_to(&mut bytes, ImageFormat::Png).map_err(|e| e.to_string())?;
     Ok(bytes.into_inner())
@@ -329,7 +359,11 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
     let (pw, ph, left, top) = gemini::padded(sw, sh, shape);
     let mut canvas = RgbaImage::from_pixel(pw, ph, image::Rgba(if ask.see_through { [0; 4] } else { edge_colour(&sent) }));
     image::imageops::overlay(&mut canvas, &sent, i64::from(left), i64::from(top));
-    let body = gemini::body(&ask, &png(&canvas).map_err(failed)?, shape);
+    let reference = match &ask.reference {
+        Some(path) => Some(unless_it_breaks(|| reference_png(path)).map_err(|why| failed(format!("The reference picture can't be used ({why})")))?),
+        None => None,
+    };
+    let body = gemini::body(&ask, &png(&canvas).map_err(failed)?, shape, reference.as_deref());
     drop(canvas);
 
     let url = format!("{}/v1beta/interactions", setup.server);
@@ -397,6 +431,21 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
     Ok(Made { file: target, opened: opened(&result), cost, changed })
 }
 
+/// A reference picture, made small, as it only shows what is wanted.
+fn reference_png(file: &Path) -> Result<Vec<u8>, String> {
+    let picture = pixels(file)?;
+    let (w, h) = picture.dimensions();
+    let longest = w.max(h);
+    let picture = match longest > 1024 {
+        true => {
+            let scale = 1024.0 / f64::from(longest);
+            image::imageops::resize(&picture, ((f64::from(w) * scale) as u32).max(1), ((f64::from(h) * scale) as u32).max(1), FilterType::Triangle)
+        }
+        false => picture,
+    };
+    png(&picture)
+}
+
 /// How much of the result is very different from the original, in percent, both seen on the
 /// colour of the original's edge. Worked out on small copies, so it is quick.
 pub fn changed(original: &RgbaImage, result: &RgbaImage) -> f32 {
@@ -431,7 +480,7 @@ pub fn new_name(file: &Path, task: Task) -> PathBuf {
 }
 
 /// Writes the file, or where files can always be written if its folder can't be.
-fn write(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+pub fn write(target: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     if std::fs::write(target, bytes).is_ok() {
         return Ok(target.to_owned());
     }
@@ -564,7 +613,9 @@ pub mod tests {
         made_up_logo(&file, (300, 200));
         // The left half deleted with a selection, as the tool bar does it.
         let left = vec![[0.0, 0.0], [0.5, 0.0], [0.5, 1.0], [0.0, 1.0]];
-        let edits = crate::edit::Edits { erased: vec![crate::edit::Erase { outline: left, outside: false }], ..Default::default() };
+        // And the background removed with a click, which the AI gets back.
+        let cut = crate::edit::Cut { points: vec![[0.99, 0.99]], everywhere: true, ..Default::default() };
+        let edits = crate::edit::Edits { erased: vec![crate::edit::Erase { outline: left, outside: false }], cut, ..Default::default() };
         assert!(crate::edit::set(&file, edits));
         let before = std::fs::read(&file).unwrap();
         let back = RgbaImage::from_pixel(300, 200, image::Rgba([10, 200, 30, 255]));
@@ -572,7 +623,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::One, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
+        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::One, text: String::new(), see_through: false, extra: String::new(), keep_size: false, reference: None };
         commands.send(Command::Run { file: file.clone(), ask, round: stop.round() }).unwrap();
         assert!(matches!(until_done(&events).pop(), Some(Event::Done(..))));
         let asked = google.asked.lock().unwrap();
@@ -584,6 +635,7 @@ pub mod tests {
         let (w, h) = sent.dimensions();
         assert_eq!(sent.get_pixel(w / 2 - 30, h / 2).0[3], 0);
         assert!(sent.get_pixel(w / 2 + 30, h / 2).0[3] > 200);
+        assert!(sent.get_pixel(w - 3, h - 3).0[3] > 200, "the background is sent along");
         assert_eq!(body["response_format"]["background"], "transparent");
         assert_eq!(std::fs::read(&file).unwrap(), before);
         drop(asked);
@@ -604,7 +656,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Flat, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
+        let ask = Ask { task: gemini::Task::Flat, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false, reference: None };
         commands.send(Command::Run { file: file.clone(), ask, round: stop.round() }).unwrap();
         let Some(Event::Done(_, made)) = until_done(&events).pop() else { panic!("it failed") };
         // The vector is the result, with the picture it was traced from beside it.
@@ -645,7 +697,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
+        let ask = Ask { task: gemini::Task::Clean, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false, reference: None };
         commands.send(Command::Run { file: file.clone(), ask, round: stop.round() }).unwrap();
         let seen = until_done(&events);
         assert!(seen.iter().any(|e| matches!(e, Event::Waiting(_, why, 2) if why.contains("503"))));
@@ -685,7 +737,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Background, size: gemini::Size::One, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
+        let ask = Ask { task: gemini::Task::Background, size: gemini::Size::One, text: String::new(), see_through: false, extra: String::new(), keep_size: false, reference: None };
         for _ in 0..2 {
             commands.send(Command::Run { file: file.clone(), ask: ask.clone(), round: stop.round() }).unwrap();
         }
@@ -707,7 +759,7 @@ pub mod tests {
         let setup = Setup { server: google.server.clone(), key: Some(KEY.into()) };
         let stop = Arc::new(Stop::default());
         let (commands, events) = start(setup, stop.clone(), || {});
-        let ask = Ask { task: gemini::Task::Upscale, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false };
+        let ask = Ask { task: gemini::Task::Upscale, size: gemini::Size::Two, text: String::new(), see_through: false, extra: String::new(), keep_size: false, reference: None };
         let round = stop.round();
         commands.send(Command::Run { file: file.clone(), ask: ask.clone(), round }).unwrap();
         commands.send(Command::Run { file: file.clone(), ask, round }).unwrap();

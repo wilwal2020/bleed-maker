@@ -260,7 +260,10 @@ fn save_layers(
         if layered {
             page += &format!("/OC /MC{i} BDC\nq\n/op0 gs\n");
         }
-        let around = around.filter(|_| i + 1 == arts.len()).map(|shapes| clip(shapes, high));
+        let shapes_around = around.filter(|_| i + 1 == arts.len());
+        // Logos that are each a group get a path of their own, so that they stay apart.
+        let grouped = matches!(art, Art::Grouped(_));
+        let around = shapes_around.filter(|_| !grouped).map(|shapes| clip(shapes, high));
         if let Some(around) = &around {
             page += &format!("q\n{around}");
         }
@@ -301,15 +304,26 @@ fn save_layers(
                     filled.push((opacity_at, opacity));
                     let (left, bottom) = (points(*x), high - points(y + piece.height));
                     let (wide, tall) = (points(piece.width), points(piece.height));
+                    // Its part of the path around the bleed.
+                    let piece_box = [*x, *y, x + piece.width, y + piece.height];
+                    let overlaps = |[l, t, r, b]: [usize; 4]| l < piece_box[2] && piece_box[0] < r && t < piece_box[3] && piece_box[1] < b;
+                    let own_path: Vec<Shape> = shapes_around
+                        .into_iter()
+                        .flatten()
+                        .filter(|shape| crate::vector::bounds(std::iter::once(*shape)).is_some_and(overlaps))
+                        .cloned()
+                        .collect();
+                    let own_path = if own_path.is_empty() { String::new() } else { clip(&own_path, high) };
                     // A box around it as well, which programs such as Illustrator keep as a group.
                     let mut content = format!(
-                        "q\n{left:.6} {bottom:.6} {wide:.6} {tall:.6} re W n\n{wide:.6} 0 0 {tall:.6} {left:.6} {bottom:.6} cm\n/Im0 Do\nQ\n"
+                        "q\n{own_path}q\n{left:.6} {bottom:.6} {wide:.6} {tall:.6} re W n\n{wide:.6} 0 0 {tall:.6} {left:.6} {bottom:.6} cm\n/Im0 Do\nQ\n"
                     );
                     let mut kept = String::new();
                     if let Some((form, vector)) = &shapes {
                         content += &format!("q\n{left:.6} {bottom:.6} {wide:.6} {tall:.6} re W n\n{}Q\n", vector.draw("Fv"));
                         kept = format!(" /Fv {form} 0 R");
                     }
+                    content += "Q\n";
                     let head = format!(
                         "/Type /XObject /Subtype /Form /BBox [{left:.6} {bottom:.6} {:.6} {:.6}] /Resources << /XObject << /Im0 {inks} 0 R{kept} >>{own} >>",
                         left + wide,
@@ -673,6 +687,26 @@ mod tests {
             let bytes = std::fs::read(&file).unwrap();
             assert_eq!(String::from_utf8_lossy(&bytes).matches("/Subtype /Form").count(), 3);
         }
+
+        // With a path around the bleed, each logo has its own part of it inside its group,
+        // so that the groups can still be moved apart.
+        let around_one = |[l, t, r, b]: [f64; 4]| Shape { start: [l, t], segments: [[r, t], [r, b], [l, b]].map(Segment::Line).to_vec() };
+        let around = [around_one([15.0, 25.0, 155.0, 205.0]), around_one([215.0, 95.0, 385.0, 285.0])];
+        save_art(Art::Grouped(&group), Some(&around), &file).unwrap();
+        let back = read_sheet(&file, false).unwrap();
+        assert!(back.pixels == sheet.pixels);
+        let doc = lopdf::Document::load(&file).unwrap();
+        let page = doc.get_pages().into_values().next().unwrap();
+        let content = String::from_utf8(doc.get_page_content(page)).unwrap();
+        assert!(!content.contains("W* n"), "{content}");
+        let forms: Vec<String> = doc
+            .objects
+            .values()
+            .filter_map(|o| o.as_stream().ok())
+            .filter(|s| s.dict.get(b"BBox").is_ok())
+            .map(|s| String::from_utf8_lossy(&s.decompressed_content().unwrap_or_else(|_| s.content.clone())).into_owned())
+            .collect();
+        assert_eq!(forms.iter().filter(|form| form.matches("W* n").count() == 1).count(), 2, "{forms:?}");
         std::fs::remove_file(&file).unwrap();
     }
 

@@ -35,7 +35,7 @@ use crate::{
     sheet::DPI,
     single::{Choices, Extra, Made, Size, Source, WIDEST, short},
     lasso::{self, Lasso, new_lasso, on_logo as on_logo_box},
-    worker::Suspect,
+    worker::{self, Suspect},
     single_worker::{self, Command, Event, ToSave, largest_of},
     thumb::Thumb,
 };
@@ -205,6 +205,8 @@ pub struct SingleMode {
     notches: f32,
     /// The size that is being fixed, or waits for that.
     fixing: Option<u64>,
+    /// The same for a part of the logo.
+    fixing_part: Option<usize>,
     /// The size that gets a colour for its outline from where is clicked next.
     picking: Option<u64>,
     /// What is held down to see a size without its fix.
@@ -239,7 +241,22 @@ pub struct SingleMode {
     known: std::collections::BTreeMap<PathBuf, Before>,
     /// Sizes that files are to start with, once they are open.
     wished: std::collections::HashMap<PathBuf, Vec<crate::mail_sum::Wish>>,
+    /// The group of logos that was clicked last, for Shift and a click on another to join
+    /// them: a place in it, from 0 to 1 across and down the logo.
+    group_pick: Option<(PathBuf, [f32; 2])>,
+    /// The box that is drawn with Shift, from where it started to where the pointer is.
+    boxing: Option<[Pos2; 2]>,
+    /// Where the logos are on each size that was made, once that is found.
+    pieces: Pieces,
+    /// A logo of a file to clean up with AI, once its button was clicked: the whole logo,
+    /// or one part of it.
+    pub ai_wish: Option<(PathBuf, Option<usize>)>,
+    /// Those that are being cleaned up.
+    pub cleaning: Vec<(PathBuf, Option<usize>)>,
 }
+
+/// Where the logos are on a size, by the picture of the size, once that is found.
+type Pieces = std::collections::HashMap<usize, Arc<std::sync::Mutex<Option<Vec<[usize; 4]>>>>>;
 
 /// What Ctrl+Z brings back of a size: its number, size, fix and whether it is as large
 /// as in its file.
@@ -262,6 +279,7 @@ impl SingleMode {
             wheel: None,
             notches: 0.0,
             fixing: None,
+            fixing_part: None,
             picking: None,
             held: None,
             lassoing: false,
@@ -281,6 +299,11 @@ impl SingleMode {
             history: Vec::new(),
             known: std::collections::BTreeMap::new(),
             wished: std::collections::HashMap::new(),
+            group_pick: None,
+            boxing: None,
+            pieces: Pieces::new(),
+            ai_wish: None,
+            cleaning: Vec::new(),
         }
     }
 
@@ -414,7 +437,7 @@ impl SingleMode {
 
     /// Stops changing the size that was clicked.
     fn let_go(&mut self) {
-        (self.picked, self.wheel, self.picking, self.fixing) = (None, None, None, None);
+        (self.picked, self.wheel, self.picking, self.fixing, self.fixing_part) = (None, None, None, None, None);
     }
 
     fn place(&self) -> Option<usize> {
@@ -464,6 +487,11 @@ impl SingleMode {
             }
             if let Some(slot) = item.slots.iter().find(|slot| Some(slot.number) == self.fixing) {
                 return Some((at, Command::AutoFix { file, number: slot.number, source, choices: slot.choices(trim) }));
+            }
+            if let Some(part) = self.fixing_part
+                && let Some(largest) = largest_slot(&item.slots)
+            {
+                return Some((at, Command::AutoFixPart { file, part, source, choices: largest.choices(trim) }));
             }
             // The worst spots, once they are shown.
             let largest = largest_slot(&item.slots)?;
@@ -553,6 +581,28 @@ impl SingleMode {
                             if self.every_size.unwrap_or(settings.every_size) {
                                 same_for_every_size(&mut item.slots, number);
                             }
+                            if settings.saving.single.bleed {
+                                item.status.save_again();
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+            Event::AutoFixPart(path, part, new) => {
+                self.busy = None;
+                if self.fixing_part.take() == Some(part)
+                    && let Some(item) = self.items.iter_mut().find(|item| item.path == path)
+                {
+                    let now = item.extra.parts.iter().find(|fix| fix.logo == part).copied();
+                    match new {
+                        None => self.message = Some("This part has no streaks in its bleed".into()),
+                        Some(fix) if fix == Fix::nothing(part) => self.message = Some("No setting makes this bleed better".into()),
+                        Some(fix) if Some(fix) == now => self.message = Some("These are already the best settings for this part".into()),
+                        Some(fix) => {
+                            item.extra.parts.retain(|own| own.logo != part);
+                            item.extra.parts.push(fix);
+                            item.extra.parts.sort_by_key(|fix| fix.logo);
                             if settings.saving.single.bleed {
                                 item.status.save_again();
                             }
@@ -920,8 +970,13 @@ impl SingleMode {
 
     pub fn preview(&mut self, ui: &mut Ui, settings: &Settings, checkers: &mut Checkers) {
         let (mut canvas, below) = Canvas::board(ui);
-        // Dragging draws around a part instead of moving the view.
-        canvas.drags = !self.lassoing;
+        // Dragging draws around a part instead of moving the view, and with Shift a box
+        // around logos to join.
+        let joining = settings.saving.apart_single && self.shown == Shown::Bleed && !self.lassoing;
+        if !joining || !ui.input(|i| i.modifiers.shift) {
+            self.boxing = None;
+        }
+        canvas.drags = !self.lassoing && !(joining && (ui.input(|i| i.modifiers.shift) || self.boxing.is_some()));
         // Only worth showing when it takes a while.
         let busy = self.busy.is_some_and(|since| since.elapsed() > Duration::from_millis(300));
         if self.busy.is_some() && !busy {
@@ -936,6 +991,9 @@ impl SingleMode {
             (Some(_), ..) => PICK_A_COLOUR.to_owned(),
             (None, Some(_), _) if self.lassoing => lasso::HINT.into(),
             (None, Some(_), Some(tool)) => format!("Scroll to change {}, Escape when done", tool.name()),
+            (None, None, _) if joining && on_screen.is_some() => {
+                "Click a part to fix its bleed. Shift and click, or Shift and drag a box, to put logos in one group".into()
+            }
             (None, None, _) if self.shown == Shown::Bleed && on_screen.is_some() => {
                 "Click a part of the logo to fix the bleed of that part, or beside it for the whole logo".into()
             }
@@ -1120,6 +1178,16 @@ impl SingleMode {
             return canvas.show_cursor(CursorIcon::Grab);
         }
         let over = over.map(|(number, ..)| *number);
+        let mut joined_now = false;
+        if joining {
+            let mut pick = self.group_pick.take().filter(|(file, _)| *file == item.path).map(|(_, at)| at);
+            let groups = Groups { places: &places, slots: &item.slots, pixels };
+            joined_now = groups.join(ui, &canvas, &mut item.extra, &mut self.pieces, &mut pick, &mut self.boxing);
+            self.group_pick = pick.map(|at| (item.path.clone(), at));
+            if joined_now && settings.saving.single.bleed {
+                item.status.save_again();
+            }
+        }
         if self.lassoing {
             let response = &canvas.response;
             let under = |at: Pos2| places.iter().find(|(_, strip, ..)| strip.contains(at));
@@ -1186,7 +1254,7 @@ impl SingleMode {
                 }
             }
         }
-        if clicked.is_some() && (over.is_some() || !self.lassoing) {
+        if clicked.is_some() && !joined_now && (over.is_some() || !self.lassoing) {
             // A part of a logo that has more than one, or else the whole logo.
             let part = clicked.filter(|_| !self.lassoing).and_then(|pointer| part_at(&item.slots, &places, pointer, pixels));
             (self.picked, self.wheel, self.part) = (over, None, part.map(|(_, large)| large));
@@ -1278,6 +1346,8 @@ impl SingleMode {
             tool.turn(&mut after, &mut self.notches);
         }
         let (fixing, mut pick) = (self.fixing == Some(picked), false);
+        let cleaning = self.cleaning.iter().any(|(file, _)| *file == item.path);
+        let mut clean = false;
         let after = canvas.bar(ui, |ui| {
             ui.horizontal(|ui| {
                 let name = |ui: &mut Ui, key: Hold| {
@@ -1292,6 +1362,8 @@ impl SingleMode {
                     hold = Some(Held::Button);
                 }
                 name(ui, settings.before);
+                ui.add_space(8.0);
+                clean = ai_button(ui, cleaning, "Cleans up the logo with AI and takes away its background, in a new copy of the file. Costs about 0,50 to 1,30 kr");
             });
             ui.add_space(4.0);
             let after = fix_controls(ui, after, settings, self.wheel, None, slot.outline, &mut pick, Some(&mut self.lassoing));
@@ -1303,6 +1375,9 @@ impl SingleMode {
         });
         if every != self.every_size.unwrap_or(settings.every_size) {
             self.every_size = Some(every);
+        }
+        if clean {
+            self.ai_wish = Some((item.path.clone(), None));
         }
         self.wheel = self.wheel.filter(|tool| tool.is_on(&after) && after.solid.is_none());
         if pick {
@@ -1361,19 +1436,37 @@ impl SingleMode {
         }
         let (mut pick, mut same) = (false, false);
         let own = before != whole;
+        let fixing = self.fixing_part == Some(part);
+        let mut auto = canvas.pressed(ui, settings.auto);
+        let cleaning = self.cleaning.iter().any(|(file, _)| *file == item.path);
+        let mut clean = false;
         let after = canvas.bar(ui, |ui| {
             ui.horizontal(|ui| {
                 let count = item.slots.iter().find_map(|slot| slot.made.as_ref()).map_or(0, |outcome| outcome.made.logos.count());
                 ui.label(RichText::new(format!("Part {} of {count}, at every size", part + 1)).weak());
                 ui.add_space(8.0);
+                auto |= auto_button(ui, fixing, false, after.solid.is_some(), settings);
+                ui.add_space(4.0);
                 let about = "Takes away what is set for this part, so that it gets the settings of the whole logo again";
                 same = ui.add_enabled(own, Button::new("Same as the whole logo")).on_hover_text(about).clicked();
+                ui.add_space(4.0);
+                let about = "Cleans up this part with AI, takes away its background and puts it back where it was, in a new copy of the file. Costs about 0,50 to 1,30 kr";
+                clean = ai_button(ui, cleaning, about);
             });
             ui.add_space(4.0);
             fix_controls(ui, after, settings, self.wheel, None, None, &mut pick, None)
         });
         if pick {
             self.message = Some("Pick the colour of an outline on the whole logo, beside the parts".into());
+        }
+        if clean {
+            self.ai_wish = Some((item.path.clone(), Some(part)));
+        }
+        if auto {
+            match after.solid.is_some() {
+                true => self.message = Some(SOLID_IS_ON.into()),
+                false => self.fixing_part = Some(part),
+            }
         }
         self.wheel = self.wheel.filter(|tool| tool.is_on(&after) && after.solid.is_none());
         let now = if same { whole } else { Fix { logo: part, lasso: 0, ..after } };
@@ -1392,6 +1485,38 @@ impl SingleMode {
         ui.ctx().request_repaint();
     }
 
+    /// Cuts a logo out of a file, or one part of it, to be cleaned up with AI.
+    pub fn cut_for_ai(&self, file: &Path, part: Option<usize>) -> Result<(crate::part_ai::Job, crate::gemini::Size), String> {
+        let item = self.items.iter().find(|item| item.path == file).ok_or("This file is no longer in the list")?;
+        let source = item.source.clone().ok_or("This file isn't open yet")?;
+        let largest = largest_slot(&item.slots).and_then(|slot| slot.made.as_ref()).ok_or("Wait until the logo is made")?;
+        let made = &largest.made;
+        crate::part_ai::cut(file, source, &made.logos, made.logo, part)
+    }
+
+    /// Puts a new file in the place of another, with the same sizes. Parts with settings of
+    /// their own start again, as the new file can have other parts.
+    pub fn swap_file(&mut self, ctx: &egui::Context, old: &Path, new: PathBuf, settings: &Settings) {
+        let Some(item) = self.items.iter_mut().find(|item| item.path == old) else { return };
+        item.path = new.clone();
+        item.extra.parts.clear();
+        for slot in &mut item.slots {
+            slot.original = false;
+            slot.found = None;
+        }
+        let path = |path: &mut PathBuf| {
+            if path == old {
+                *path = new.clone();
+            }
+        };
+        self.selected.iter_mut().for_each(path);
+        self.marked.iter_mut().for_each(path);
+        self.reopen(ctx, &new, settings);
+        if self.selected.as_deref() == Some(&*new) {
+            self.part = None;
+        }
+    }
+
     /// Goes back to how it is now once this is let go.
     pub fn stop_looking_back(&mut self, ui: &Ui, settings: &Settings) {
         if self.held.take_if(|held| !held.is_held(ui, settings)).is_some() {
@@ -1402,6 +1527,157 @@ impl SingleMode {
 
 /// The size and part of the logo under the pointer, as a part of the largest size, when
 /// the logo has more than one part.
+/// The sizes on screen, to join their logos into groups.
+struct Groups<'a> {
+    places: &'a [(u64, Rect, Rect, Spot, [usize; 4])],
+    slots: &'a [Slot],
+    pixels: f32,
+}
+
+impl Groups<'_> {
+    /// Draws the groups the logos are saved in. Shift and a click joins the group that
+    /// was clicked before with this one, or splits a joined one again. Shift and dragging
+    /// joins all the logos in the box. Whether something was joined or split.
+    fn join(&self, ui: &Ui, canvas: &Canvas, extra: &mut Extra, pieces: &mut Pieces, pick: &mut Option<[f32; 2]>, boxing: &mut Option<[Pos2; 2]>) -> bool {
+        let pixels = self.pixels;
+        // Each size whose logos were found: where it is, and its groups.
+        let mut sizes = Vec::new();
+        for &(number, strip, _, place, logo) in self.places {
+            let Some(outcome) = self.slots.iter().find(|slot| slot.number == number).and_then(|slot| slot.made.as_ref()) else { continue };
+            let preview = outcome.made.after.clone();
+            let found = pieces.entry(Arc::as_ptr(&preview) as usize).or_insert_with(|| {
+                let found = Arc::new(std::sync::Mutex::new(None));
+                let (keep, ctx) = (found.clone(), ui.ctx().clone());
+                std::thread::spawn(move || {
+                    let pieces = worker::pieces_of(preview.sheet());
+                    *keep.lock().unwrap_or_else(|broken| broken.into_inner()) = Some(pieces);
+                    ctx.request_repaint();
+                });
+                found
+            });
+            let Some(found) = found.lock().unwrap_or_else(|broken| broken.into_inner()).clone() else { continue };
+            sizes.push((strip, place, logo, worker::join_pieces(found, &extra.joins_on(logo))));
+        }
+        // Only those of the files on screen are kept.
+        if pieces.len() > 4 * self.places.len().max(8) {
+            pieces.clear();
+        }
+        let on_logo = |at: Vec2, [left, top, right, bottom]: [usize; 4]| {
+            let [left, top, right, bottom] = [left, top, right, bottom].map(|v| v as f32);
+            [(at.x - left) / (right - left).max(1.0), (at.y - top) / (bottom - top).max(1.0)]
+        };
+        let on_sheet = |[x, y]: [f32; 2], [left, top, right, bottom]: [usize; 4]| {
+            let [left, top, right, bottom] = [left, top, right, bottom].map(|v| v as f32);
+            [(left + x * (right - left)).max(0.0) as usize, (top + y * (bottom - top)).max(0.0) as usize]
+        };
+        let middle = |[left, top, right, bottom]: [usize; 4]| vec2((left + right) as f32 / 2.0, (top + bottom) as f32 / 2.0);
+        let accent = look(ui).accent;
+
+        // The groups, on every size.
+        for (strip, place, logo, groups) in &sizes {
+            let picked = pick.and_then(|at| worker::group_at(groups, on_sheet(at, *logo)));
+            let frame = ui.painter().with_clip_rect(strip.intersect(canvas.space));
+            let in_window = |[left, top, right, bottom]: [usize; 4]| {
+                let corners = [vec2(left as f32, top as f32), vec2(right as f32, bottom as f32)].map(|corner| place.in_window(corner, pixels));
+                Rect::from_points(&corners).expand(4.0)
+            };
+            for (number, group) in groups.iter().enumerate() {
+                let chosen = picked == Some(number);
+                let stroke = Stroke::new(if chosen { 2.0 } else { 1.0 }, accent);
+                let outline = |around: Rect| match chosen {
+                    true => {
+                        frame.rect_stroke(around, 0.0, stroke, egui::StrokeKind::Outside);
+                    }
+                    false => {
+                        let line = [around.left_top(), around.right_top(), around.right_bottom(), around.left_bottom(), around.left_top()];
+                        frame.extend(egui::Shape::dashed_line(&line, stroke, 6.0, 4.0));
+                    }
+                };
+                // One box around it, unless that would go around another group too.
+                let crowded = groups.iter().enumerate().any(|(other, them)| other != number && them.parts.iter().any(|&part| worker::overlap(part, group.area)));
+                if group.parts.len() == 1 || !crowded {
+                    outline(in_window(group.area));
+                    continue;
+                }
+                let places: Vec<Rect> = group.parts.iter().map(|&part| in_window(part)).collect();
+                places.iter().for_each(|&around| outline(around));
+                for pair in places.windows(2) {
+                    frame.extend(egui::Shape::dashed_line(&[pair[0].center(), pair[1].center()], stroke, 6.0, 4.0));
+                }
+            }
+        }
+
+        let response = &canvas.response;
+        let shift = ui.input(|i| i.modifiers.shift);
+        let size_at = |pointer: Pos2| sizes.iter().find(|(strip, ..)| strip.contains(pointer));
+        let mut changed = false;
+        if response.clicked()
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            let clicked = size_at(pointer).and_then(|(_, place, logo, groups)| {
+                let at = place.on_sheet(pointer, pixels);
+                let at = [at.x.max(0.0) as usize, at.y.max(0.0) as usize];
+                let number = worker::group_at(groups, at)?;
+                Some((*logo, groups, number, groups[number].part_at(at)?))
+            });
+            match clicked {
+                Some((logo, groups, number, part)) => {
+                    let first = pick.and_then(|at| worker::group_at(groups, on_sheet(at, logo)));
+                    let here = on_logo(middle(part), logo);
+                    match first {
+                        Some(first) if shift && first != number => {
+                            extra.joins.push(vec![pick.unwrap_or(here), here]);
+                            changed = true;
+                        }
+                        // Shift and a click on a group that was joined splits it again.
+                        _ if shift && groups[number].parts.len() > 1 => {
+                            let group = &groups[number];
+                            extra.joins.retain(|join| !join.iter().any(|&at| group.holds(on_sheet(at, logo))));
+                            changed = true;
+                        }
+                        _ => {}
+                    }
+                    *pick = Some(here);
+                }
+                None => *pick = None,
+            }
+        }
+        // A box drawn with Shift joins all that are in it.
+        if response.drag_started() && shift {
+            let start = ui.input(|i| i.pointer.press_origin()).or(response.interact_pointer_pos());
+            *boxing = start.map(|start| [start, start]);
+        }
+        if let Some([start, end]) = boxing {
+            if let Some(pointer) = response.interact_pointer_pos().filter(|_| response.dragged()) {
+                *end = pointer;
+            }
+            let area = Rect::from_two_pos(*start, *end);
+            let painter = ui.painter().with_clip_rect(canvas.space);
+            painter.rect_filled(area, 0.0, accent.gamma_multiply(0.12));
+            painter.rect_stroke(area, 0.0, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+            if !response.dragged() {
+                if let Some((_, place, logo, groups)) = size_at(area.center()).or_else(|| size_at(*start)) {
+                    let [from, to] = [area.min, area.max].map(|corner| place.on_sheet(corner, pixels));
+                    let inside = Rect::from_min_max(from.to_pos2(), to.to_pos2());
+                    // A place in each group that has a logo in the box, by the middle of it.
+                    let caught: Vec<[f32; 2]> = groups
+                        .iter()
+                        .filter_map(|group| group.parts.iter().map(|&part| middle(part)).find(|&at| inside.contains(at.to_pos2())))
+                        .map(|at| on_logo(at, *logo))
+                        .collect();
+                    if caught.len() > 1 {
+                        *pick = caught.first().copied();
+                        extra.joins.push(caught);
+                        changed = true;
+                    }
+                }
+                *boxing = None;
+            }
+        }
+        changed
+    }
+}
+
 fn part_at(slots: &[Slot], places: &[(u64, Rect, Rect, Spot, [usize; 4])], pointer: Pos2, pixels: f32) -> Option<(u64, usize)> {
     let (number, .., place, _) = places.iter().find(|(_, strip, area, ..)| strip.intersect(*area).contains(pointer))?;
     let made = &slots.iter().find(|slot| slot.number == *number)?.made.as_ref()?.made;
@@ -1414,6 +1690,12 @@ fn part_at(slots: &[Slot], places: &[(u64, Rect, Rect, Spot, [usize; 4])], point
 }
 
 // ------------------------------------------------------------------ bad bleed
+
+/// The button that cleans up a logo with AI and puts it back.
+fn ai_button(ui: &mut Ui, cleaning: bool, about: &str) -> bool {
+    let text = if cleaning { "Cleaning up…" } else { "Clean up with AI" };
+    ui.add_enabled(!cleaning, Button::new(text)).on_hover_text(about).clicked()
+}
 
 /// The size whose bleed the others get theirs from: the largest.
 fn largest_slot(slots: &[Slot]) -> Option<&Slot> {
@@ -1837,6 +2119,102 @@ mod tests {
         assert!(!slot.ready(true));
         slot.swap(true);
         assert!(slot.ready(true));
+    }
+
+    #[test]
+    fn logos_are_joined_in_groups_with_shift() {
+        let file = std::env::temp_dir().join(format!("bleed-maker-join-{}.png", std::process::id()));
+        // Three squares in a row.
+        let picture = image::RgbaImage::from_fn(900, 300, |x, y| {
+            let inside = (50..250).contains(&y) && [50..250, 350..550, 650..850].iter().any(|span| span.contains(&x));
+            image::Rgba(if inside { [20, 60, 200, 255] } else { [0; 4] })
+        });
+        picture.save(&file).unwrap();
+        let ctx = Context::default();
+        let mut settings = Settings::default();
+        settings.saving.apart_single = true;
+        let mut mode = SingleMode::new(&ctx);
+        mode.add(vec![file.clone()]);
+        finish(&mut mode, &settings);
+        std::fs::remove_file(&file).unwrap();
+        let frame = |mode: &mut SingleMode, events: Vec<Input>, modifiers| {
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+            let events = std::iter::once(Input::ModifiersChanged(modifiers)).chain(events).collect();
+            let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
+            let mut checkers = Checkers::default();
+            ctx.run_ui(input, |ui| mode.preview(ui, &settings, &mut checkers)).textures_delta.clear();
+        };
+        // Until the logos on what is shown are found.
+        let settle = |mode: &mut SingleMode| {
+            finish(mode, &settings);
+            for _ in 0..500 {
+                frame(mode, vec![], Modifiers::NONE);
+                let shown = Arc::as_ptr(&mode.items[0].slots[0].made.as_ref().unwrap().made.after) as usize;
+                if mode.pieces.get(&shown).is_some_and(|found| found.lock().unwrap().is_some()) {
+                    return frame(mode, vec![], Modifiers::NONE);
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            panic!("the logos were never found");
+        };
+        settle(&mut mode);
+        let groups = |mode: &SingleMode| -> Vec<usize> {
+            let made = &mode.items[0].slots[0].made.as_ref().unwrap().made;
+            let pieces = worker::pieces_of(made.after.sheet());
+            let mut sizes: Vec<usize> = worker::join_pieces(pieces, &mode.items[0].extra.joins_on(made.logo)).iter().map(|group| group.parts.len()).collect();
+            sizes.sort_unstable();
+            sizes
+        };
+        assert_eq!(groups(&mode), [1, 1, 1]);
+
+        // A box with Shift around the first two, from above them on the left to below the
+        // middle of the second.
+        let (shift, middle) = (Modifiers::SHIFT, 290.0);
+        let button = |pos, pressed| vec![Input::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::SHIFT }];
+        let (from, to) = (pos2(20.0, middle - 140.0), pos2(470.0, middle + 140.0));
+        frame(&mut mode, vec![Input::PointerMoved(from)], shift);
+        frame(&mut mode, button(from, true), shift);
+        for step in 1..=5 {
+            frame(&mut mode, vec![Input::PointerMoved(from + (to - from) * step as f32 / 5.0)], shift);
+        }
+        let view = mode.view;
+        frame(&mut mode, button(to, false), shift);
+        assert_eq!(mode.view.middle, view.middle, "the view stays where it is");
+        assert_eq!(mode.items[0].extra.joins.len(), 1);
+        assert_eq!(groups(&mode), [1, 2]);
+        // And at another size too, with the same places.
+        let size = Size { tall: false, cm: 40.0, bleed: 2.0 };
+        mode.items[0].slots.push(Slot::new(99, size, Fix::nothing(0)));
+        finish(&mut mode, &settings);
+        let made = &mode.items[0].slots[1].made.as_ref().unwrap().made;
+        let pieces = worker::pieces_of(made.after.sheet());
+        assert_eq!(worker::join_pieces(pieces, &mode.items[0].extra.joins_on(made.logo)).len(), 2);
+        mode.items[0].slots.pop();
+        mode.view = WHOLE_SHEET;
+        settle(&mut mode);
+
+        // Shift and a click on the joined group splits it again.
+        let first = pos2(from.x + 120.0, middle);
+        frame(&mut mode, vec![Input::PointerMoved(first)], shift);
+        frame(&mut mode, button(first, true), shift);
+        frame(&mut mode, button(first, false), shift);
+        assert!(mode.items[0].extra.joins.is_empty());
+        assert_eq!(groups(&mode), [1, 1, 1]);
+        // A click on one, then Shift and a click on another joins those two.
+        let last = pos2(800.0 - first.x, middle);
+        let plain = |pos, pressed| vec![Input::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }];
+        mode.note_changes();
+        frame(&mut mode, vec![Input::PointerMoved(first)], Modifiers::NONE);
+        frame(&mut mode, plain(first, true), Modifiers::NONE);
+        frame(&mut mode, plain(first, false), Modifiers::NONE);
+        frame(&mut mode, vec![Input::PointerMoved(last)], shift);
+        frame(&mut mode, button(last, true), shift);
+        frame(&mut mode, button(last, false), shift);
+        assert_eq!(groups(&mode), [1, 2]);
+        // Which can be undone.
+        mode.note_changes();
+        mode.undo();
+        assert!(mode.items[0].extra.joins.is_empty());
     }
 
     #[test]

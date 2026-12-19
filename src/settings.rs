@@ -41,6 +41,8 @@ pub struct Settings {
     pub divided: bool,
     /// A change to the bleed of one size of a single logo is made to every size.
     pub every_size: bool,
+    /// The smallest detail Image to vector keeps, in millimetres: the one used last.
+    pub vector_smallest: f32,
     /// When all sizes of a single logo but one are removed, that one keeps the size of
     /// the logo in its file.
     pub last_size_original: bool,
@@ -225,6 +227,9 @@ pub struct Saving {
     pub apart_single_files: bool,
     /// Keep the red, green and blue of RGB artwork that bleed is added to.
     pub keep_rgb: bool,
+    /// The spot colour PMS 100, a pale yellow, is printed white. Customers often use it
+    /// for what is to be white.
+    pub pms_100_white: bool,
     /// When adding bleed, vector artwork stays vector, with the bleed below it.
     pub keep_vector: bool,
     /// When adding bleed, what files with alignment marks get instead, if they get
@@ -346,6 +351,7 @@ impl Default for Settings {
             bad: BadBar::STANDARD,
             divided: false,
             every_size: false,
+            vector_smallest: 0.1,
             last_size_original: false,
             mail_summary: true,
             mail_no_background: true,
@@ -383,6 +389,7 @@ impl Default for Saving {
             original_ending: " original".into(),
             together_ending: " bleed and mask".into(),
             keep_rgb: false,
+            pms_100_white: false,
             keep_vector: false,
             marked: None,
             line_up: LineUp { dots: true, frame: false, only_marked: false },
@@ -540,6 +547,11 @@ impl Settings {
             match key {
                 "sizes divided" => me.divided = value == "yes",
                 "bleed for every size" => me.every_size = value == "yes",
+                "vector smallest detail" => {
+                    if let Some(smallest) = value.parse().ok().filter(|v: &f32| v.is_finite()) {
+                        me.vector_smallest = smallest.clamp(0.0, 5.0);
+                    }
+                }
                 "last size keeps original size" => me.last_size_original = value == "yes",
                 "mail summary" => me.mail_summary = value == "yes",
                 "mail removes background" => me.mail_no_background = value == "yes",
@@ -623,6 +635,7 @@ impl Settings {
                 "single each logo apart" => me.saving.apart_single = value == "yes",
                 "single each logo apart as files" => me.saving.apart_single_files = value == "yes",
                 "keep rgb" => me.saving.keep_rgb = value == "yes",
+                "pms 100 is white" => me.saving.pms_100_white = value == "yes",
                 "folder" => me.saving.folder = Some(value.into()),
                 "folder for bleed" => me.saving.own_folders[0] = Some(value.into()),
                 "folder for single logos" => me.saving.own_folders[1] = Some(value.into()),
@@ -731,6 +744,7 @@ impl Settings {
         let lines = [
             ("sizes divided", yes_no(self.divided)),
             ("bleed for every size", yes_no(self.every_size)),
+            ("vector smallest detail", &self.vector_smallest.to_string()),
             ("last size keeps original size", yes_no(self.last_size_original)),
             ("hide saving", &self.hide_saving.map(yes_no).join(" ")),
             ("mail summary", yes_no(self.mail_summary)),
@@ -752,6 +766,7 @@ impl Settings {
             ("single each logo apart", yes_no(saving.apart_single)),
             ("single each logo apart as files", yes_no(saving.apart_single_files)),
             ("keep rgb", yes_no(saving.keep_rgb)),
+            ("pms 100 is white", yes_no(saving.pms_100_white)),
             ("grouped", yes_no(saving.grouped)),
             ("bleed ending", &saving.bleed_ending),
             ("mask ending", &saving.mask_ending),
@@ -829,6 +844,7 @@ mod tests {
         let settings = Settings {
             divided: true,
             every_size: true,
+            vector_smallest: 0.15,
             files_width: 300.0,
             seen_version: "1.9.1".into(),
             look_for_updates: false,
@@ -862,6 +878,7 @@ mod tests {
                 apart_single: true,
                 apart_single_files: false,
                 keep_rgb: true,
+                pms_100_white: true,
                 keep_vector: true,
                 marked: Some(Marked {
                     output: Output { mask: false, together: true, ..Output::BOTH },
