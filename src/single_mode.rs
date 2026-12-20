@@ -256,7 +256,9 @@ pub struct SingleMode {
 }
 
 /// Where the logos are on a size, by the picture of the size, once that is found.
-type Pieces = std::collections::HashMap<usize, Arc<std::sync::Mutex<Option<Vec<[usize; 4]>>>>>;
+/// The logos found on each picture of a size, by the picture. It is held weakly, so that
+/// a new picture can't take the place of an old one in memory and get its logos.
+type Pieces = std::collections::HashMap<usize, (std::sync::Weak<crate::preview::Preview>, Arc<std::sync::Mutex<Option<Vec<[usize; 4]>>>>)>;
 
 /// What Ctrl+Z brings back of a size: its number, size, fix and whether it is as large
 /// as in its file.
@@ -1541,23 +1543,41 @@ impl Groups<'_> {
     fn join(&self, ui: &Ui, canvas: &Canvas, extra: &mut Extra, pieces: &mut Pieces, pick: &mut Option<[f32; 2]>, boxing: &mut Option<[Pos2; 2]>) -> bool {
         let pixels = self.pixels;
         // Each size whose logos were found: where it is, and its groups.
-        let mut sizes = Vec::new();
+        let mut found_on = Vec::new();
         for &(number, strip, _, place, logo) in self.places {
             let Some(outcome) = self.slots.iter().find(|slot| slot.number == number).and_then(|slot| slot.made.as_ref()) else { continue };
             let preview = outcome.made.after.clone();
-            let found = pieces.entry(Arc::as_ptr(&preview) as usize).or_insert_with(|| {
+            let key = Arc::as_ptr(&preview) as usize;
+            if pieces.get(&key).is_some_and(|(of, _)| of.strong_count() == 0) {
+                pieces.remove(&key);
+            }
+            let (_, found) = pieces.entry(key).or_insert_with(|| {
                 let found = Arc::new(std::sync::Mutex::new(None));
+                let weak = Arc::downgrade(&preview);
                 let (keep, ctx) = (found.clone(), ui.ctx().clone());
                 std::thread::spawn(move || {
                     let pieces = worker::pieces_of(preview.sheet());
                     *keep.lock().unwrap_or_else(|broken| broken.into_inner()) = Some(pieces);
                     ctx.request_repaint();
                 });
-                found
+                (weak, found)
             });
             let Some(found) = found.lock().unwrap_or_else(|broken| broken.into_inner()).clone() else { continue };
-            sizes.push((strip, place, logo, worker::join_pieces(found, &extra.joins_on(logo))));
+            found_on.push((strip, place, logo, found));
         }
+        // Every size is grouped as the smallest one is, as when saved.
+        let wide = |[left, _, right, _]: [usize; 4]| right.saturating_sub(left);
+        let smallest = found_on.iter().min_by_key(|(_, _, logo, _)| wide(*logo)).map(|(_, _, logo, found)| (worker::join_pieces(found.clone(), &extra.joins_on(*logo)), *logo));
+        let sizes: Vec<_> = found_on
+            .into_iter()
+            .map(|(strip, place, logo, found)| {
+                let groups = match &smallest {
+                    Some((like, like_logo)) if *like_logo != logo => worker::groups_like(found, logo, like, *like_logo),
+                    _ => worker::join_pieces(found, &extra.joins_on(logo)),
+                };
+                (strip, place, logo, groups)
+            })
+            .collect();
         // Only those of the files on screen are kept.
         if pieces.len() > 4 * self.places.len().max(8) {
             pieces.clear();
@@ -1609,6 +1629,10 @@ impl Groups<'_> {
 
         let response = &canvas.response;
         let shift = ui.input(|i| i.modifiers.shift);
+        // Shift joins logos into groups, so the pointer says so.
+        if shift && (response.hovered() || boxing.is_some()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+        }
         let size_at = |pointer: Pos2| sizes.iter().find(|(strip, ..)| strip.contains(pointer));
         let mut changed = false;
         if response.clicked()
@@ -1655,6 +1679,21 @@ impl Groups<'_> {
             let painter = ui.painter().with_clip_rect(canvas.space);
             painter.rect_filled(area, 0.0, accent.gamma_multiply(0.12));
             painter.rect_stroke(area, 0.0, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+            // The logos of every group the box catches, as they will be joined.
+            if let Some((_, place, _, groups)) = size_at(area.center()).or_else(|| size_at(*start)) {
+                let [from, to] = [area.min, area.max].map(|corner| place.on_sheet(corner, pixels));
+                let inside = Rect::from_min_max(from.to_pos2(), to.to_pos2());
+                let in_window = |[left, top, right, bottom]: [usize; 4]| {
+                    let corners = [vec2(left as f32, top as f32), vec2(right as f32, bottom as f32)].map(|corner| place.in_window(corner, pixels));
+                    Rect::from_points(&corners).expand(4.0)
+                };
+                for group in groups.iter().filter(|group| group.parts.iter().any(|&part| inside.contains(middle(part).to_pos2()))) {
+                    for &part in &group.parts {
+                        painter.rect_filled(in_window(part), 2.0, accent.gamma_multiply(0.3));
+                        painter.rect_stroke(in_window(part), 2.0, Stroke::new(2.0, accent), egui::StrokeKind::Outside);
+                    }
+                }
+            }
             if !response.dragged() {
                 if let Some((_, place, logo, groups)) = size_at(area.center()).or_else(|| size_at(*start)) {
                     let [from, to] = [area.min, area.max].map(|corner| place.on_sheet(corner, pixels));
@@ -2150,7 +2189,7 @@ mod tests {
             for _ in 0..500 {
                 frame(mode, vec![], Modifiers::NONE);
                 let shown = Arc::as_ptr(&mode.items[0].slots[0].made.as_ref().unwrap().made.after) as usize;
-                if mode.pieces.get(&shown).is_some_and(|found| found.lock().unwrap().is_some()) {
+                if mode.pieces.get(&shown).is_some_and(|(_, found)| found.lock().unwrap().is_some()) {
                     return frame(mode, vec![], Modifiers::NONE);
                 }
                 std::thread::sleep(Duration::from_millis(5));

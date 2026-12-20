@@ -92,13 +92,23 @@ fn without_narrow_holes(shapes: Vec<Shape>) -> Vec<Shape> {
     shapes.into_iter().zip(areas).filter(|(shape, area)| !gone(shape, area.abs())).map(|(shape, _)| shape).collect()
 }
 
-/// About how much a shape surrounds, by its corners, positive or negative by which way
-/// round it goes.
+/// About how much a shape surrounds, positive or negative by which way round it goes.
+/// Curves count with points along them: by their ends alone, a small round letter such
+/// as a C or an S can seem to go the other way round, and be taken for a hole.
 fn signed_area(shape: &Shape) -> f64 {
-    let ends = shape.segments.iter().map(|segment| match *segment {
-        Segment::Line(to) | Segment::Curve(_, _, to) => to,
-    });
-    let points: Vec<Point> = std::iter::once(shape.start).chain(ends).collect();
+    let mut points = vec![shape.start];
+    for segment in &shape.segments {
+        let from = *points.last().unwrap_or(&shape.start);
+        match *segment {
+            Segment::Line(to) => points.push(to),
+            Segment::Curve(a, b, to) => points.extend((1..=8).map(|step| {
+                let t = f64::from(step) / 8.0;
+                let u = 1.0 - t;
+                let mix = |i: usize| u * u * u * from[i] + 3.0 * u * u * t * a[i] + 3.0 * u * t * t * b[i] + t * t * t * to[i];
+                [mix(0), mix(1)]
+            })),
+        }
+    }
     area(&points)
 }
 
@@ -901,6 +911,41 @@ fn best_curve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_round_letters_are_not_taken_for_holes() {
+        // A large block, and a row of small C's below it, as in the line under a logo.
+        let mut sheet = Sheet::new(420, 160);
+        for y in 10..80 {
+            for x in 10..410 {
+                sheet.pixels[y * 420 + x] = [0, 0, 0, 255, 255];
+            }
+        }
+        let mut middles = Vec::new();
+        for (n, outer) in [5.5f64, 6.5, 7.5, 8.5, 9.5, 11.0, 12.5, 14.0].into_iter().enumerate() {
+            let (mx, my) = (30.0 + n as f64 * 48.0, 115.0);
+            middles.push([mx, my]);
+            let inner = outer * 0.6;
+            for y in 0..160 {
+                for x in 0..420 {
+                    let (dx, dy) = (x as f64 + 0.5 - mx, y as f64 + 0.5 - my);
+                    let r = dx.hypot(dy);
+                    let open = dx > 0.0 && dy.abs() < outer * 0.45;
+                    if r <= outer && r >= inner && !open {
+                        sheet.pixels[y * 420 + x] = [0, 0, 0, 255, 255];
+                    }
+                }
+            }
+        }
+        let shapes = trace_mask(&sheet);
+        for [mx, my] in middles {
+            let found = shapes.iter().any(|shape| {
+                let b = crate::vector::bounds(std::iter::once(shape)).unwrap();
+                (b[0] as f64) < mx && mx < b[2] as f64 && (b[1] as f64) < my && my < b[3] as f64 && b[1] > 90
+            });
+            assert!(found, "the C at {mx} is kept");
+        }
+    }
 
     /// Draws a shape by how much of each pixel is inside it.
     fn drawn(inside: impl Fn(f64, f64) -> bool) -> Sheet {

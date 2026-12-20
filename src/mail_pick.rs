@@ -98,8 +98,12 @@ struct Open {
     summing: Summing,
     /// The suggestions that were followed.
     followed: Vec<usize>,
-    /// Parts to show as a reference beside the work.
+    /// Parts to show as a reference beside the files that are brought in.
     refer: Vec<PathBuf>,
+    /// Those that were just chosen, to show at once.
+    refer_now: Vec<PathBuf>,
+    /// The mail says that PMS 100 is white.
+    says_white: bool,
 }
 
 impl Drop for Open {
@@ -184,16 +188,16 @@ pub struct MailPick {
     pub tabs: Vec<(&'static str, bool)>,
     /// The tab that was clicked at the top of the mail.
     pub go_to: Option<usize>,
-    /// A mail that was brought in says that PMS 100 is white.
-    pub says_white: bool,
-    /// Pictures of mails to show beside the work, as a reference.
-    pub references: Vec<PathBuf>,
+    /// Pictures of mails to show beside the work, as a reference, with the files of the
+    /// mail they go with: none while the mail is open, as they are shown at once, and if
+    /// it is closed without bringing anything in.
+    pub references: Vec<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl MailPick {
     pub fn new(ctx: &egui::Context) -> Self {
         let (tell, news) = channel();
-        Self { left_out: LeftOut::load(), tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), reading: 0, summarise: false, no_background: false, tabs: Vec::new(), go_to: None, says_white: false, references: Vec::new() }
+        Self { left_out: LeftOut::load(), tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), reading: 0, summarise: false, no_background: false, tabs: Vec::new(), go_to: None, references: Vec::new() }
     }
 
     /// Reads the mail, and asks what to bring in once it is read.
@@ -267,7 +271,8 @@ impl MailPick {
                 ctx.request_repaint();
             }
         });
-        let mut open = Open { file, mail, chosen, pictures, wanted, summing: Summing::Off, followed: Vec::new(), refer: Vec::new() };
+        let mut open = Open { file, mail, chosen, pictures, wanted, summing: Summing::Off, followed: Vec::new(), refer: Vec::new(), refer_now: Vec::new(), says_white: false };
+        open.says_white = says_pms_100_white(&open.mail.text);
         if self.summarise {
             self.summarise_mail(&mut open);
         }
@@ -308,7 +313,7 @@ impl MailPick {
             open.show(ui, room.y - 280.0, more, backdrop, settings, &self.tabs, &mut self.go_to)
         });
         if let Some(open) = self.waiting.front_mut() {
-            self.references.append(&mut open.refer);
+            self.references.extend(open.refer_now.drain(..).map(|picture| (picture, Vec::new())));
         }
         let done = match shown.inner {
             None if shown.should_close() => Some(Done::Cancel),
@@ -336,6 +341,7 @@ impl MailPick {
                     open.chosen[at] = false;
                 }
                 let files = open.files(&parts);
+                self.references.extend(open.refer.iter().map(|picture| (picture.clone(), files.clone())));
                 // Closes once every suggestion was followed.
                 if let Summing::Done(summary) = &open.summing
                     && open.followed.len() >= summary.suggestions(&open.names()).len()
@@ -347,8 +353,9 @@ impl MailPick {
         };
         let Some(open) = self.waiting.pop_front() else { return nothing };
         self.left_out.learn(&open.mail, &parts);
-        self.says_white |= says_pms_100_white(&open.mail.text);
-        (open.files(&parts), target)
+        let files = open.files(&parts);
+        self.references.extend(open.refer.iter().map(|picture| (picture.clone(), files.clone())));
+        (files, target)
     }
 }
 
@@ -560,6 +567,14 @@ impl Open {
             more => format!(". {more} more mails after this"),
         };
         ui.label(RichText::new(format!("{subject}{from}{others}")).weak());
+        if self.says_white {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label("The mail says PMS 100 is white:");
+                look::tick(ui, &mut settings.saving.pms_100_white, "PMS 100 is white")
+                    .on_hover_text("PMS 100 comes out white instead of yellow. The same as in Settings, under Pantone colours");
+            });
+        }
         ui.add_space(10.0);
         let before = ui.cursor().top();
         if let Some(chosen) = self.summary(ui, settings) {
@@ -581,7 +596,11 @@ impl Open {
                     if clicked {
                         self.chosen[at] = !on;
                     }
-                    if refer && let Ok(file) = keep_file(&part.name, &part.bytes) {
+                    if refer
+                        && let Ok(file) = keep_file(&part.name, &part.bytes)
+                        && !self.refer.contains(&file)
+                    {
+                        self.refer_now.push(file.clone());
                         self.refer.push(file);
                     }
                 }
@@ -721,13 +740,13 @@ fn tile(ui: &mut Ui, part: &mail::Part, usable: bool, on: bool, picture: Option<
         ui.label(RichText::new(&part.name).weak());
     }
     let can_show = usable && matches!(picture, Some(Some(_)));
-    let hover = if can_show { format!("{}\nRight-click to show it beside your work, as a reference", part.name) } else { part.name.clone() };
+    let hover = if can_show { format!("{}\nRight-click to show it beside the files of this mail, as a reference", part.name) } else { part.name.clone() };
     let response = response.on_hover_text(hover);
     let response = if usable { response.on_hover_cursor(CursorIcon::PointingHand) } else { response };
     let mut refer = false;
     if can_show {
         response.context_menu(|ui| {
-            if ui.button("Show as a reference").on_hover_text("In a window beside your work, such as a picture of how the print should look").clicked() {
+            if ui.button("Show as a reference").on_hover_text("In a window beside your work, such as a picture of how the print should look. It goes with the files you bring in from this mail").clicked() {
                 refer = true;
                 ui.close();
             }
@@ -773,3 +792,4 @@ mod tests {
         assert_eq!(pick.waiting[0].chosen, vec![true, true]);
     }
 }
+

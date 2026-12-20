@@ -247,6 +247,9 @@ pub struct Saving {
     pub mask_ending: String,
     pub original_ending: String,
     pub together_ending: String,
+    /// What is added to the names of the other files the app makes, in the order of
+    /// `Made::ALL`.
+    pub made_endings: [String; 8],
     /// What makes the mask as large as the artwork, to line the two up.
     pub line_up: LineUp,
 }
@@ -388,6 +391,7 @@ impl Default for Saving {
             mask_ending: " mask".into(),
             original_ending: " original".into(),
             together_ending: " bleed and mask".into(),
+            made_endings: Made::ALL.map(|made| made.first_ending().to_owned()),
             keep_rgb: false,
             pms_100_white: false,
             keep_vector: false,
@@ -511,6 +515,84 @@ impl Hold {
             Self::Key(key) => input.key_down(key),
             Self::Mouse(button) => input.pointer.button_down(button),
         }
+    }
+}
+
+/// Files the app makes besides those it saves, beside the file they are made from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Made {
+    AiBackground,
+    AiCleanCutout,
+    AiUpscale,
+    AiClean,
+    AiFlat,
+    AiOwn,
+    CleanedLogo,
+    Turned,
+}
+
+impl Made {
+    pub const ALL: [Self; 8] =
+        [Self::AiBackground, Self::AiCleanCutout, Self::AiUpscale, Self::AiClean, Self::AiFlat, Self::AiOwn, Self::CleanedLogo, Self::Turned];
+
+    /// What it is, in Settings.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AiBackground => "Remove background",
+            Self::AiCleanCutout => "Clean up, no background",
+            Self::AiUpscale => "Upscale",
+            Self::AiClean => "Clean up a bad logo",
+            Self::AiFlat => "Ready for vector",
+            Self::AiOwn => "Own instructions",
+            Self::CleanedLogo => "One logo cleaned up",
+            Self::Turned => "Turned or flipped",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::AiBackground => "ai no background ending",
+            Self::AiCleanCutout => "ai clean cutout ending",
+            Self::AiUpscale => "ai upscaled ending",
+            Self::AiClean => "ai clean-up ending",
+            Self::AiFlat => "ai for vector ending",
+            Self::AiOwn => "ai edit ending",
+            Self::CleanedLogo => "ai cleaned logo ending",
+            Self::Turned => "turned ending",
+        }
+    }
+
+    pub fn first_ending(self) -> &'static str {
+        match self {
+            Self::AiBackground => " (AI no background)",
+            Self::AiCleanCutout => " (AI clean, no background)",
+            Self::AiUpscale => " (AI upscaled)",
+            Self::AiClean => " (AI clean-up)",
+            Self::AiFlat => " (AI for vector)",
+            Self::AiOwn => " (AI edit)",
+            Self::CleanedLogo => " (AI cleaned logo)",
+            Self::Turned => " (turned)",
+        }
+    }
+}
+
+/// The endings in use, for those that make the files.
+static MADE_ENDINGS: std::sync::Mutex<Option<[String; 8]>> = std::sync::Mutex::new(None);
+
+pub fn set_made_endings(saving: &Saving) {
+    *MADE_ENDINGS.lock().unwrap_or_else(|broken| broken.into_inner()) = Some(saving.made_endings.clone());
+}
+
+/// The name of such a file, made from `file`: the second and later with a number after it.
+pub fn made_name(file: &Path, made: Made, number: u32, extension: &str) -> PathBuf {
+    let at = Made::ALL.iter().position(|&one| one == made).unwrap_or(0);
+    let ending = MADE_ENDINGS.lock().unwrap_or_else(|broken| broken.into_inner()).as_ref().map(|all| all[at].clone());
+    let ending = ending.unwrap_or_else(|| made.first_ending().to_owned());
+    let stem = file.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+    let folder = file.parent().map(Path::to_owned).unwrap_or_default();
+    match number {
+        1 => folder.join(format!("{stem}{ending}.{extension}")),
+        n => folder.join(format!("{stem}{ending} {n}.{extension}")),
     }
 }
 
@@ -645,6 +727,7 @@ impl Settings {
                 "mask ending" => me.saving.mask_ending = ending(),
                 "original ending" => me.saving.original_ending = ending(),
                 "together ending" => me.saving.together_ending = ending(),
+                key if let Some(at) = Made::ALL.iter().position(|made| made.key() == key) => me.saving.made_endings[at] = ending(),
                 "mask dots" => me.saving.line_up.dots = value == "yes",
                 "mask frame" => me.saving.line_up.frame = value == "yes",
                 "mask only with marks" => me.saving.line_up.only_marked = value == "yes",
@@ -816,6 +899,9 @@ impl Settings {
         for size in self.new_logos.sizes {
             text.push_str(&format!("new logo size={}\n", size.to_text()));
         }
+        for (made, ending) in Made::ALL.iter().zip(&saving.made_endings) {
+            text.push_str(&format!("{}={ending}\n", made.key()));
+        }
         for (name, folder) in ["folder for bleed", "folder for single logos", "folder for vectors"].iter().zip(&saving.own_folders) {
             if let Some(folder) = folder {
                 text.push_str(&format!("{name}={}\n", folder.display()));
@@ -894,6 +980,10 @@ mod tests {
                 bleed_ending: String::new(),
                 mask_ending: " = maske ".into(),
                 together_ending: "_alt".into(),
+                made_endings: Made::ALL.map(|made| match made {
+                    Made::Turned => " snudd".to_owned(),
+                    made => made.first_ending().to_owned(),
+                }),
                 line_up: LineUp { dots: false, frame: true, only_marked: true },
             },
             original: Hold::Key(Key::Q),

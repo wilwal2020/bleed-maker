@@ -142,6 +142,11 @@ pub fn place_for_piece(artwork: &Path, name: &str, numbered: bool) -> std::io::R
     Ok(to)
 }
 
+/// The file that a page or a piece was taken from, if it was.
+pub fn taken_from(file: &Path) -> Option<PathBuf> {
+    TAKEN_FROM.lock().unwrap_or_else(|broken| broken.into_inner()).get(file).cloned()
+}
+
 /// Where files made from something that is only kept while the app is open go.
 pub fn home_of(file: &Path) -> PathBuf {
     let from = TAKEN_FROM.lock().unwrap_or_else(|broken| broken.into_inner()).get(file).cloned();

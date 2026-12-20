@@ -145,13 +145,8 @@ pub fn put_back(job: &Job, result: &Path) -> Result<PathBuf, String> {
         }
     }
     drop(came);
-    let stem = job.file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "logo".into());
-    let folder = job.file.parent().map(Path::to_owned).unwrap_or_default();
-    let named = |n: u32| match n {
-        1 => folder.join(format!("{stem} (AI cleaned logo).png")),
-        n => folder.join(format!("{stem} (AI cleaned logo {n}).png")),
-    };
-    let target = (1..1000).map(named).find(|path| !path.exists()).unwrap_or_else(|| named(1000));
+    let named = |n: u32| crate::settings::made_name(&job.file, crate::settings::Made::CleanedLogo, n, "png");
+    let target = (1..1000).map(named).find(|path| !path.exists() && path != &job.file).unwrap_or_else(|| named(1000));
     let dpi = job.source.dpi() * times;
     write(&target, &with_dpi(png(&picture)?, dpi))
 }

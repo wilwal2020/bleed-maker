@@ -306,7 +306,7 @@ pub struct AiMode {
     /// A picture sent along with each one, to show what is wanted, and a small picture of it.
     reference: Option<(PathBuf, Option<Thumb>)>,
     /// Pictures to show in the window beside the work.
-    pub to_show: Vec<PathBuf>,
+    pub to_show: Vec<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl AiMode {
@@ -638,12 +638,7 @@ impl AiMode {
         let to = match self.turned.contains(&path) {
             true => path.clone(),
             false => {
-                let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
-                let folder = path.parent().map(Path::to_owned).unwrap_or_default();
-                let named = |n: u32| match n {
-                    1 => folder.join(format!("{stem} (turned).png")),
-                    n => folder.join(format!("{stem} (turned {n}).png")),
-                };
+                let named = |n: u32| crate::settings::made_name(&path, crate::settings::Made::Turned, n, "png");
                 (1..1000).map(named).find(|path| !path.exists() && !self.has(path)).unwrap_or_else(|| named(1000))
             }
         };
@@ -806,23 +801,6 @@ impl AiMode {
         look::backdrop_controls(right, backdrop);
         if right.button("API key").on_hover_text("Change or forget the Google API key").clicked() {
             (self.guide_open, self.guide) = (true, Guide::default());
-        }
-        // Photos taken sideways are turned before they are sent. Right to left here.
-        let turnable = self.items.iter().find(|item| Some(&item.path) == self.selected.as_ref()).filter(|item| {
-            !item.busy() && !is_svg(&item.path) && !matches!(item.state, State::Unreadable(_) | State::Opening) && !self.turning.contains(&item.path)
-        });
-        let turnable = turnable.map(|item| item.path.clone());
-        right.add_space(8.0);
-        for (how, name, about) in [
-            (Turn::Flip, "Flip", "Flips the picture as in a mirror, in a copy of the file"),
-            (Turn::Right, "Turn right", "Turns the picture a quarter to the right, in a copy of the file"),
-            (Turn::Left, "Turn left", "Turns the picture a quarter to the left, in a copy of the file"),
-        ] {
-            if right.add_enabled(turnable.is_some(), Button::new(name)).on_hover_text(about).clicked()
-                && let Some(path) = turnable.clone()
-            {
-                self.turn(path, how);
-            }
         }
         let made = self.selected.as_ref().is_some_and(|s| self.items.iter().any(|item| &item.path == s && item.of.is_some()));
         let both = made && self.selected.as_ref().and_then(|s| self.pair_of(s)).is_some();
@@ -1094,7 +1072,12 @@ impl AiMode {
             Some(Menu::Show(path)) => show_in_folder(&path),
             Some(Menu::Turn(path, how)) => self.turn(path, how),
             Some(Menu::Reference(path)) => self.use_as_reference(path),
-            Some(Menu::ShowBeside(path)) => self.to_show.push(path),
+            Some(Menu::ShowBeside(path)) => {
+                // For this file, its original and what is made from them.
+                let of = self.items.iter().find(|item| item.path == path).and_then(|item| item.of.clone());
+                let files = std::iter::once(path.clone()).chain(of).collect();
+                self.to_show.push((path, files));
+            }
             None => {}
         }
         ui.add_space(6.0);
@@ -1308,8 +1291,41 @@ impl AiMode {
             draw(&mut self.items[i], &painter);
             canvas.show_cursor(CursorIcon::Grab);
         }
+        self.turn_buttons(ui, canvas.space);
         if self.items.iter().any(|item| matches!(item.state, State::Sending(_) | State::Waiting(..))) {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// Turn left, Turn right and Flip, in the lower right corner of the picture, for photos
+    /// taken sideways or mirrored, before they are sent.
+    fn turn_buttons(&mut self, ui: &Ui, space: Rect) {
+        let turnable = self.items.iter().find(|item| Some(&item.path) == self.selected.as_ref()).filter(|item| {
+            !item.busy() && !is_svg(&item.path) && !matches!(item.state, State::Unreadable(_) | State::Opening) && !self.turning.contains(&item.path)
+        });
+        let Some(path) = turnable.map(|item| item.path.clone()) else { return };
+        let place = egui::Area::new(egui::Id::unique("turn buttons")).pivot(egui::Align2::RIGHT_BOTTOM);
+        let place = place.fixed_pos(space.right_bottom() + vec2(-12.0, -12.0)).constrain_to(space);
+        let clicked = place
+            .show(ui.ctx(), |ui| {
+                ui.horizontal(|ui| {
+                    let mut clicked = None;
+                    for (how, name, about) in [
+                        (Turn::Left, "Turn left", "Turns the picture a quarter to the left, in a copy of the file"),
+                        (Turn::Right, "Turn right", "Turns the picture a quarter to the right, in a copy of the file"),
+                        (Turn::Flip, "Flip", "Flips the picture as in a mirror, in a copy of the file"),
+                    ] {
+                        if ui.add(Button::new(name).min_size(vec2(0.0, 30.0))).on_hover_text(about).clicked() {
+                            clicked = Some(how);
+                        }
+                    }
+                    clicked
+                })
+                .inner
+            })
+            .inner;
+        if let Some(how) = clicked {
+            self.turn(path, how);
         }
     }
 
@@ -1440,7 +1456,7 @@ fn file_menu(ui: &mut Ui, item: &Item, busy: bool) -> Option<Menu> {
     if ui.add_enabled(usable, Button::new("Use as reference picture")).on_hover_text("Sent along with each picture, to show what is wanted").clicked() {
         picked = Some(Menu::Reference(item.path.clone()));
     }
-    if ui.add_enabled(usable, Button::new("Show as a reference")).on_hover_text("In a window beside your work, on every tab").clicked() {
+    if ui.add_enabled(usable, Button::new("Show as a reference")).on_hover_text("In a window beside your work, while this file or one made from it is on screen").clicked() {
         picked = Some(Menu::ShowBeside(item.path.clone()));
     }
     ui.separator();

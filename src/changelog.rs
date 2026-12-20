@@ -30,6 +30,47 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.16.1",
+        hero: "Black Widow",
+        date: "20 December 2026",
+        changes: &[
+            change(
+                "The Reference window is a window of its own",
+                "It can be moved outside the program, such as beside it on a wide screen. A picture from a mail \
+                 shows at once, then goes with the files brought in from that mail, and is only there while one of \
+                 them, or a file made from one, is on screen. If the mail is closed without bringing anything in, the \
+                 picture stays until you close the window.",
+            ),
+            change(
+                "PMS 100 in the mail",
+                "When a mail says PMS 100 is white, the mail window has a PMS 100 is white tick right under the \
+                 subject, the same as the one in Settings.",
+            ),
+            change(
+                "Small letters keep their path",
+                "Small round letters, such as the C and S in a line of small text, could be taken for holes and left \
+                 out of the path. And a detail too faint at a small size to get bleed, but with a path, now gets bleed \
+                 like the largest size has it.",
+            ),
+            change(
+                "Each logo in a movable group",
+                "Every size is grouped the same as the smallest one, as a larger size could fall apart into more \
+                 groups. The boxes of the groups could show up in the wrong place after a file came back from AI \
+                 clean-up or got a bleed fix. Holding Shift shows another pointer, and a box drawn with Shift marks \
+                 the logos that will be joined.",
+            ),
+            change(
+                "Turn and Flip on the picture",
+                "Turn left, Turn right and Flip are now in the lower right corner of the picture in AI clean-up.",
+            ),
+            change(
+                "Name endings for AI files",
+                "What is added to the names of files from AI clean-up, of a logo cleaned up with AI and of turned \
+                 pictures can be changed in Settings, under Files from AI clean-up.",
+            ),
+        ],
+    },
+    Release {
         version: "1.16.0",
         hero: "Hulk",
         date: "19 December 2026",

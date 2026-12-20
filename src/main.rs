@@ -212,8 +212,9 @@ struct Item {
     /// When it was last looked at.
     used: u64,
     /// Where each logo is on the sheet with bleed, for the groups they are saved in: for
-    /// which picture, and the places once they are found.
-    pieces: Option<(usize, Arc<std::sync::Mutex<Option<Vec<[usize; 4]>>>>)>,
+    /// which picture, and the places once they are found. The picture is held weakly, so
+    /// that a new one can't take its place in memory and be taken for it.
+    pieces: Option<(std::sync::Weak<preview::Preview>, Arc<std::sync::Mutex<Option<Vec<[usize; 4]>>>>)>,
 }
 
 /// The settings that were found for a logo, and what it had before.
@@ -676,6 +677,7 @@ impl App {
         let settings = Settings::load();
         let smallest = settings.vector_smallest;
         read::set_pms_100_white(settings.saving.pms_100_white);
+        settings::set_made_endings(&settings.saving);
         theme::wear(ctx, settings.theme, &settings.own_themes);
         let wake = ctx.clone();
         let (commands, [cuts, finds], events) = worker::start(move || wake.request_repaint());
@@ -1221,6 +1223,16 @@ impl App {
     /// Adds what was looked into, and passes on what the other modes have to say.
     /// Sends a logo that was asked to be cleaned up with AI in Single logo, and puts what
     /// comes back where it was.
+    /// The file on screen in the tab that is open.
+    fn on_screen(&self) -> Option<&Path> {
+        match self.mode {
+            Mode::Bleed => self.current().map(|item| item.path.as_path()),
+            Mode::Single => self.single.selected(),
+            Mode::Vector => self.vectors.selected(),
+            Mode::Ai => self.ai.selected(),
+        }
+    }
+
     fn clean_parts(&mut self, ui: &Ui) {
         let say = |why: String| Some((why, Instant::now()));
         if let Some((file, part)) = self.single.ai_wish.take() {
@@ -2075,16 +2087,11 @@ impl App {
         let Some(mut page) = self.page.take() else { return };
         let before = self.settings.clone();
         let example = Path::new(r"C:\Artwork\Cat - original.pdf");
-        let on_screen = match self.mode {
-            Mode::Bleed => self.current().map(|item| item.path.as_path()),
-            Mode::Single => self.single.selected(),
-            Mode::Vector => self.vectors.selected(),
-            Mode::Ai => self.ai.selected(),
-        };
-        let artwork = on_screen.unwrap_or(example).to_owned();
+        let artwork = self.on_screen().unwrap_or(example).to_owned();
         let close = page.show(ui, &mut self.settings, &artwork, self.problem.as_deref());
         page.unsaved |= self.settings != before;
         read::set_pms_100_white(self.settings.saving.pms_100_white);
+        settings::set_made_endings(&self.settings.saving);
         let white = self.settings.saving.pms_100_white != before.saving.pms_100_white;
         if self.settings.saving.keep_rgb != before.saving.keep_rgb || white {
             self.open_again(ui.ctx());
@@ -2463,6 +2470,10 @@ impl App {
             self.boxing = None;
         }
         canvas.drags = !(self.lassoing && self.logo.is_some()) && !(joining && (shift || self.boxing.is_some()));
+        // Shift joins logos into groups, so the pointer says so.
+        if joining && shift && (canvas.response.hovered() || self.boxing.is_some()) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+        }
         status_line(ui, below, |ui| self.say_what_to_do(ui));
         self.space = canvas.space.size() * ui.ctx().pixels_per_point();
         let picking = self.picking.as_ref().is_some_and(|(file, _)| Some(file) == self.selected.as_ref());
@@ -2592,8 +2603,8 @@ impl App {
             && let Some(after) = &item.after
         {
             let preview = after.picture.preview();
-            let key = Arc::as_ptr(&preview) as usize;
-            if item.pieces.as_ref().is_none_or(|(of, _)| *of != key) {
+            if item.pieces.as_ref().is_none_or(|(of, _)| !std::ptr::eq(of.as_ptr(), Arc::as_ptr(&preview))) {
+                let key = Arc::downgrade(&preview);
                 let found = Arc::new(std::sync::Mutex::new(None));
                 let (keep, ctx) = (found.clone(), ui.ctx().clone());
                 std::thread::spawn(move || {
@@ -2686,10 +2697,22 @@ impl App {
                     let area = Rect::from_two_pos(*start, *end);
                     frame.rect_filled(area, 0.0, accent.gamma_multiply(0.12));
                     frame.rect_stroke(area, 0.0, Stroke::new(1.0, accent), egui::StrokeKind::Inside);
+                    let [from, to] = [area.min, area.max].map(|corner| spot.on_sheet(corner, scale).to_pos2());
+                    let inside = Rect::from_min_max(from, to);
+                    let middle = |[left, top, right, bottom]: [usize; 4]| [(left + right) / 2, (top + bottom) / 2];
+                    // The logos of every group the box catches, as they will be joined.
+                    for group in &groups {
+                        if group.parts.iter().any(|&part| {
+                            let [x, y] = middle(part);
+                            inside.contains(egui::pos2(x as f32, y as f32))
+                        }) {
+                            for &part in &group.parts {
+                                frame.rect_filled(in_window(part), 2.0, accent.gamma_multiply(0.3));
+                                frame.rect_stroke(in_window(part), 2.0, Stroke::new(2.0, accent), egui::StrokeKind::Outside);
+                            }
+                        }
+                    }
                     if !response.dragged() {
-                        let [from, to] = [area.min, area.max].map(|corner| spot.on_sheet(corner, scale).to_pos2());
-                        let inside = Rect::from_min_max(from, to);
-                        let middle = |[left, top, right, bottom]: [usize; 4]| [(left + right) / 2, (top + bottom) / 2];
                         let caught: Vec<[usize; 2]> = groups
                             .iter()
                             .filter_map(|group| group.parts.iter().map(|&part| middle(part)).find(|&[x, y]| inside.contains(egui::pos2(x as f32, y as f32))))
@@ -2981,6 +3004,7 @@ impl eframe::App for App {
             let backdrop = self.settings.backdrop;
             let mail_settings = |settings: &Settings| (settings.mail_summary, settings.mail_leaves_out.clone(), settings.mail_no_background);
             let before = mail_settings(&self.settings);
+            let white = self.settings.saving.pms_100_white;
             self.mails.tabs = Mode::TABS.iter().map(|&(mode, name)| (name, mode == self.mode.tab())).collect();
             let (brought, target) = self.mails.show(ui, backdrop, &mut self.settings);
             if let Some(at) = self.mails.go_to.take() {
@@ -2989,13 +3013,16 @@ impl eframe::App for App {
             if mail_settings(&self.settings) != before {
                 self.keep_settings();
             }
-            let shown: Vec<PathBuf> = self.mails.references.drain(..).chain(self.ai.to_show.drain(..)).collect();
+            // Ticked in the mail: files that are open already are read again.
+            if self.settings.saving.pms_100_white != white {
+                read::set_pms_100_white(self.settings.saving.pms_100_white);
+                self.keep_settings();
+                self.open_again(ui.ctx());
+                self.single.open_again(ui.ctx());
+            }
+            let shown: Vec<(PathBuf, Vec<PathBuf>)> = self.mails.references.drain(..).chain(self.ai.to_show.drain(..)).collect();
             if !shown.is_empty() {
                 self.references.add(ui.ctx(), shown);
-            }
-            if std::mem::take(&mut self.mails.says_white) && !self.settings.saving.pms_100_white {
-                let said = "The mail says PMS 100 is white. Tick “PMS 100 is white” in Settings, under Pantone colours";
-                self.message = Some((said.into(), Instant::now()));
             }
             if !brought.is_empty() {
                 match target {
@@ -3014,7 +3041,8 @@ impl eframe::App for App {
                 }
             }
         }
-        self.references.show(ui.ctx());
+        let on_screen = self.on_screen().map(Path::to_path_buf);
+        self.references.show(ui.ctx(), on_screen.as_deref());
         if let Some(new) = self.changelog
             && changelog::show(ui, new)
         {

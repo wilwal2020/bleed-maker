@@ -397,23 +397,44 @@ impl Placed {
         let (w, lw, lh) = (sheet.width, wide.width, wide.height);
         let own = &self.sheet.pixels;
         let at_edge = choices.fix.clean > 0 || choices.fix.skip > 0 || choices.fix.solid.is_some() || !extra.lassos.is_empty() || !extra.parts.is_empty();
+        // How many points across each pixel to look at in the large one, for how much of it
+        // the large one covers.
+        let steps = (rx.max(ry).ceil() as usize).clamp(1, 4);
         sheet.pixels.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
             for (x, pixel) in row.iter_mut().enumerate() {
-                // Only the bleed, and what was changed at the edge.
                 let was = own[y * w + x];
-                if pixel[4] == 0 || was[4] > 0 && !(at_edge && *pixel != was) {
-                    continue;
+                let at = |fx: f64, fy: f64| {
+                    let (bx, by) = (ll + (x as f64 + fx - sl) * rx, lt + (y as f64 + fy - st) * ry);
+                    (bx >= 0.0 && by >= 0.0 && bx < lw as f64 && by < lh as f64).then(|| wide.pixels[by as usize * lw + bx as usize])
+                };
+                // How much of this pixel the large one covers, and a colour it has there.
+                let (mut covered, mut colour) = (0u32, None);
+                for sy in 0..steps {
+                    for sx in 0..steps {
+                        let Some(there) = at((sx as f64 + 0.5) / steps as f64, (sy as f64 + 0.5) / steps as f64) else { continue };
+                        covered += u32::from(there[4]);
+                        if there[4] > 0 && colour.is_none() {
+                            colour = Some(there);
+                        }
+                    }
                 }
-                let bx = ll + (x as f64 + 0.5 - sl) * rx;
-                let by = lt + (y as f64 + 0.5 - st) * ry;
-                if bx < 0.0 || by < 0.0 || bx >= lw as f64 || by >= lh as f64 {
-                    continue;
-                }
+                let covered = (covered / (steps * steps) as u32) as u8;
                 // The nearest one, so that the colours stay real colours.
-                let there = wide.pixels[by as usize * lw + bx as usize];
-                if there[4] > 0 {
-                    pixel[..4].copy_from_slice(&there[..4]);
+                let middle = at(0.5, 0.5).filter(|there| there[4] > 0).or(colour);
+                if was[4] > 0 && !(at_edge && *pixel != was) {
+                    // The artwork stays, but a detail too faint here to get bleed of its
+                    // own is as solid as the large one has it, as its path goes round it.
+                    pixel[4] = pixel[4].max(covered);
+                    continue;
                 }
+                let Some(there) = middle else { continue };
+                if pixel[4] == 0 && covered == 0 {
+                    continue;
+                }
+                // The bleed, and what was changed at the edge, in the colours of the large
+                // one, and also where only the large one has it, round such details.
+                pixel[..4].copy_from_slice(&there[..4]);
+                pixel[4] = pixel[4].max(covered);
             }
         });
         made.after = Arc::new(Preview::new(sheet));
@@ -864,3 +885,4 @@ mod tests {
         }
     }
 }
+

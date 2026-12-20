@@ -637,22 +637,41 @@ pub fn join_pieces(pieces: Vec<[usize; 4]>, joins: &[Vec<[usize; 2]>]) -> Vec<Pi
     groups
 }
 
+/// The logos of one size of a logo, `logo` on its sheet, in the same groups as those of
+/// another size, `like` with its logo at `like_logo`: the smallest, so that every size
+/// is grouped the same. Logos far apart in a large size can be close together in a small
+/// one, and its bleed, which is as wide at every size, joins them.
+pub fn groups_like(pieces: Vec<[usize; 4]>, logo: [usize; 4], like: &[Piece], like_logo: [usize; 4]) -> Vec<Piece> {
+    let [l, t, r, b] = logo.map(|v| v as f64);
+    let [ll, lt, lr, lb] = like_logo.map(|v| v as f64);
+    let (rx, ry) = ((lr - ll) / (r - l).max(1.0), (lb - lt) / (b - t).max(1.0));
+    let mut joins: Vec<Vec<[usize; 2]>> = vec![Vec::new(); like.len()];
+    for &[pl, pt, pr, pb] in &pieces {
+        let middle = [(pl + pr) / 2, (pt + pb) / 2];
+        let there = [ll + (middle[0] as f64 - l) * rx, lt + (middle[1] as f64 - t) * ry].map(|v| v.max(0.0).round() as usize);
+        if let Some(group) = group_at(like, there) {
+            joins[group].push(middle);
+        }
+    }
+    join_pieces(pieces, &joins)
+}
+
 /// Where the logos on a sheet are, apart from each other and from the marks, in the
 /// order they are read: rows from the top, and from the left in each row.
 pub fn pieces_of(sheet: &Sheet) -> Vec<[usize; 4]> {
-    const CELL: usize = 8;
+    let cell = 8;
     let (w, h) = (sheet.width, sheet.height);
-    let (wide, high) = (w.div_ceil(CELL), h.div_ceil(CELL));
+    let (wide, high) = (w.div_ceil(cell), h.div_ceil(cell));
     let marks: std::collections::HashSet<usize> = sheet.marks.iter().map(|&(at, _)| at).collect();
-    let with_marks: std::collections::HashSet<usize> = marks.iter().map(|at| at / w / CELL * wide + at % w / CELL).collect();
+    let with_marks: std::collections::HashSet<usize> = marks.iter().map(|at| at / w / cell * wide + at % w / cell).collect();
     // Squares with something in them. Those with a mark only count for what isn't the mark.
     let full: Vec<bool> = (0..wide * high)
         .into_par_iter()
-        .map(|cell| {
-            let (cx, cy) = (cell % wide * CELL, cell / wide * CELL);
-            let marked = with_marks.contains(&cell);
-            (cy..(cy + CELL).min(h)).any(|y| {
-                (cx..(cx + CELL).min(w)).any(|x| sheet.pixels[y * w + x][4] > 0 && !(marked && marks.contains(&(y * w + x))))
+        .map(|square| {
+            let (cx, cy) = (square % wide * cell, square / wide * cell);
+            let marked = with_marks.contains(&square);
+            (cy..(cy + cell).min(h)).any(|y| {
+                (cx..(cx + cell).min(w)).any(|x| sheet.pixels[y * w + x][4] > 0 && !(marked && marks.contains(&(y * w + x))))
             })
         })
         .collect();
@@ -695,7 +714,7 @@ pub fn pieces_of(sheet: &Sheet) -> Vec<[usize; 4]> {
     }
     let mut areas: Vec<[usize; 4]> = big
         .into_iter()
-        .map(|([l, t, r, b], _)| [l * CELL, t * CELL, (r * CELL).min(w), (b * CELL).min(h)])
+        .map(|([l, t, r, b], _)| [l * cell, t * cell, (r * cell).min(w), (b * cell).min(h)])
         .collect();
     // Tight around what is there.
     for area in &mut areas {
@@ -1112,6 +1131,26 @@ mod tests {
         let new = try_save(Output { together: true, ..cut }, true);
         assert!(new.len() == 1 && size(&new[0]) == trimmed, "{:?}", size(&new[0]));
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_larger_size_falls_apart_into_the_same_groups() {
+        // Two blocks 6 pixels apart, and a third far off, at one and three times the size.
+        let sheet_at = |times: usize| {
+            let mut sheet = Sheet::new(400 * times, 100 * times);
+            for y in 20 * times..80 * times {
+                for x in (20 * times..100 * times).chain(106 * times..180 * times).chain(300 * times..380 * times) {
+                    sheet.pixels[y * 400 * times + x] = [0, 0, 0, 255, 255];
+                }
+            }
+            sheet
+        };
+        assert_eq!(pieces_of(&sheet_at(1)).len(), 2);
+        assert_eq!(pieces_of(&sheet_at(3)).len(), 3, "the gap is wider in pixels");
+        let small = join_pieces(pieces_of(&sheet_at(1)), &[]);
+        let large = groups_like(pieces_of(&sheet_at(3)), [60, 60, 1140, 240], &small, [20, 20, 380, 80]);
+        assert_eq!(large.len(), 2, "as the small one");
+        assert_eq!(large.iter().map(|group| group.parts.len()).collect::<Vec<_>>(), [2, 1]);
     }
 
     #[test]

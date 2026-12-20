@@ -468,12 +468,16 @@ pub fn changed(original: &RgbaImage, result: &RgbaImage) -> f32 {
 
 /// Beside the original, with what was done in its name, and a number if that is taken.
 pub fn new_name(file: &Path, task: Task) -> PathBuf {
-    let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
-    let folder = file.parent().map(Path::to_owned).unwrap_or_default();
-    let named = |n: u32| match n {
-        1 => folder.join(format!("{stem} ({}).png", task.ending())),
-        n => folder.join(format!("{stem} ({} {n}).png", task.ending())),
+    use crate::settings::Made;
+    let made = match task {
+        Task::Background => Made::AiBackground,
+        Task::CleanCutout => Made::AiCleanCutout,
+        Task::Upscale => Made::AiUpscale,
+        Task::Clean => Made::AiClean,
+        Task::Flat => Made::AiFlat,
+        Task::Own => Made::AiOwn,
     };
+    let named = |n: u32| crate::settings::made_name(file, made, n, "png");
     // Also free for the vector made beside it.
     let free = |path: &PathBuf| !path.exists() && !path.with_extension("svg").exists();
     (1..1000).map(named).find(free).unwrap_or_else(|| named(1000))
@@ -675,7 +679,7 @@ pub mod tests {
         assert_eq!(photo.get_pixel(2, 2).0[3], 0);
         // A next one gets a number, as the SVG has the name.
         std::fs::remove_file(folder.join("logo (AI for vector).png")).unwrap();
-        assert_eq!(new_name(&file, gemini::Task::Flat), folder.join("logo (AI for vector 2).png"));
+        assert_eq!(new_name(&file, gemini::Task::Flat), folder.join("logo (AI for vector) 2.png"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -721,7 +725,7 @@ pub mod tests {
         drop(asked);
 
         // A second one gets a number.
-        assert_eq!(new_name(&file, gemini::Task::Clean), folder.join("logo (AI clean-up 2).png"));
+        assert_eq!(new_name(&file, gemini::Task::Clean), folder.join("logo (AI clean-up) 2.png"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

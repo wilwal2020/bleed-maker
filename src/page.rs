@@ -396,6 +396,21 @@ impl Page {
             ui.colored_label(crate::parts::warning_colour(ui), text);
         }
         ui.label(RichText::new("If the name is taken by a file this app didn't make, a number is added.").weak());
+        ui.add_space(10.0);
+        heading(ui, "Files from AI clean-up");
+        let saving = &mut settings.saving;
+        for (made, ending) in crate::settings::Made::ALL.into_iter().zip(saving.made_endings.iter_mut()) {
+            row(ui, made.name(), |ui| {
+                let label = ui.label(made.name()).id;
+                let field = TextEdit::singleline(ending).char_limit(60).hint_text("Nothing");
+                if ui.add_sized([236.0, 32.0], field.margin(vec2(10.0, 7.0))).labelled_by(label).changed() {
+                    ending.retain(fits_in_name);
+                }
+            });
+        }
+        let example = crate::settings::made_name(artwork, crate::settings::Made::CleanedLogo, 1, "png");
+        let example = format!("Put beside the file they are made from, such as {}", crate::parts::file_name(&example));
+        ui.add(Label::new(RichText::new(example).weak()).wrap());
     }
 
     fn keys(&mut self, ui: &mut Ui, settings: &mut Settings) {

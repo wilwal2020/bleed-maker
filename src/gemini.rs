@@ -46,18 +46,6 @@ impl Task {
         }
     }
 
-    /// Added to the name of the new file.
-    pub fn ending(self) -> &'static str {
-        match self {
-            Self::Background => "AI no background",
-            Self::CleanCutout => "AI clean, no background",
-            Self::Upscale => "AI upscaled",
-            Self::Clean => "AI clean-up",
-            Self::Flat => "AI for vector",
-            Self::Own => "AI edit",
-        }
-    }
-
     /// For the settings file.
     pub fn key(self) -> &'static str {
         match self {

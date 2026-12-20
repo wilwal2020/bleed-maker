@@ -186,9 +186,16 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
     if sizes.is_empty() {
         sizes = source.first_sizes(&start, output.trim).into_iter().map(|size| (size, Fix::nothing(0), None)).collect();
     }
-    let mut new = Vec::new();
     let largest = largest_of(&source, sizes.iter().map(|(size, ..)| *size));
-    for (size, fix, ready) in sizes {
+    // Every size is grouped as the smallest one is, so that one is made first.
+    let wide = |size: &Size| f64::from(source.both_sides(*size)[0]);
+    let mut order: Vec<(usize, (Size, Fix, Option<Made>))> = sizes.into_iter().enumerate().collect();
+    order.sort_by(|(_, a), (_, b)| wide(&a.0).total_cmp(&wide(&b.0)));
+    let mut smallest: Option<(Vec<worker::Piece>, [usize; 4])> = None;
+    // The files of each size, in the order the sizes were given.
+    let mut each: Vec<(usize, Vec<PathBuf>)> = Vec::new();
+    for (number, (size, fix, ready)) in order {
+        let mut new = Vec::new();
         let choices = Choices { size, fix, trim: output.trim, like: largest, extra: extra.key() };
         let result = ready.filter(|ready| ready.choices == choices).map_or_else(|| make(&source, &choices, &extra), Ok)?;
         let original = match output.original {
@@ -204,13 +211,20 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
         let label = format!(" {}", size.name());
         // Each logo in a group or a file of its own.
         let pieces: Vec<worker::Piece> = match saving.apart_single {
-            true => worker::join_pieces(worker::pieces_of(sheet), &extra.joins_on(result.logo)),
+            true => match &smallest {
+                Some((like, like_logo)) => worker::groups_like(worker::pieces_of(sheet), result.logo, like, *like_logo),
+                None => worker::join_pieces(worker::pieces_of(sheet), &extra.joins_on(result.logo)),
+            },
             false => Vec::new(),
         };
+        if smallest.is_none() {
+            smallest = Some((pieces.clone(), result.logo));
+        }
         if pieces.len() > 1 && saving.apart_single_files {
             let original = original.as_ref().filter(|original| (original.width, original.height) == (sheet.width, sheet.height));
             let mask = output.mask.then_some(&result.mask[..]);
             worker::save_each(&file, &label, saving, output, made, sheet, &pieces, original, mask, None, &mut new)?;
+            each.push((number, new));
             continue;
         }
         let group = (pieces.len() > 1).then(|| Group { sheet, pieces: worker::grouped(sheet, &pieces, [0, 0]) });
@@ -223,8 +237,10 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
             keep: None,
         };
         save_files(&file, &label, saving, output, made, parts, &mut new)?;
+        each.push((number, new));
     }
-    Ok(new)
+    each.sort_by_key(|(number, _)| *number);
+    Ok(each.into_iter().flat_map(|(_, new)| new).collect())
 }
 
 /// The largest of these sizes, if there is more than one.
