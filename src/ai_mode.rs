@@ -57,6 +57,9 @@ enum State {
     Stopped,
 }
 
+/// An outline as it is shown: for which file, outline and copy of the picture, and where.
+type RingShown = ((PathBuf, crate::ring::Ring, usize), egui::TextureHandle, [f32; 4]);
+
 struct Item {
     path: PathBuf,
     /// The original, for a file that was made here.
@@ -285,6 +288,8 @@ pub struct AiMode {
     guide: Guide,
     /// The key screen, also once there is a key.
     guide_open: bool,
+    /// The outline under the picture on the screen, as it was made last.
+    ring_shown: Option<RingShown>,
     /// Files waiting for a yes before they are sent.
     asking: Vec<PathBuf>,
     /// The key or mouse button that shows the original while it is held, from the settings.
@@ -336,6 +341,7 @@ impl AiMode {
             photocraft: ai_key::photocraft_has_one(),
             guide: Guide::default(),
             guide_open: false,
+            ring_shown: None,
             asking: Vec::new(),
             before_key: Settings::default().before,
             before_held: false,
@@ -465,13 +471,13 @@ impl AiMode {
     /// its background. `take_parts` gives it back once it is done.
     pub fn send_part(&mut self, crop: PathBuf, size: Size) -> Result<(), String> {
         if !self.has_key {
-            return Err("Add your Google API key in AI clean-up first".into());
+            return Err("Add your Google API key in Touch-up first".into());
         }
         let waiting = self.items.iter().filter(|item| item.busy()).count() as f64;
         let estimate = gemini::estimate(Task::CleanCutout, size) * self.prefs.rate;
         if self.prefs.today() + waiting * self.prefs.estimate() + estimate > self.prefs.limit + 0.001 {
             let limit = gemini::kroner(self.prefs.limit);
-            return Err(format!("Today's limit of {limit} is reached. Change it in AI clean-up to send more"));
+            return Err(format!("Today's limit of {limit} is reached. Change it in Touch-up to send more"));
         }
         if !self.items.iter().any(|item| item.path == crop) {
             self.items.push(Item::new(crop.clone()));
@@ -488,6 +494,26 @@ impl AiMode {
     }
 
     /// Logos sent from another tab that are finished: what was sent, and the new file.
+    /// How far a logo sent from Single logo has come: what is happening, and how much of it
+    /// is done, from 0 to 1. Google doesn't say how far it is, so that part goes by how long
+    /// it usually takes.
+    pub fn part_progress(&self, crop: &Path) -> Option<(String, f32)> {
+        let item = self.items.iter().find(|item| item.path == crop)?;
+        match &item.state {
+            State::Opening | State::Ready | State::Queued => Some(("Getting it ready to send".into(), 0.03)),
+            State::Sending(since) => {
+                let seconds = since.elapsed().as_secs_f32();
+                let part = 0.05 + 0.85 * (1.0 - (-1.8 * seconds / usual_time(item.size)).exp());
+                Some((format!("Google is cleaning it up… {}", minutes(seconds as u64)), part.min(0.9)))
+            }
+            State::Waiting(_, until) => {
+                let left = until.saturating_duration_since(Instant::now()).as_secs();
+                Some((format!("Google is busy. Trying again in {left} s"), 0.05))
+            }
+            _ => None,
+        }
+    }
+
     pub fn take_parts(&mut self) -> Vec<(PathBuf, Result<PathBuf, String>)> {
         std::mem::take(&mut self.parts_done)
     }
@@ -774,7 +800,8 @@ impl AiMode {
     pub fn alone(&mut self, ui: &mut Ui) -> Option<Wishes> {
         let board = Frame::new().fill(look(ui).board);
         let mut wishes = Wishes::default();
-        if !self.has_key || self.guide_open {
+        // Without a key the rest of Touch-up still works; the AI panel asks for one.
+        if self.guide_open {
             egui::CentralPanel::default().frame(board).show(ui, |ui| self.guide(ui));
             return Some(wishes);
         }
@@ -793,7 +820,7 @@ impl AiMode {
 
     /// For the right of the header, from right to left, and its middle.
     pub fn header(&mut self, right: &mut Ui, whole: &mut Ui, backdrop: &mut Backdrop) {
-        if !self.has_key || self.guide_open {
+        if self.guide_open {
             return;
         }
         let size = self.sheet_size();
@@ -827,7 +854,7 @@ impl AiMode {
             ui.add_space((sheet.height() - 300.0).max(0.0) / 2.0);
             ui.label(bold("Drop your images here", 22.0));
             ui.add_space(2.0);
-            let about = "Logos to remove the background of, upscale, clean up or make ready for vector, with Google's image AI.";
+            let about = "Logos to clean up with Google's image AI, turn into vectors or give an outline.";
             ui.add(Label::new(RichText::new(about).weak()).wrap());
             ui.add_space(18.0);
             wishes.choose = ui.add(primary(ui, "Choose files").min_size(vec2(180.0, 42.0))).clicked();
@@ -986,6 +1013,8 @@ impl AiMode {
                 if ui.button("Close").clicked() {
                     (self.guide_open, self.guide) = (false, Guide::default());
                 }
+            } else if ui.button("Not now").on_hover_text("Vectors and outlines work without a key").clicked() {
+                (self.guide_open, self.guide) = (false, Guide::default());
             }
             let save = ui.add_enabled(!typed.is_empty(), primary(ui, "Save key").min_size(vec2(110.0, 0.0)));
             if save.clicked() {
@@ -1081,13 +1110,21 @@ impl AiMode {
             None => {}
         }
         ui.add_space(6.0);
-        let hint = "Right-click a file to turn it. Drag a new file to a tab at the top, or right-click it, to use it in Add bleed or Image to vector.";
+        let hint = "Right-click a file to turn it. Drag a file to Add bleed at the top, or right-click it, to use it there.";
         ui.add(Label::new(RichText::new(hint).small().weak()).wrap());
         wishes
     }
 
     /// What to do, how large, and what it costs.
     pub fn controls(&mut self, ui: &mut Ui) {
+        if !self.has_key {
+            ui.add(Label::new(RichText::new("Cleaning up with AI needs a key from Google. Vectors and outlines work without one.").weak()).wrap());
+            ui.add_space(8.0);
+            if ui.add(primary(ui, "Set up the Google key").min_size(vec2(ui.available_width(), 34.0))).clicked() {
+                (self.guide_open, self.guide) = (true, Guide::default());
+            }
+            return;
+        }
         let busy = self.busy();
         let before = self.prefs.clone();
         let rate = self.prefs.rate;
@@ -1288,6 +1325,7 @@ impl AiMode {
             picture.draw(painter, spot.centre, spot.middle / times, spot.zoom * times);
         };
         if let Some(i) = shown_item {
+            self.draw_ring(ui, &selected, i, sheet, spot, &painter);
             draw(&mut self.items[i], &painter);
             canvas.show_cursor(CursorIcon::Grab);
         }
@@ -1295,6 +1333,30 @@ impl AiMode {
         if self.items.iter().any(|item| matches!(item.state, State::Sending(_) | State::Waiting(..))) {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }
+    }
+
+    /// The outline the file on the screen has, under its picture.
+    fn draw_ring(&mut self, ui: &Ui, file: &Path, shown: usize, sheet: egui::Vec2, spot: crate::parts::Spot, painter: &egui::Painter) {
+        let Some(ring) = crate::ring::of(file) else { return };
+        let item = &self.items[shown];
+        let Some(picture) = &item.picture else { return };
+        let photo = picture.preview();
+        let (wide, pixels) = photo.smaller(1_500_000);
+        let key = (item.path.clone(), ring, wide);
+        if self.ring_shown.as_ref().is_none_or(|(was, ..)| *was != key) {
+            // At most as many pixels as on the screen is plenty.
+            let times = sheet.x / wide as f32;
+            self.ring_shown = crate::ring::alone(wide, pixels, &ring, times).map(|(image, place)| {
+                let texture = ui.ctx().load_texture("outline", image, egui::TextureOptions::LINEAR);
+                (key, texture, place)
+            });
+        }
+        let Some((_, texture, [left, top, right, bottom])) = &self.ring_shown else { return };
+        let (scale, times) = (ui.ctx().pixels_per_point(), sheet.x / wide as f32);
+        let corner = |x: f32, y: f32| spot.in_window(vec2(x, y) * times, scale);
+        let place = Rect::from_min_max(corner(*left, *top), corner(*right, *bottom));
+        let whole = Rect::from_min_max(Pos2::ZERO, egui::pos2(1.0, 1.0));
+        painter.image(texture.id(), place, whole, egui::Color32::WHITE);
     }
 
     /// Turn left, Turn right and Flip, in the lower right corner of the picture, for photos
@@ -1461,10 +1523,11 @@ fn file_menu(ui: &mut Ui, item: &Item, busy: bool) -> Option<Menu> {
     }
     ui.separator();
     // Add bleed sorts files by their alignment marks itself.
-    for (mode, name) in Mode::ALL.into_iter().filter(|(mode, _)| !matches!(mode, Mode::Ai | Mode::Single)) {
+    for (mode, name) in Mode::ALL.into_iter().filter(|(mode, _)| *mode == Mode::Bleed) {
         if ui.add_enabled(usable, Button::new(format!("Use in {name}"))).clicked() {
             // The other modes take the picture a vector was traced from, and trace it themselves.
             let file = if is_svg(&item.path) { item.path.with_extension("png") } else { item.path.clone() };
+            crate::ring::pass_on(&item.path, &file);
             picked = Some(Menu::Move(file, mode));
         }
     }

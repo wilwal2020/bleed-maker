@@ -30,6 +30,86 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.17.0",
+        hero: "Wolverine",
+        date: "21 December 2026",
+        changes: &[
+            change(
+                "Touch-up: AI clean-up and vectors in one place",
+                "Image to vector and AI clean-up are now one tab, Touch-up, with one list of files. AI clean-up is in \
+                 the sidebar at the right edge, and left of it is a sidebar for the outline and the vector: Make \
+                 vector traces the image on the screen, and then shows its colours, details and how it is saved. Picture and Vector switch \
+                 between the two. Without a Google key, the vector and the outline still work.",
+            ),
+            change(
+                "An outline around a logo",
+                "In Touch-up, tick Outline to give the file on the screen an outline, white unless you pick another \
+                 colour. Its width is a share of the logo's shorter side, 2 % to start with, so it grows with each \
+                 size in Add bleed: thin at 10 cm and thicker at 30 cm. It can be given in millimetres instead, to \
+                 be as wide at every size. In Add bleed the size includes the outline, and the bleed and mask path go \
+                 around it.",
+            ),
+            change(
+                "Sizes from the mail beside Separate image",
+                "When a mail has one file with two logos and two sizes, the sizes show beside Separate image. Pick \
+                 one, select a logo and separate it, and that logo gets that size, measured without empty space \
+                 around it. The next time, the size that isn't used yet is picked by itself.",
+            ),
+            change(
+                "Each logo in a group of its own, the same at every size",
+                "The logos of a file used to be grouped differently at 10 cm than at 30 cm, such as a ring with a dot \
+                 in it. Every size now falls apart into the same files.",
+            ),
+            change(
+                "The mask path of one small size",
+                "With only one size, such as 10 cm, the mask path is now made at the size the logo has in its file, \
+                 when that is larger, and made smaller from there. So it follows the artwork as closely as when a \
+                 larger size is chosen too.",
+            ),
+            change(
+                "EPS files with text open",
+                "Illustrator EPS files with live text used to stop with an error (\"dict\"). The fonts that come inside \
+                 the file are now read, and the text is drawn as sharp shapes. If a font can't be read, that text is \
+                 taken from the small preview picture inside the file, so it still looks as it should, only less \
+                 sharp. Spot colours and dashed lines in EPS files are read too.",
+            ),
+            change(
+                "Give a file another name",
+                "Double-click a file in the list and type the name its saved files should get. The box grows past \
+                 the list when the name is long, so all of it shows. Enter keeps it, Escape doesn't, and an empty \
+                 name goes back to the file's own. The file itself keeps its name.",
+            ),
+            change(
+                "Sharper vectors from AI clean-up",
+                "A vector from AI clean-up, or any SVG, is now opened with three times as many pixels at the same \
+                 size on paper. A 10 cm logo stays 10 cm, but larger sizes made of it, such as 30 cm, stay sharp.",
+            ),
+            change(
+                "A bar while AI cleans up a logo",
+                "In Single logo, a bar under Clean up with AI shows what is happening: getting it ready, Google \
+                 cleaning it up, and putting it back. Google doesn't say how far it is, so that part goes by how long \
+                 it usually takes.",
+            ),
+            change(
+                "Save presets",
+                "Under Save for files without marks, + New preset keeps the settings for saving that are chosen now, \
+                 under a name you type. Clicking a preset saves only the file on the screen that way, whatever is \
+                 chosen then. Right-click one to rename it, give it the settings chosen now, or delete it. There can \
+                 be as many as you like.",
+            ),
+            change(
+                "Keep vector artwork as vector in Single logo",
+                "Single logo has the tick too now, remembered on its own. A PDF of shapes stays sharp at every size, \
+                 with the bleed below it.",
+            ),
+            plain("Arrows beside the size in Single logo make it 0.1 cm larger or smaller"),
+            plain("The Lasso button in Bad bleed is a lasso picture instead of the word"),
+            plain("Each list in Add bleed has a Clear of its own, beside its name, as well as Clear files for both"),
+            plain("A greyed-out file in the other list shows as it is while the pointer is on it"),
+            plain("Why a file can't be opened gets the whole width of the list, below its picture"),
+        ],
+    },
+    Release {
         version: "1.16.1",
         hero: "Black Widow",
         date: "20 December 2026",

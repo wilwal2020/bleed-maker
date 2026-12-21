@@ -133,7 +133,13 @@ pub struct Vector<'a> {
     pub clip: &'a [[usize; 4]],
     /// The part of the sheet that is saved, in pixels.
     pub area: [usize; 4],
+    /// Where the page goes on the sheet: pixels of the sheet for a point of the page, and
+    /// where the top left corner of the page is, in pixels.
+    pub place: [f64; 3],
 }
+
+/// The page at its own size, its corner on that of the sheet.
+pub const OWN_PLACE: [f64; 3] = [DPI / 72.0, 0.0, 0.0];
 
 impl Vector<'_> {
     /// The shapes of a traced mask that are outside the logos, such as registration marks,
@@ -157,9 +163,12 @@ impl Vector<'_> {
             })
             .collect();
         let clip = if clip.is_empty() { String::new() } else { format!("{clip}W n\n") };
-        // The top of the page is the top of the sheet.
-        let (dx, dy) = (-points(left), high + points(top) - self.kept.high);
-        format!("q\n{clip}1 0 0 1 {dx:.6} {dy:.6} cm\n/{name} Do\nQ\n")
+        // The top of the page is where `place` says, on the sheet.
+        let [per_point, x, y] = self.place;
+        let times = per_point * 72.0 / DPI;
+        let to_points = |pixels: f64| pixels * 72.0 / DPI;
+        let (dx, dy) = (to_points(x) - points(left), high + points(top) - to_points(y) - self.kept.high * times);
+        format!("q\n{clip}{times:.8} 0 0 {times:.8} {dx:.6} {dy:.6} cm\n/{name} Do\nQ\n")
     }
 }
 

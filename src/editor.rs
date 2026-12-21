@@ -92,7 +92,8 @@ enum News {
     /// What the page of a PDF is made of, and its size in pixels, with these left out.
     Parts(PathBuf, LeftOut, Arc<Parts>, [usize; 2]),
     Found(Option<usize>),
-    Separated(Result<PathBuf, String>),
+    /// A file made of a selection, and the size from the mail that it is to have.
+    Separated(Result<PathBuf, String>, Option<usize>),
 }
 
 /// The parts of a PDF that are left out, and those that leave holes.
@@ -320,6 +321,14 @@ pub struct Editor {
     separating: usize,
     /// Files that were made of selections.
     pub made: Vec<PathBuf>,
+    /// Those of them that are to have one of `sizes`.
+    pub sized: Vec<(PathBuf, usize)>,
+    /// Sizes a mail asked for, for logos that are all in the file on the screen, and
+    /// whether a separated image has each already. One can be chosen for the next image.
+    pub sizes: Vec<(String, bool)>,
+    /// The size chosen for the next separated image, and the sizes it was chosen from.
+    size_chosen: Option<usize>,
+    sizes_were: Vec<(String, bool)>,
     pub message: Option<String>,
 }
 
@@ -357,6 +366,10 @@ impl Editor {
             separate: false,
             separating: 0,
             made: Vec::new(),
+            sized: Vec::new(),
+            sizes: Vec::new(),
+            size_chosen: None,
+            sizes_were: Vec::new(),
             message: None,
         }
     }
@@ -427,10 +440,11 @@ impl Editor {
             let outlines = self.selected();
             self.let_go();
             self.separating += outlines.len();
+            let sizes = self.sizes_for(outlines.len());
             let (tell, ctx) = (self.tell.clone(), self.ctx.clone());
             thread::spawn(move || {
-                for outline in outlines {
-                    let _ = tell.send(News::Separated(unless_it_breaks(|| pieces::separate(&file, &outline))));
+                for (outline, size) in outlines.into_iter().zip(sizes) {
+                    let _ = tell.send(News::Separated(unless_it_breaks(|| pieces::separate(&file, &outline)), size));
                     ctx.request_repaint();
                 }
             });
@@ -472,11 +486,18 @@ impl Editor {
                         self.draft.cut.within.remove(at);
                     }
                 }
-                News::Separated(made) => {
+                News::Separated(made, size) => {
                     self.separating -= 1;
                     match made {
                         Ok(file) => {
-                            self.message = Some(format!("Added {} to the list", file_name(&file)));
+                            let size = size.and_then(|at| Some((at, self.sizes.get(at)?.0.clone())));
+                            self.message = Some(match &size {
+                                Some((_, name)) => format!("Added {} to the list, at {name}", file_name(&file)),
+                                None => format!("Added {} to the list", file_name(&file)),
+                            });
+                            if let Some((at, _)) = size {
+                                self.sized.push((file.clone(), at));
+                            }
                             self.made.push(file);
                         }
                         Err(why) => self.message = Some(why),
@@ -484,6 +505,56 @@ impl Editor {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// The sizes from the mail for this many separated images: the one chosen for the
+    /// first, then those not used yet.
+    fn sizes_for(&self, count: usize) -> Vec<Option<usize>> {
+        let Some(first) = self.size_chosen.filter(|at| *at < self.sizes.len()) else { return vec![None; count] };
+        let unused = (0..self.sizes.len()).filter(|&at| at != first && !self.sizes[at].1);
+        let mut all: Vec<Option<usize>> = std::iter::once(first).chain(unused).map(Some).collect();
+        all.resize(count, Some(first));
+        all.truncate(count);
+        all
+    }
+
+    /// Keeps the size chosen for the next image right: when the sizes change, the first one
+    /// that no image has yet is chosen.
+    fn follow_sizes(&mut self) {
+        if self.sizes != self.sizes_were {
+            self.size_chosen = self.sizes.iter().position(|(_, used)| !used).or((!self.sizes.is_empty()).then_some(0));
+            self.sizes_were = self.sizes.clone();
+        }
+    }
+
+    /// The sizes from the mail, to choose the one the next separated image gets.
+    fn size_choices(&mut self, ui: &mut Ui, height: f32) {
+        self.follow_sizes();
+        let mut clicked = None;
+        for (at, (name, used)) in self.sizes.iter().enumerate() {
+            let chosen = self.size_chosen == Some(at);
+            let text = if *used && !chosen { RichText::new(name).weak() } else { RichText::new(name) };
+            let about = match used {
+                true => "An image from this file has this size from the mail already. Separate image gives the next one this size too, measured without the empty space around it",
+                false => "Separate image gives the next image this size from the mail, measured without the empty space around it. Click again for none",
+            };
+            let response = ui
+                .scope(|ui| {
+                    if chosen {
+                        let accent = Stroke::new(1.0, look(ui).accent);
+                        let widgets = &mut ui.visuals_mut().widgets;
+                        (widgets.inactive.bg_stroke, widgets.hovered.bg_stroke) = (accent, accent);
+                    }
+                    ui.add(Button::selectable(chosen, text).frame_when_inactive(true).min_size(vec2(0.0, height)))
+                })
+                .inner;
+            if response.on_hover_text(about).clicked() {
+                clicked = Some(at);
+            }
+        }
+        if let Some(at) = clicked {
+            self.size_chosen = if self.size_chosen == Some(at) { None } else { Some(at) };
         }
     }
 
@@ -788,6 +859,11 @@ impl Editor {
                     let name = if count > 1 && self.closed { format!("Separate all {count}") } else { "Separate image".into() };
                     if wide_button(ui, on, &name) {
                         self.separate = true;
+                    }
+                    if !self.sizes.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Size from the mail").small().weak());
+                        ui.horizontal_wrapped(|ui| self.size_choices(ui, 28.0));
                     }
                     ui.add_space(4.0);
                     ui.columns(2, |halves| {
@@ -1261,6 +1337,11 @@ impl Editor {
                 let about = if count > 1 { "Each becomes its own file" } else { "Makes a file of what is selected. Hold Shift to select more" };
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let separate = ui.add_enabled(free, primary(ui, &text).min_size(vec2(110.0, 34.0))).on_hover_text(about).clicked();
+                // The sizes from the mail, beside it, for the image it makes.
+                if !self.sizes.is_empty() {
+                    self.size_choices(ui, 34.0);
+                    ui.add_space(6.0);
+                }
                 let mut erase = None;
                 for (text, outside) in [("Delete outside", true), ("Delete inside", false)] {
                     let button = ui.add_enabled(!(outside && count > 1), Button::new(text).min_size(vec2(0.0, 34.0)));
@@ -1506,6 +1587,16 @@ fn tool_button(ui: &mut Ui, kind: Kind, on: bool, why: Option<&str>) -> Response
     })
 }
 
+/// A button with the lasso's picture, framed in the accent colour while it is on.
+pub fn lasso_button(ui: &mut Ui, on: bool) -> Response {
+    let response = crate::look::choice_sized(ui, "", on, vec2(34.0, 26.0));
+    let look = look(ui);
+    let ink = if on { look.accent } else if response.hovered() { look.ink } else { look.soft };
+    icon(ui, Kind::Lasso, response.rect.center() + vec2(0.0, -1.0), ink);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, "Lasso"));
+    response
+}
+
 fn icon(ui: &Ui, kind: Kind, middle: Pos2, ink: Color32) {
     let line = Stroke::new(1.5, ink);
     let at = |x: f32, y: f32| middle + vec2(x, y);
@@ -1553,6 +1644,30 @@ fn icon(ui: &Ui, kind: Kind, middle: Pos2, ink: Color32) {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn each_image_gets_the_next_size_from_the_mail() {
+        let mut editor = Editor::new(&egui::Context::default());
+        let sizes = |used: [bool; 3]| ["10 cm wide", "20 cm wide", "5 cm tall"].into_iter().zip(used).map(|(name, used)| (name.to_owned(), used)).collect::<Vec<_>>();
+        editor.sizes = sizes([false; 3]);
+        editor.follow_sizes();
+        assert_eq!(editor.sizes_for(1), [Some(0)]);
+        // Once the first is used, the next one that isn't is chosen.
+        editor.sizes = sizes([true, false, false]);
+        editor.follow_sizes();
+        assert_eq!(editor.sizes_for(1), [Some(1)]);
+        // More at once get the ones left, and then the chosen one again.
+        assert_eq!(editor.sizes_for(3), [Some(1), Some(2), Some(1)]);
+        // All used: the first, and none when it is clicked away.
+        editor.sizes = sizes([true; 3]);
+        editor.follow_sizes();
+        assert_eq!(editor.sizes_for(1), [Some(0)]);
+        editor.size_chosen = None;
+        assert_eq!(editor.sizes_for(2), [None, None]);
+        editor.sizes.clear();
+        editor.follow_sizes();
+        assert_eq!(editor.sizes_for(1), [None]);
+    }
 
     #[test]
     fn several_selections_are_worked_on_together() {

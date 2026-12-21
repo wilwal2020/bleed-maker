@@ -192,11 +192,20 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
     let mut order: Vec<(usize, (Size, Fix, Option<Made>))> = sizes.into_iter().enumerate().collect();
     order.sort_by(|(_, a), (_, b)| wide(&a.0).total_cmp(&wide(&b.0)));
     let mut smallest: Option<(Vec<worker::Piece>, [usize; 4])> = None;
+    // Vector artwork that stays vector at every size, with the bleed below it.
+    let kept = match saving.keep_vector_single && output.bleed {
+        true => crate::keep::artwork(&file).map(|art| {
+            // The path of the shapes doesn't go around an outline.
+            let mask = (output.mask && crate::ring::of(&file).is_none()).then(|| crate::keep::mask(&file)).flatten().map(Arc::new);
+            (Arc::new(art), mask)
+        }),
+        false => None,
+    };
     // The files of each size, in the order the sizes were given.
     let mut each: Vec<(usize, Vec<PathBuf>)> = Vec::new();
     for (number, (size, fix, ready)) in order {
         let mut new = Vec::new();
-        let choices = Choices { size, fix, trim: output.trim, like: largest, extra: extra.key() };
+        let choices = Choices { size, fix, trim: output.trim, like: largest, extra: extra.key(), ring: crate::ring::of(&file) };
         let result = ready.filter(|ready| ready.choices == choices).map_or_else(|| make(&source, &choices, &extra), Ok)?;
         let original = match output.original {
             true => {
@@ -220,10 +229,20 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
         if smallest.is_none() {
             smallest = Some((pieces.clone(), result.logo));
         }
+        let keep = kept.as_ref().map(|(art, mask)| worker::Keep {
+            art: Some(art.clone()),
+            mask: mask.clone(),
+            pieces: match pieces.is_empty() {
+                true => worker::pieces_of(sheet),
+                false => pieces.iter().flat_map(|piece| piece.parts.clone()).collect(),
+            },
+            area: [0, 0, sheet.width, sheet.height],
+            place: result.page,
+        });
         if pieces.len() > 1 && saving.apart_single_files {
             let original = original.as_ref().filter(|original| (original.width, original.height) == (sheet.width, sheet.height));
             let mask = output.mask.then_some(&result.mask[..]);
-            worker::save_each(&file, &label, saving, output, made, sheet, &pieces, original, mask, None, &mut new)?;
+            worker::save_each(&file, &label, saving, output, made, sheet, &pieces, original, mask, keep.as_ref(), &mut new)?;
             each.push((number, new));
             continue;
         }
@@ -234,7 +253,7 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
             art: output.bleed.then_some(art),
             mask: output.mask.then_some((Cow::Borrowed(&result.mask[..]), (sheet.width, sheet.height))),
             line_up: LineUp::NOTHING,
-            keep: None,
+            keep,
         };
         save_files(&file, &label, saving, output, made, parts, &mut new)?;
         each.push((number, new));
@@ -243,14 +262,17 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
     Ok(each.into_iter().flat_map(|(_, new)| new).collect())
 }
 
-/// The largest of these sizes, if there is more than one.
+/// The size every size is made like: the largest of them, or the size of the logo in its
+/// file when that is larger. Nothing when that is the only size itself.
 pub fn largest_of(source: &Source, sizes: impl Iterator<Item = Size>) -> Option<Size> {
     let all: Vec<Size> = sizes.collect();
     let area = |size: &Size| {
         let [wide, high] = source.both_sides(*size);
         wide * high
     };
-    (all.len() > 1).then(|| all.iter().copied().max_by(|a, b| area(a).total_cmp(&area(b)))).flatten()
+    let largest = all.iter().copied().max_by(|a, b| area(a).total_cmp(&area(b)))?;
+    let base = source.base_size(largest);
+    (all.len() > 1 || base != largest).then_some(base)
 }
 
 #[cfg(test)]
@@ -322,6 +344,99 @@ mod tests {
 
         // Saving again replaces them.
         assert_eq!(try_save(Output { together: true, ..all }, &mut saving), names);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn every_size_falls_apart_into_the_same_files() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-single-apart-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // Blocks with gaps of 2, 6, 14 and 40 pixels, and a ring with a dot in it.
+        let picture = image::RgbaImage::from_fn(1400, 300, |x, y| {
+            let blocks = [(40, 200), (202, 300), (306, 420), (434, 600), (640, 800)];
+            let block = blocks.iter().any(|&(l, r)| (l..r).contains(&x)) && (60..240).contains(&y);
+            let (dx, dy) = (x as f32 - 1100.0, y as f32 - 150.0);
+            let round = (dx * dx + dy * dy).sqrt();
+            let ring = (90.0..120.0).contains(&round) || round < 20.0;
+            image::Rgba(if block || ring { [20, 20, 200, 255] } else { [0; 4] })
+        });
+        let file = folder.join("Rad.png");
+        picture.save(&file).unwrap();
+        let mut made = worker::Made::new();
+        let mut counts = Vec::new();
+        for cm in [3.0, 10.0, 30.0] {
+            let saving = Saving {
+                folder: Some(folder.join(format!("out {cm}"))),
+                single: Output { bleed: true, mask: false, original: false, trim: true, ..Output::BOTH },
+                apart_single: true,
+                apart_single_files: true,
+                ..Saving::default()
+            };
+            let sizes = vec![(Size { tall: false, cm: 3.0, bleed: 1.0 }, Fix::nothing(0), None), (Size { tall: false, cm, bleed: 1.0 }, Fix::nothing(0), None)];
+            let todo = ToSave { file: file.clone(), source: None, sizes, new: NewLogos::default(), extra: Arc::new(Extra::default()) };
+            let files = save(todo, &saving, &mut made).unwrap();
+            let of = |name: &str| files.iter().filter(|to| crate::parts::file_name(to).contains(name)).count();
+            counts.push((of(" 3 cm "), of(&format!(" {} cm ", crate::single::short(cm)))));
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+        for (small, large) in &counts {
+            assert_eq!(small, large, "{counts:?}");
+        }
+    }
+
+    #[test]
+    fn one_small_size_is_made_like_the_size_in_the_file() {
+        let mut picture = crate::sheet::Sheet::new(900, 700);
+        for y in 100..300 {
+            for x in 60..460 {
+                picture.pixels[y * 900 + x] = [0, 250, 250, 0, 255];
+            }
+        }
+        let source = Source::for_tests(picture);
+        // 400 pixels across at 300 per inch is 3.4 cm.
+        let own = 400.0 / 300.0 * 2.54;
+        let size = |cm: f32| Size { tall: false, cm, bleed: 1.0 };
+        let base = largest_of(&source, [size(1.0)].into_iter()).unwrap();
+        assert!((base.cm - own).abs() < 0.05 && !base.tall && base.bleed == 1.0, "{base:?}");
+        // Larger than that, the largest is what the others are made like, and alone it is itself.
+        assert_eq!(largest_of(&source, [size(1.0), size(5.0)].into_iter()), Some(size(5.0)));
+        assert_eq!(largest_of(&source, [size(5.0)].into_iter()), None);
+        assert_eq!(largest_of(&source, std::iter::empty()), None);
+    }
+
+    #[test]
+    fn vector_artwork_stays_vector_at_every_size() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-single-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("shapes.pdf");
+        crate::keep::tests::shapes_pdf(&file, false);
+        let mut made = worker::Made::new();
+        let mut save_as = |keep: bool, trim: bool, cm: f32| {
+            let saving = Saving {
+                folder: Some(folder.join(format!("out {keep} {trim} {cm}"))),
+                single: Output { bleed: true, mask: false, original: false, trim, ..Output::BOTH },
+                keep_vector_single: keep,
+                ..Saving::default()
+            };
+            let todo = ToSave {
+                file: file.clone(),
+                source: None,
+                sizes: vec![(Size { tall: false, cm, bleed: 1.0 }, Fix::nothing(0), None)],
+                new: NewLogos::default(),
+                extra: Arc::new(Extra::default()),
+            };
+            save(todo, &saving, &mut made).unwrap().remove(0)
+        };
+        for (trim, cm) in [(true, 4.0), (false, 9.0), (true, 1.5)] {
+            let (vector, picture) = (save_as(true, trim, cm), save_as(false, trim, cm));
+            let text = String::from_utf8_lossy(&std::fs::read(&vector).unwrap()).into_owned();
+            assert!(text.contains("/Form"), "kept as a form");
+            // The shapes lie right on top of the picture of them.
+            let (a, b) = (read_sheet(&vector, false).unwrap(), read_sheet(&picture, false).unwrap());
+            assert_eq!((a.width, a.height), (b.width, b.height));
+            let off = a.pixels.iter().zip(&b.pixels).filter(|(x, y)| x.iter().zip(y.iter()).any(|(p, q)| p.abs_diff(*q) > 60)).count();
+            assert!(off * 200 < a.pixels.len(), "{off} of {} pixels differ at {cm} cm", a.pixels.len());
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

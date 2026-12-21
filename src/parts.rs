@@ -204,11 +204,30 @@ pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, r
     }
     let (mut picked, mut clicked) = (None, None);
     let mut places = Vec::new();
+    // In the list that is greyed out, the file under the pointer shows as it is.
+    let lit_id = egui::Id::unique(("file under the pointer", options.mode as u8));
+    let lit: Option<PathBuf> = ui.data(|d| d.get_temp(lit_id));
+    let mut now_lit = None;
     let area = ScrollArea::vertical().max_height(options.height).auto_shrink([false, false]).show(ui, |ui| {
+        let asleep = ui.opacity() < 1.0;
         for (at, row) in rows.iter().enumerate() {
             let is_marked = marked.iter().any(|path| path == row.path);
-            let response = draw_row(ui, row, is_marked, options.backdrop);
+            let (response, name_place) = ui
+                .scope(|ui| {
+                    if asleep && lit.as_deref() == Some(row.path) {
+                        ui.set_opacity(1.0);
+                    }
+                    draw_row(ui, row, is_marked, options.backdrop)
+                })
+                .inner;
+            if asleep && response.hovered() {
+                now_lit = Some(row.path.to_owned());
+            }
             places.push(response.rect);
+            if response.double_clicked() && !options.saving {
+                start_renaming(ui, row.path);
+            }
+            rename(ui, row.path, name_place);
             if response.drag_started() && !options.saving {
                 let files = if is_marked { marked.clone() } else { vec![row.path.to_owned()] };
                 let dragged = Dragged { files, from: options.mode };
@@ -235,6 +254,10 @@ pub fn list<'a>(ui: &mut Ui, options: &ListOptions, marked: &mut Vec<PathBuf>, r
             });
         }
     });
+    if now_lit != lit {
+        ui.data_mut(|d| d.insert_temp(lit_id, now_lit));
+        ui.ctx().request_repaint();
+    }
     if let Some(moved) = dragged(ui.ctx()).filter(|dragged| dragged.from == options.mode) {
         picked = drag_files(ui, &rows, &places, area.inner_rect, moved).or(picked);
     }
@@ -327,6 +350,8 @@ fn drag_files(ui: &Ui, rows: &[Row], places: &[Rect], list: Rect, moved: Dragged
 pub fn move_to(from: Mode) -> Vec<(Mode, &'static str)> {
     let names = Mode::ALL.into_iter().filter(|(mode, _)| *mode != from);
     let names = names.filter(|(mode, _)| *mode != Mode::Single || from == Mode::Bleed);
+    // Vectors are made in Touch-up, from the same list.
+    let names = names.filter(|(mode, _)| *mode != Mode::Vector && !(from == Mode::Vector && *mode == Mode::Ai));
     let names = names.map(|(mode, name)| match (from, mode) {
         (Mode::Bleed, Mode::Single) => (mode, "the list without marks"),
         (Mode::Single, Mode::Bleed) => (mode, "the list with marks"),
@@ -337,8 +362,17 @@ pub fn move_to(from: Mode) -> Vec<(Mode, &'static str)> {
 
 /// The list of files with alignment marks beside the one of files without, each with its
 /// own scrolling. `side` draws one, given its height and whether it is the left one. The
-/// other one than `left_on` says is greyed out, as Save doesn't save its files.
-pub fn two_lists<A>(ui: &mut Ui, height: f32, counts: [usize; 2], left_on: bool, mut side: impl FnMut(&mut Ui, f32, bool) -> A) -> (A, A) {
+/// other one than `left_on` says is greyed out, as Save doesn't save its files. Each has a
+/// button to empty only that list: `cleared` tells which was.
+pub fn two_lists<A>(
+    ui: &mut Ui,
+    height: f32,
+    counts: [usize; 2],
+    left_on: bool,
+    busy: bool,
+    cleared: &mut [bool; 2],
+    mut side: impl FnMut(&mut Ui, f32, bool) -> A,
+) -> (A, A) {
     let (wide, gap) = (ui.available_width(), 10.0);
     let half = ((wide - gap) / 2.0).floor();
     let room = (height - HEAD - GAP).max(40.0);
@@ -351,7 +385,7 @@ pub fn two_lists<A>(ui: &mut Ui, height: f32, counts: [usize; 2], left_on: bool,
                     if !left_on {
                         ui.multiply_opacity(ASLEEP);
                     }
-                    heading_of(ui, half, "With marks", counts[0]);
+                    cleared[0] = heading_of(ui, half, "With marks", counts[0], busy);
                     side(ui, room, true)
                 })
                 .inner
@@ -364,7 +398,7 @@ pub fn two_lists<A>(ui: &mut Ui, height: f32, counts: [usize; 2], left_on: bool,
                     if left_on {
                         ui.multiply_opacity(ASLEEP);
                     }
-                    heading_of(ui, half, "Without marks", counts[1]);
+                    cleared[1] = heading_of(ui, half, "Without marks", counts[1], busy);
                     side(ui, room, false)
                 })
                 .inner
@@ -381,11 +415,48 @@ pub fn two_lists<A>(ui: &mut Ui, height: f32, counts: [usize; 2], left_on: bool,
 /// How much of the list that isn't used shows.
 const ASLEEP: f32 = 0.4;
 
-fn heading_of(ui: &mut Ui, wide: f32, name: &str, count: usize) {
+/// The name and size of one of the two lists, and a button to empty only that one, which
+/// asks first. Gives true when it should be emptied.
+fn heading_of(ui: &mut Ui, wide: f32, name: &str, count: usize, busy: bool) -> bool {
+    let asking_id = egui::Id::unique(("clearing one list", name));
+    let mut asking = ui.data(|d| d.get_temp::<bool>(asking_id)).unwrap_or(false) && count > 0 && !busy;
+    let mut clear = false;
     ui.allocate_ui_with_layout(vec2(wide, HEAD), Layout::left_to_right(Align::Center), |ui| {
-        ui.label(RichText::new(name).size(12.0).weak());
-        ui.label(RichText::new(count.to_string()).size(12.0).color(look(ui).soft));
+        let small = |text: &str| RichText::new(text).size(12.0);
+        // A small button without a frame, as the one above the lists.
+        let button = |ui: &mut Ui, text: &str| {
+            ui.visuals_mut().widgets.inactive.fg_stroke.color = look(ui).soft;
+            ui.add(Button::new(small(text)).frame(false).min_size(vec2(0.0, HEAD)))
+        };
+        if asking {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(small(&format!("Clear {count}?")).weak());
+            if button(ui, "No").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                asking = false;
+            }
+            if ui.add(Button::new(small("Yes")).min_size(vec2(0.0, HEAD))).clicked() {
+                (clear, asking) = (true, false);
+            }
+            return;
+        }
+        ui.label(small(name).weak());
+        ui.label(small(&count.to_string()).color(look(ui).soft));
+        if count == 0 {
+            return;
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // Only a cross where the word doesn't fit.
+            let font = egui::FontId::proportional(12.0);
+            let room = ui.available_width();
+            let word = ui.painter().layout_no_wrap("Clear".into(), font, Color32::WHITE).size().x + 4.0;
+            let text = if word <= room { "Clear" } else { "×" };
+            let about = format!("Empties only the list {}. Nothing is deleted from your computer", name.to_lowercase());
+            let pressed = ui.add_enabled_ui(!busy, |ui| button(ui, text)).inner.on_hover_text(about);
+            asking = pressed.clicked();
+        });
     });
+    ui.data_mut(|d| d.insert_temp(asking_id, asking));
+    clear
 }
 
 /// What can be done with files in the list.
@@ -451,44 +522,68 @@ pub fn put_after<T>(items: &mut Vec<T>, files: &[PathBuf], source: &Path, path: 
 const THUMB: Vec2 = vec2(48.0, 40.0);
 const TEXT: f32 = 62.0;
 
-fn draw_row(ui: &mut Ui, item: &Row, marked: bool, backdrop: Backdrop) -> Response {
+fn draw_row(ui: &mut Ui, item: &Row, marked: bool, backdrop: Backdrop) -> (Response, Rect) {
     let fill = if item.chosen || marked { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
-    // Room for a small picture on the left.
-    let margin = Margin { left: TEXT as i8, right: 8, top: 8, bottom: 9 };
+    let margin = Margin { left: 8, right: 8, top: 8, bottom: 9 };
     let frame = Frame::new().fill(fill).corner_radius(2).inner_margin(margin);
+    // Why a file can't be used, which gets the whole width below the picture, as it is long.
+    let problem = match item.status {
+        Status::Unreadable(why) => Some(("Can't be opened", why)),
+        Status::NotSaved(why) => Some(("Not saved", why)),
+        _ => None,
+    };
     let row = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
-        ui.spacing_mut().item_spacing.y = 1.0;
-        ui.add(Label::new(file_name(item.path)).truncate().selectable(false));
-        ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
-        // Leave room for the check mark.
-        let room = vec2(ui.available_width() - 20.0, 0.0);
-        let text = ui.allocate_ui(room, |ui| {
-            match item.status {
-                Status::Waiting | Status::Saving => {
-                    let text = match item.progress {
-                        Some(progress) => progress.step,
-                        None if !item.ready => "Waiting to open",
-                        None => "Ready to save",
-                    };
-                    ui.label(RichText::new(text).weak());
-                }
-                Status::Saved(made) => {
-                    let names: Vec<String> = made.iter().map(|to| file_name(to)).collect();
-                    let text = match names.len() {
-                        ..=3 => format!("Saved as {}", names.join(" and ")),
-                        many => format!("Saved as {many} files"),
-                    };
-                    let text = RichText::new(text);
-                    ui.add(Label::new(text.color(good_colour(ui))).wrap());
-                }
-                Status::Unreadable(why) | Status::NotSaved(why) => {
-                    ui.colored_label(warning_colour(ui), why);
-                }
+        let top = ui.cursor().top();
+        let mut name_place = Rect::NOTHING;
+        let middle = ui
+            .horizontal_top(|ui| {
+                // Room for a small picture on the left.
+                ui.add_space(TEXT - 8.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.0;
+                    name_place = ui.add(Label::new(shown_name(item.path)).truncate().selectable(false)).rect;
+                    ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
+                    // Leave room for the check mark.
+                    let room = vec2(ui.available_width() - 20.0, 0.0);
+                    let text = ui.allocate_ui(room, |ui| match item.status {
+                        Status::Waiting | Status::Saving => {
+                            let text = match item.progress {
+                                Some(progress) => progress.step,
+                                None if !item.ready => "Waiting to open",
+                                None => "Ready to save",
+                            };
+                            ui.label(RichText::new(text).weak());
+                        }
+                        Status::Saved(made) => {
+                            let names: Vec<String> = made.iter().map(|to| file_name(to)).collect();
+                            let text = match names.len() {
+                                ..=3 => format!("Saved as {}", names.join(" and ")),
+                                many => format!("Saved as {many} files"),
+                            };
+                            let text = RichText::new(text);
+                            ui.add(Label::new(text.color(good_colour(ui))).wrap());
+                        }
+                        Status::Unreadable(_) | Status::NotSaved(_) => {
+                            ui.colored_label(warning_colour(ui), problem.map_or("", |(short, _)| short));
+                        }
+                    });
+                    text.response.rect.center().y
+                })
+                .inner
+            })
+            .inner;
+        if let Some((_, why)) = problem {
+            let below_picture = top + THUMB.y + 2.0;
+            if ui.cursor().top() < below_picture {
+                ui.add_space(below_picture - ui.cursor().top());
             }
-        });
-        text.response.rect.center().y
+            ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
+            ui.add(Label::new(RichText::new(why).color(warning_colour(ui))).wrap());
+        }
+        (middle, name_place)
     });
+    let (text_middle, name_place) = row.inner;
     let place = row.response.rect;
     let middle = place.left_top() + vec2(6.0 + THUMB.x / 2.0, 26.0);
     draw_thumb(ui, Rect::from_center_size(middle, THUMB), item, backdrop);
@@ -500,11 +595,85 @@ fn draw_row(ui: &mut Ui, item: &Row, marked: bool, backdrop: Backdrop) -> Respon
     if let Some(progress) = item.progress {
         draw_bar(ui, place, progress.part());
     } else if let Some(colour) = check {
-        draw_check(ui, egui::pos2(place.right() - 16.0, row.inner), colour);
+        draw_check(ui, egui::pos2(place.right() - 16.0, text_middle), colour);
     }
-    let row = row.response.interact(Sense::click_and_drag()).on_hover_text(item.path.display().to_string());
-    row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, item.chosen || marked, file_name(item.path)));
-    row
+    let about = match crate::settings::save_name(item.path) {
+        Some(_) => format!("{}\nSaved under the name you gave it. Double-click to change it", item.path.display()),
+        None => format!("{}\nDouble-click to give what is saved another name", item.path.display()),
+    };
+    let row = row.response.interact(Sense::click_and_drag()).on_hover_text(about);
+    row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, item.chosen || marked, shown_name(item.path)));
+    (row, name_place)
+}
+
+/// The name of a file in the list: the one chosen for saving it, if there is one.
+fn shown_name(path: &Path) -> String {
+    match crate::settings::save_name(path) {
+        Some(name) => match path.extension() {
+            Some(kind) => format!("{name}.{}", kind.to_string_lossy()),
+            None => name,
+        },
+        None => file_name(path),
+    }
+}
+
+/// The file whose name is being typed, and what has been typed so far.
+#[derive(Clone)]
+struct Renaming {
+    file: PathBuf,
+    text: String,
+    started: bool,
+}
+
+fn renaming_id() -> egui::Id {
+    egui::Id::unique("renaming a file")
+}
+
+fn start_renaming(ui: &Ui, file: &Path) {
+    let text = crate::settings::save_name(file).unwrap_or_else(|| file.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+    ui.data_mut(|d| d.insert_temp(renaming_id(), Renaming { file: file.to_owned(), text, started: false }));
+}
+
+/// The box for typing a new name over the name in the list, which grows past the list when
+/// the name is long, so all of it shows. Enter or clicking elsewhere keeps it, Escape doesn't.
+fn rename(ui: &Ui, file: &Path, over: Rect) {
+    let Some(mut renaming) = ui.data(|d| d.get_temp::<Renaming>(renaming_id())).filter(|r| r.file == file) else { return };
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let wide = ui.painter().layout_no_wrap(renaming.text.clone(), font.clone(), Color32::WHITE).size().x + 24.0;
+    let width = wide.max(over.width() + 8.0).max(120.0);
+    let id = renaming_id().with("box");
+    let area = egui::Area::new(renaming_id().with("area")).order(egui::Order::Foreground).fixed_pos(over.left_top() - vec2(5.0, 4.0));
+    let mut done = None;
+    area.show(ui.ctx(), |ui| {
+        Frame::popup(ui.style()).inner_margin(Margin::symmetric(2, 1)).show(ui, |ui| {
+            let edit = egui::TextEdit::singleline(&mut renaming.text).id(id).font(font).desired_width(width);
+            let response = ui.add(edit);
+            if !renaming.started {
+                response.request_focus();
+                // All of it is chosen, so typing replaces it.
+                let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(renaming.text.chars().count()));
+                state.cursor.set_char_range(Some(all));
+                state.store(ui.ctx(), id);
+                renaming.started = true;
+            } else if response.lost_focus() {
+                done = Some(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
+            }
+            response.on_hover_text("The name that what is saved of this file gets. Enter keeps it, Escape doesn't. Empty goes back to the file's own name");
+        });
+    });
+    renaming.text.retain(crate::settings::fits_in_name);
+    match done {
+        Some(keep) => {
+            if keep {
+                crate::settings::set_save_name(file, &renaming.text);
+            }
+            ui.data_mut(|d| d.remove::<Renaming>(renaming_id()));
+        }
+        None => {
+            ui.data_mut(|d| d.insert_temp(renaming_id(), renaming));
+        }
+    }
 }
 
 /// The number of files, and the button to empty the list. Gives true when the
@@ -554,7 +723,7 @@ pub fn list_header<'a>(
             if !*clearing {
                 ui.visuals_mut().widgets.inactive.fg_stroke.color = look(ui).soft;
                 let button = ui.add_enabled(!saving, Button::new("Clear files").frame(false));
-                let button = button.on_hover_text("Empties this list. Nothing is deleted from your computer");
+                let button = button.on_hover_text("Empties the list. Nothing is deleted from your computer");
                 *clearing = button.clicked();
                 if saved > 0 {
                     ui.add_space(6.0);
@@ -601,6 +770,8 @@ pub struct Footer<'a> {
     pub bleed: Option<&'a mut f32>,
     /// Whether vector artwork stays vector, with the bleed below it as a picture.
     pub keep_vector: Option<&'a mut bool>,
+    /// Ways of saving kept under a name, each a button that saves the file on the screen.
+    pub presets: Option<&'a mut Vec<crate::settings::Preset>>,
 }
 
 #[derive(Default)]
@@ -614,6 +785,8 @@ pub struct Pressed {
     pub again: bool,
     /// The bleed is being dragged, so it isn't used yet.
     pub bleed_dragged: bool,
+    /// Save only the file on the screen, the way this preset says.
+    pub preset: Option<usize>,
 }
 
 /// For the buttons that paste.
@@ -636,7 +809,7 @@ impl Footer<'_> {
     }
 
     pub fn height(&self) -> f32 {
-        let saved = f32::from(self.saved.is_some()) * (LINE + GAP);
+        let saved = f32::from(self.saved.is_some()) * (LINE + GAP) + self.presets.as_ref().map_or(0.0, |all| presets_height(all.len()) + GAP);
         if *self.hidden {
             return 42.0 + GAP + HEAD + GAP + THIN + GAP + 6.0 + saved + 24.0;
         }
@@ -653,6 +826,14 @@ impl Footer<'_> {
     pub fn show(mut self, ui: &mut Ui) -> Pressed {
         let mut pressed = Pressed::default();
         let original_apart = self.shows_original_apart();
+        // What a new preset keeps.
+        let now = crate::settings::Preset {
+            name: String::new(),
+            output: *self.output,
+            apart: self.apart.as_ref().is_some_and(|(apart, _)| **apart),
+            apart_files: self.apart.as_ref().is_some_and(|(_, files)| **files),
+            keep_vector: self.keep_vector.as_deref().copied().unwrap_or(false),
+        };
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let wide = ui.available_width();
             let line = |ui: &mut Ui, height: f32, content: &mut dyn FnMut(&mut Ui)| {
@@ -680,6 +861,16 @@ impl Footer<'_> {
                 let about = "Takes files off the list once they are saved. One that couldn't be saved stays";
                 tick(ui, &mut output.close, "Close files when saved").on_hover_text(about);
             });
+            if let Some(presets) = &mut self.presets {
+                // A file that was saved already can be saved again this way.
+                let can = !self.saving;
+                let block = ui.allocate_ui_with_layout(vec2(wide, presets_height(presets.len())), Layout::top_down(Align::Min), |ui| {
+                    preset_buttons(ui, wide, presets, &now, can)
+                });
+                let (chosen, changed) = block.inner;
+                pressed.preset = chosen;
+                pressed.changed |= changed;
+            }
             line(ui, 42.0, &mut |ui| {
                 // With more files, the one on the screen can be saved by itself beside them.
                 let alone = self.waiting > 1 && !self.saving;
@@ -850,6 +1041,111 @@ impl Footer<'_> {
         });
         pressed
     }
+}
+
+/// How tall the presets are: a heading, and two buttons on each line below it.
+fn presets_height(count: usize) -> f32 {
+    HEAD + count.div_ceil(2) as f32 * (GAP + LINE)
+}
+
+/// A preset that is being named, and the name so far.
+#[derive(Clone)]
+struct NamingPreset {
+    at: usize,
+    text: String,
+    started: bool,
+}
+
+/// The presets of how to save, each a button that saves the file on the screen that way,
+/// and one to make a new one from the settings chosen now. Gives the one that was clicked,
+/// and whether the presets were changed.
+fn preset_buttons(ui: &mut Ui, wide: f32, presets: &mut Vec<crate::settings::Preset>, now: &crate::settings::Preset, can: bool) -> (Option<usize>, bool) {
+    let naming_id = egui::Id::unique("naming a preset");
+    let mut naming: Option<NamingPreset> = ui.data(|d| d.get_temp(naming_id)).filter(|n: &NamingPreset| n.at < presets.len());
+    let (mut chosen, mut changed, mut gone) = (None, false, None);
+    ui.spacing_mut().item_spacing.y = GAP;
+    ui.allocate_ui_with_layout(vec2(wide, HEAD), Layout::left_to_right(Align::Center), |ui| {
+        ui.label(RichText::new("Save presets").size(12.0).weak());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let about = "Keeps the settings for saving that are chosen now, under a name. Clicking it later saves the file on \
+                         the screen that way, whatever is chosen then";
+            if show_or_hide(ui, "+ New preset", about).clicked() {
+                let number = (1..).find(|n| presets.iter().all(|p| p.name != format!("Preset {n}"))).unwrap_or(1);
+                let name = format!("Preset {number}");
+                presets.push(crate::settings::Preset { name: name.clone(), ..now.clone() });
+                naming = Some(NamingPreset { at: presets.len() - 1, text: name, started: false });
+                changed = true;
+            }
+        });
+    });
+    let half = ((wide - 8.0) / 2.0).floor();
+    for first in (0..presets.len()).step_by(2) {
+        ui.allocate_ui_with_layout(vec2(wide, LINE), Layout::left_to_right(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for at in first..(first + 2).min(presets.len()) {
+                if let Some(name) = naming.as_mut().filter(|n| n.at == at) {
+                    let id = naming_id.with(at);
+                    let edit = egui::TextEdit::singleline(&mut name.text).id(id).desired_width(half - 8.0);
+                    let response = ui.add_sized(vec2(half, LINE), edit);
+                    if !name.started {
+                        response.request_focus();
+                        let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.text.chars().count()));
+                        state.cursor.set_char_range(Some(all));
+                        state.store(ui.ctx(), id);
+                        name.started = true;
+                    } else if response.lost_focus() {
+                        let new = crate::settings::clean_preset_name(&name.text);
+                        if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && !new.is_empty() {
+                            presets[at].name = new;
+                            changed = true;
+                        }
+                        naming = None;
+                    }
+                    response.on_hover_text("The name of the preset. Enter keeps it, Escape doesn't");
+                    continue;
+                }
+                let preset = &presets[at];
+                let text = RichText::new(&preset.name);
+                let button = ui.add_sized(vec2(half, LINE), Button::new(text).truncate());
+                let about = format!("Saves only the file on the screen, as: {}.\nRight-click to rename or delete it", preset.about());
+                let button = button.on_hover_text(about);
+                if button.clicked() && can {
+                    chosen = Some(at);
+                }
+                button.context_menu(|ui| {
+                    ui.set_min_width(190.0);
+                    if ui.button("Rename").clicked() {
+                        naming = Some(NamingPreset { at, text: presets[at].name.clone(), started: false });
+                        ui.close();
+                    }
+                    let about = "Keeps the settings for saving that are chosen now in this preset, in place of its own";
+                    if ui.button("Use the settings chosen now").on_hover_text(about).clicked() {
+                        presets[at] = crate::settings::Preset { name: presets[at].name.clone(), ..now.clone() };
+                        changed = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Delete").clicked() {
+                        gone = Some(at);
+                        ui.close();
+                    }
+                });
+            }
+        });
+    }
+    if let Some(at) = gone {
+        presets.remove(at);
+        naming = None;
+        changed = true;
+    }
+    match naming {
+        Some(naming) => {
+            ui.data_mut(|d| d.insert_temp(naming_id, naming));
+        }
+        None => ui.data_mut(|d| d.remove::<NamingPreset>(naming_id)),
+    }
+    (chosen, changed)
 }
 
 /// A small button without a frame, for showing or hiding the settings for saving.

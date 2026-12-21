@@ -39,11 +39,17 @@ fn open_svg(file: &Path, bytes: &[u8]) -> Result<Opened, String> {
     options.fontdb_mut().load_system_fonts();
     let tree = resvg::usvg::Tree::from_data(bytes, &options).map_err(|e| failed(e.to_string()))?;
     let size = tree.size();
-    // Its own units are 96 to the inch.
-    let mut scale = DPI as f32 / 96.0;
-    let pixels = f64::from(size.width() * scale) * f64::from(size.height() * scale);
-    if pixels > MOST as f64 {
-        scale *= (MOST as f64 / pixels).sqrt() as f32;
+    // Its own units are 96 to the inch. Drawn with three times as many pixels to the inch
+    // as usual, at the same size on paper, so larger sizes made of it stay sharp, as a
+    // vector should. Large drawings get fewer, down to the usual number.
+    let usual = DPI as f32 / 96.0;
+    let pixels_at = |scale: f32| f64::from(size.width() * scale) * f64::from(size.height() * scale);
+    let mut scale = usual * SVG_DETAIL;
+    if pixels_at(scale) > SVG_PIXELS {
+        scale = (scale * (SVG_PIXELS / pixels_at(scale)).sqrt() as f32).max(usual);
+    }
+    if pixels_at(scale) > MOST as f64 {
+        scale *= (MOST as f64 / pixels_at(scale)).sqrt() as f32;
     }
     let (w, h) = (((size.width() * scale).ceil() as u32).max(1), ((size.height() * scale).ceil() as u32).max(1));
     let mut canvas = tiny_skia::Pixmap::new(w, h).ok_or_else(|| failed("it has no size".into()))?;
@@ -65,6 +71,10 @@ fn open_svg(file: &Path, bytes: &[u8]) -> Result<Opened, String> {
 
 /// Most pixels an image can have.
 const MOST: u64 = 300_000_000;
+/// How many times the usual pixels to the inch an SVG drawing is drawn with, while it
+/// stays below this many pixels.
+const SVG_DETAIL: f32 = 3.0;
+const SVG_PIXELS: f64 = 36e6;
 /// Room around artwork that comes close to the edge: the widest bleed, in
 /// millimetres.
 const ROOM: f64 = 5.0;
@@ -454,6 +464,15 @@ impl Opened {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn svg_drawings_get_more_pixels_at_the_same_size() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="50mm" viewBox="0 0 100 50"><rect width="100" height="50" fill="red"/></svg>"#;
+        let opened = open_svg(Path::new("logo.svg"), svg).unwrap();
+        let mm = f64::from(opened.pixels.width()) / opened.dpi * 25.4;
+        assert!((mm - 100.0).abs() < 0.5, "{mm} mm");
+        assert!((opened.dpi - 900.0).abs() < 1.0, "{}", opened.dpi);
+    }
 
     /// A TIFF of 4 by 2 pixels of one colour, with this kind of colour.
     fn tiff_of(kind: u16, pixel: &[u8], bits: u16) -> Vec<u8> {

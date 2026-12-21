@@ -430,7 +430,7 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
         let mask = art.as_ref().filter(|_| output.mask).and_then(|_| crate::keep::mask(&file)).map(Arc::new);
         if art.is_some() {
             let logos = if pieces.is_empty() { pieces_of(sheet) } else { pieces.iter().flat_map(|piece| piece.parts.clone()).collect() };
-            parts.keep = Some(Keep { art, mask, pieces: logos, area: [0, 0, size.0, size.1] });
+            parts.keep = Some(Keep { art, mask, pieces: logos, area: [0, 0, size.0, size.1], place: write::OWN_PLACE });
         }
     }
     if pieces.len() > 1 && saving.apart_files {
@@ -645,15 +645,35 @@ pub fn groups_like(pieces: Vec<[usize; 4]>, logo: [usize; 4], like: &[Piece], li
     let [l, t, r, b] = logo.map(|v| v as f64);
     let [ll, lt, lr, lb] = like_logo.map(|v| v as f64);
     let (rx, ry) = ((lr - ll) / (r - l).max(1.0), (lb - lt) / (b - t).max(1.0));
-    let mut joins: Vec<Vec<[usize; 2]>> = vec![Vec::new(); like.len()];
-    for &[pl, pt, pr, pb] in &pieces {
-        let middle = [(pl + pr) / 2, (pt + pb) / 2];
-        let there = [ll + (middle[0] as f64 - l) * rx, lt + (middle[1] as f64 - t) * ry].map(|v| v.max(0.0).round() as usize);
-        if let Some(group) = group_at(like, there) {
-            joins[group].push(middle);
+    // How much of a box on this size, in the place it has on the other one, a box there covers.
+    let covered = |[pl, pt, pr, pb]: [usize; 4], [ol, ot, or, ob]: [usize; 4]| {
+        let [pl, pt, pr, pb] = [ll + (pl as f64 - l) * rx, lt + (pt as f64 - t) * ry, ll + (pr as f64 - l) * rx, lt + (pb as f64 - t) * ry];
+        let wide = pr.min(or as f64) - pl.max(ol as f64);
+        let high = pb.min(ob as f64) - pt.max(ot as f64);
+        wide.max(0.0) * high.max(0.0)
+    };
+    // Each logo goes with the group it covers most of there. Its middle alone can be wrong:
+    // the middle of a ring is the dot inside it.
+    let mut groups: Vec<Piece> = Vec::new();
+    let mut made_of: Vec<Option<usize>> = vec![None; like.len()];
+    for piece in pieces {
+        let over = (0..like.len()).map(|group| (group, like[group].parts.iter().map(|part| covered(piece, *part)).sum::<f64>()));
+        let best = over.filter(|(_, area)| *area > 0.0).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(group, _)| group);
+        match best.and_then(|group| made_of[group].map(|at| (group, at))) {
+            Some((_, at)) => {
+                let joined = &mut groups[at];
+                joined.area = crate::single::around_both(joined.area, piece);
+                joined.parts.push(piece);
+            }
+            None => {
+                if let Some(group) = best {
+                    made_of[group] = Some(groups.len());
+                }
+                groups.push(Piece::one(piece));
+            }
         }
     }
-    join_pieces(pieces, &joins)
+    groups
 }
 
 /// Where the logos on a sheet are, apart from each other and from the marks, in the
@@ -776,6 +796,8 @@ pub struct Keep {
     pub pieces: Vec<[usize; 4]>,
     /// The part of the sheet that is saved.
     pub area: [usize; 4],
+    /// Where the page goes on the sheet, as `write::Vector` has it.
+    pub place: [f64; 3],
 }
 
 impl Parts<'_> {
@@ -814,7 +836,7 @@ pub fn save_files(
     let one_file = output.one_file();
     // Vector artwork kept as it is, on top of the bleed, and in the mask.
     fn vector_of<'k>(keep: &'k Keep, kept: Option<&'k crate::keep::Kept>) -> Option<write::Vector<'k>> {
-        Some(write::Vector { kept: kept?, clip: &keep.pieces, area: keep.area })
+        Some(write::Vector { kept: kept?, clip: &keep.pieces, area: keep.area, place: keep.place })
     }
     let (art_vector, mask_vector) = match &keep {
         Some(keep) => (vector_of(keep, keep.art.as_deref()), vector_of(keep, keep.mask.as_deref())),

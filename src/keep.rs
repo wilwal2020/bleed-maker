@@ -260,7 +260,7 @@ fn without_colours(content: &[u8]) -> Option<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use lopdf::dictionary;
 
@@ -332,8 +332,9 @@ mod tests {
         let (art, mask) = (artwork(&file).unwrap(), mask(&file).unwrap());
         let everything = [0, 0, sheet.width, sheet.height];
         let pieces = [everything];
-        let on_top = Vector { kept: &art, clip: &pieces, area: everything };
-        let as_mask = Vector { kept: &mask, clip: &pieces, area: everything };
+        let place = crate::write::OWN_PLACE;
+        let on_top = Vector { kept: &art, clip: &pieces, area: everything, place };
+        let as_mask = Vector { kept: &mask, clip: &pieces, area: everything, place };
         let saved = folder.join("saved.pdf");
         let line_up = crate::settings::LineUp::NOTHING;
         save_together(&[("Artwork", Art::WithVector(&Art::Picture(&sheet), on_top))], None, Some((&[], line_up)), Some(as_mask), &saved).unwrap();

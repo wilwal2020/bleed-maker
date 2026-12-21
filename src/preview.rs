@@ -202,6 +202,13 @@ pub struct Photo {
 }
 
 impl Photo {
+    /// The largest copy with at most this many pixels, or the smallest: its width and
+    /// pixels, with their opacity last.
+    pub fn smaller(&self, most: usize) -> (usize, &[[u8; 4]]) {
+        let (wide, pixels) = self.levels.iter().find(|(_, pixels)| pixels.len() <= most).unwrap_or(&self.levels[self.levels.len() - 1]);
+        (*wide, pixels)
+    }
+
     pub fn new(width: usize, pixels: &[[u8; 4]]) -> Self {
         let shade = |&[r, g, b, opacity]: &[u8; 4]| {
             let part = |v: u8| ((u16::from(v) * u16::from(opacity) + 127) / 255) as u8;

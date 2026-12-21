@@ -455,6 +455,7 @@ impl VectorMode {
             hidden: &mut settings.hide_saving[2],
             bleed: None,
             keep_vector: None,
+            presets: None,
         };
         let room = (ui.available_height() - footer.height()).max(60.0);
         let (mut save_only, mut moved, mut background) = (None, None, false);
@@ -504,6 +505,58 @@ impl VectorMode {
             self.save(settings, |item| item.path == file && item.status.can_save());
         }
         Wishes { keep_settings: pressed.changed, paste, choose, moved, background, merge: None }
+    }
+
+    /// Touch-up's panel for the vector of the image on the screen: its bleed and colours
+    /// above, how vectors are saved below. Gives true when the settings should be kept.
+    pub fn panel(&mut self, ui: &mut Ui, settings: &mut Settings) -> bool {
+        let saved = self.items.iter().rev().find_map(|i| match &i.status {
+            Status::Saved(made) => made.first().cloned(),
+            _ => None,
+        });
+        let saved = saved.or_else(|| self.closed.clone());
+        let this = self.selected.as_ref().is_some_and(|file| self.items.iter().any(|item| item.path == *file && item.status.can_save()));
+        let footer = Footer {
+            saving: self.saving,
+            waiting: self.items.iter().filter(|item| item.status.can_save()).count(),
+            output: &mut settings.saving.vector,
+            as_image: Some(&mut settings.saving.as_image),
+            apart: None,
+            saved: saved.as_deref(),
+            this,
+            hidden: &mut settings.hide_saving[2],
+            bleed: None,
+            keep_vector: None,
+            presets: None,
+        };
+        let top = ui.available_rect_before_wrap();
+        let low = footer.height();
+        let upper = egui::Rect::from_min_max(top.min, egui::pos2(top.max.x, (top.max.y - low).max(top.min.y + 80.0)));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(upper), |ui| {
+            bleed_field(ui, &mut self.bleed, !self.saving);
+            ui.add_space(8.0);
+            self.controls(ui);
+        });
+        let lower = egui::Rect::from_min_max(egui::pos2(top.min.x, upper.max.y), top.max);
+        let pressed = ui.scope_builder(egui::UiBuilder::new().max_rect(lower), |ui| footer.show(ui)).inner;
+        if pressed.again {
+            self.save_again();
+        }
+        if pressed.save {
+            self.save(settings, |item| item.status.can_save());
+        } else if pressed.save_this
+            && let Some(file) = self.selected.clone()
+        {
+            self.save(settings, |item| item.path == file && item.status.can_save());
+        }
+        pressed.changed
+    }
+
+    /// Forgets the vectors of files that aren't in Touch-up's list any more.
+    pub fn keep_only(&mut self, keep: impl Fn(&Path) -> bool) {
+        if self.items.iter().any(|item| !keep(&item.path)) {
+            self.take_off(|item| !keep(&item.path));
+        }
     }
 
     /// The colours and sizes of the image on screen.

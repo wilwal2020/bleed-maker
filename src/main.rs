@@ -66,6 +66,8 @@ mod trace;
 #[cfg(test)]
 mod vector_bench;
 mod twins;
+mod ring;
+mod type1;
 mod vector;
 mod vector_mode;
 mod vector_worker;
@@ -589,6 +591,9 @@ struct App {
     by_hand: Vec<PathBuf>,
     /// The side of Add bleed that was shown last.
     bleed_side: Mode,
+    /// Touch-up shows the vector of the file on the screen, once it has one, instead of
+    /// the picture.
+    touch_vector: bool,
     dropped_in: Option<Mode>,
     /// How many times something was let go that is still on its way.
     fetching: usize,
@@ -661,13 +666,18 @@ enum Mode {
 
 impl Mode {
     const ALL: [(Self, &str); 4] =
-        [(Self::Bleed, "Add bleed"), (Self::Single, "Single logo"), (Self::Vector, "Image to vector"), (Self::Ai, "AI clean-up")];
+        [(Self::Bleed, "Add bleed"), (Self::Single, "Single logo"), (Self::Vector, "Touch-up as vector"), (Self::Ai, "Touch-up")];
     /// Add bleed has files with alignment marks on one side and single logos on the other.
-    const TABS: [(Self, &str); 3] = [(Self::Bleed, "Add bleed"), (Self::Vector, "Image to vector"), (Self::Ai, "AI clean-up")];
+    /// Touch-up has AI clean-up, vectors and outlines for the same list of files.
+    const TABS: [(Self, &str); 2] = [(Self::Bleed, "Add bleed"), (Self::Ai, "Touch-up")];
 
     /// The tab it is shown in.
     fn tab(self) -> Self {
-        if self == Self::Single { Self::Bleed } else { self }
+        match self {
+            Self::Single => Self::Bleed,
+            Self::Vector => Self::Ai,
+            mode => mode,
+        }
     }
 }
 
@@ -760,6 +770,7 @@ impl App {
             drop_over: None,
             by_hand: Vec::new(),
             bleed_side: Mode::Bleed,
+            touch_vector: false,
             dropped_in: None,
             fetching: 0,
             picking: None,
@@ -834,8 +845,85 @@ impl App {
                 }
             }
             Mode::Single => self.single.add(files),
-            Mode::Vector => self.vectors.add(files),
+            // Touch-up has one list, and these are made into vectors right away.
+            Mode::Vector => {
+                self.ai.add(files.clone());
+                if let Some(first) = files.first() {
+                    self.ai.select(first.clone());
+                }
+                self.vectors.add(files);
+                self.touch_vector = true;
+            }
             Mode::Ai => self.ai.add(files),
+        }
+    }
+
+    /// Whether Touch-up shows the vector of the file on the screen.
+    fn shows_vector(&self) -> bool {
+        self.mode == Mode::Ai && self.touch_vector && self.ai.selected().is_some_and(|file| self.vectors.has(file))
+    }
+
+    /// Touch-up's vectors follow its list: only of files in it, and of the one on the screen.
+    fn follow_touch_up(&mut self) {
+        let ai = &self.ai;
+        self.vectors.keep_only(|file| ai.has(file));
+        if let Some(file) = self.ai.selected().filter(|file| self.vectors.has(file))
+            && self.vectors.selected() != Some(file)
+        {
+            self.vectors.select(file.to_owned());
+        }
+    }
+
+    /// The vector side of Touch-up: a button to make one of the file on the screen, then
+    /// what it looks like and how it is saved.
+    fn vector_panel(&mut self, ui: &mut Ui) {
+        let text = |ui: &mut Ui, text: &str| {
+            ui.add(egui::Label::new(RichText::new(text).weak()).wrap());
+        };
+        let Some(file) = self.ai.selected().map(Path::to_owned) else {
+            ui.label(bold("Outline and vector", 13.5));
+            ui.add_space(6.0);
+            text(ui, "Choose an image in the list.");
+            return;
+        };
+        ui.add_enabled_ui(!self.single.saving, |ui| crate::ring::controls(ui, &file));
+        ui.add_space(6.0);
+        look::divider(ui);
+        ui.add_space(6.0);
+        ui.label(bold("Vector", 13.5));
+        ui.add_space(6.0);
+        if !self.vectors.has(&file) {
+            text(ui, "Traces the image on the screen into shapes, sharp at any size. Its colours and details can be chosen after.");
+            ui.add_space(10.0);
+            let usable = self.ai.usable() == Some(file.as_path());
+            let button = ui.add_enabled(usable, parts::primary(ui, "Make vector").min_size(vec2(ui.available_width(), 38.0)));
+            if button.clicked() {
+                self.vectors.add(vec![file.clone()]);
+                self.vectors.select(file);
+                self.touch_vector = true;
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            let about = "Shows the image as it is, to clean it up with AI";
+            if choice(ui, "Picture", !self.touch_vector).on_hover_text(about).clicked() {
+                self.touch_vector = false;
+            }
+            if choice(ui, "Vector", self.touch_vector).on_hover_text("Shows the shapes it was traced into").clicked() {
+                self.touch_vector = true;
+            }
+        });
+        ui.add_space(8.0);
+        if !self.touch_vector {
+            text(ui, "Click Vector to see the shapes, and to choose their colours and how they are saved.");
+            return;
+        }
+        if self.vectors.panel(ui, &mut self.settings) {
+            self.keep_settings();
+        }
+        if self.vectors.smallest != self.settings.vector_smallest {
+            self.settings.vector_smallest = self.vectors.smallest;
+            self.keep_settings();
         }
     }
 
@@ -852,6 +940,14 @@ impl App {
 
     /// Shows another part of the program, as it is without any tool.
     fn go_to(&mut self, mode: Mode) {
+        // Vectors are made in Touch-up.
+        let mode = match mode {
+            Mode::Vector => {
+                self.touch_vector = true;
+                Mode::Ai
+            }
+            mode => mode,
+        };
         if self.mode != mode {
             (self.mode, self.editor.kind) = (mode, Kind::Move);
         }
@@ -1156,6 +1252,11 @@ impl App {
     /// Goes on with the tools, and opens files again that were changed with those.
     fn use_tools(&mut self, ui: &Ui) {
         let file = self.usable().map(Path::to_owned);
+        // Sizes from a mail for logos that are all in this one file, for the images made of it.
+        self.editor.sizes = match (&file, self.mode) {
+            (Some(file), Mode::Single) => self.single.mail_sizes(file),
+            _ => Vec::new(),
+        };
         let saving = self.all_saving().contains(&true);
         // The list and the header work with the changed file.
         let pointer = ui.input(|i| i.pointer.latest_pos());
@@ -1177,8 +1278,14 @@ impl App {
         }
         // The one they were made of stays on the screen.
         let made = std::mem::take(&mut self.editor.made);
+        let sized = std::mem::take(&mut self.editor.sized);
         if !made.is_empty() {
             self.pasted.extend(made.iter().cloned());
+            if let (Some(from), Mode::Single) = (&file, self.mode) {
+                for (new, at) in &sized {
+                    self.single.separated_in_size(from, new, *at);
+                }
+            }
             self.add_to(self.mode, made.clone());
             if let Some(file) = file {
                 // Right below the one they come from.
@@ -1237,7 +1344,7 @@ impl App {
         let say = |why: String| Some((why, Instant::now()));
         if let Some((file, part)) = self.single.ai_wish.take() {
             match self.single.cut_for_ai(&file, part) {
-                _ if !self.ai.has_key() => self.message = say("Add your Google API key in AI clean-up first".into()),
+                _ if !self.ai.has_key() => self.message = say("Add your Google API key in Touch-up first".into()),
                 Ok((job, size)) if self.ai.asks_each() => self.part_asking = Some((job, size)),
                 Ok((job, size)) => self.send_part(job, size),
                 Err(why) => self.message = say(why),
@@ -1262,6 +1369,19 @@ impl App {
                 }
             }
         }
+        // How far each one has come. Those no longer with Google are being put back.
+        self.single.cleaning_progress = self
+            .single
+            .cleaning
+            .iter()
+            .map(|(file, part)| {
+                let job = self.part_jobs.iter().find(|job| job.file == *file && job.part == *part);
+                let (text, done) = job
+                    .and_then(|job| self.ai.part_progress(&job.crop))
+                    .unwrap_or_else(|| ("Putting it back in the file".into(), 0.95));
+                (file.clone(), *part, text, done)
+            })
+            .collect();
         while let Ok((file, part, result)) = self.put_back.1.try_recv() {
             self.single.cleaning.retain(|(old, was)| (old, *was) != (&file, part));
             match result {
@@ -1945,6 +2065,7 @@ impl App {
         let own = match self.mode {
             Mode::Single => self.single.last_change(),
             Mode::Vector => self.vectors.last_change(),
+            Mode::Ai if self.shows_vector() => self.vectors.last_change(),
             Mode::Bleed | Mode::Ai => None,
         };
         let here = last.map(|at| self.history[at].0);
@@ -2236,6 +2357,12 @@ impl App {
                 self.single.choose_shown(ui, &self.settings);
                 return;
             }
+            if self.shows_vector() {
+                self.vectors.view_buttons(right);
+                look::backdrop_controls(right, &mut self.settings.backdrop);
+                self.vectors.choose_shown(ui, &self.settings);
+                return;
+            }
             if self.mode == Mode::Ai {
                 self.ai.header(right, ui, &mut self.settings.backdrop);
                 return;
@@ -2271,7 +2398,7 @@ impl App {
             Mode::Bleed => ("Drop your artwork here", "PDFs or images, before any bleed is added."),
             Mode::Single => ("Drop your logo here", "A PDF or an image of one logo, to make in one or more sizes."),
             Mode::Vector => ("Drop your images here", "PNG, JPG and other images, or PDFs, to turn into shapes."),
-            Mode::Ai => ("Drop your images here", "Logos to clean up with Google's image AI."),
+            Mode::Ai => ("Drop your images here", "Logos to clean up with Google's image AI, turn into vectors or give an outline."),
         };
         let look = look(ui);
         let space = ui.max_rect();
@@ -2339,10 +2466,18 @@ impl App {
         };
         let room = (ui.available_height() - footer_height).max(100.0);
         let counts = [self.items.len(), self.single.len()];
-        let (mine, single) = parts::two_lists(ui, room, counts, marks_side, |ui, height, left| match left {
+        let mut cleared = [false; 2];
+        let (mine, single) = parts::two_lists(ui, room, counts, marks_side, busy, &mut cleared, |ui, height, left| match left {
             true => self.marks_list(ui, height, marks_side),
             false => self.single.list(ui, &self.settings, height, !marks_side),
         });
+        if cleared[0] {
+            self.remove_files(|_| true);
+            self.clear();
+        }
+        if cleared[1] {
+            self.single.clear_all();
+        }
         let trim = self.settings.saving.single.trim;
         let pressed = match marks_side {
             true => self.bleed_footer().show(ui),
@@ -2388,6 +2523,7 @@ impl App {
             hidden: &mut self.settings.hide_saving[0],
             bleed: Some(&mut self.bleed),
             keep_vector: Some(&mut saving.keep_vector),
+            presets: None,
         }
     }
 
@@ -2983,6 +3119,7 @@ impl eframe::App for App {
         self.single_bar_work(ui);
         self.vectors.work();
         self.ai.work();
+        self.follow_touch_up();
         self.clean_parts(ui);
         self.take_pages();
         self.close_saved(saving);
@@ -3137,7 +3274,11 @@ impl eframe::App for App {
                 }
             }
             Mode::Ai => {
+                // The outline and vector beside the picture, and AI clean-up at the right edge,
+                // both for the file on the screen. The panel shown first is the outer one.
                 controls.show(ui, |ui| self.ai.controls(ui));
+                let vector = egui::Panel::right("vector").resizable(false).exact_size(270.0).frame(panel);
+                vector.show(ui, |ui| self.vector_panel(ui));
             }
         }
         self.colour_panel(ui);
@@ -3153,6 +3294,7 @@ impl eframe::App for App {
                     }
                 }
                 Mode::Vector => self.vectors.preview(ui, &self.settings, &mut self.checkers),
+                Mode::Ai if self.shows_vector() => self.vectors.preview(ui, &self.settings, &mut self.checkers),
                 Mode::Ai => self.ai.preview_and_ask(ui, &self.settings, &mut self.checkers),
             }
             self.background_button(ui, space);
@@ -3279,7 +3421,7 @@ fn fix_controls(
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if let Some(lasso) = lasso {
                 let about = "Draw around a part of the logo to give only that part an outline of one colour";
-                if look::choice(ui, "Lasso", *lasso).on_hover_text(about).clicked() {
+                if editor::lasso_button(ui, *lasso).on_hover_text(format!("Lasso. {about}")).clicked() {
                     *lasso = !*lasso;
                 }
                 ui.add_space(6.0);

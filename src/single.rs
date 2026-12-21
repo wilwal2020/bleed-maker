@@ -7,6 +7,7 @@ use std::{
 
 use rayon::prelude::*;
 
+use crate::ring::Ring;
 use crate::{
     auto::auto_fix,
     bleed::{Fix, add_bleed, find_bad, find_shape, outline_colour},
@@ -31,6 +32,9 @@ pub const SMALLEST: f32 = 0.5;
 pub const LARGEST: f32 = 200.0;
 /// Most pixels that the result can have.
 const MOST: f64 = 80_000_000.0;
+/// The most pixels the size the others are made like gets from the size in the file, so
+/// that the old work computer stays quick.
+const BASE_PIXELS: f64 = 16_000_000.0;
 /// Shapes in a PDF are drawn with about this many pixels, to look sharp up close.
 const SHARP: f64 = 16_000_000.0;
 /// Scales closer to 1 than this aren't worth changing every pixel for.
@@ -79,6 +83,9 @@ pub struct Choices {
     /// What tells apart the lassos and the parts with settings of their own, from
     /// `key_of`.
     pub extra: u64,
+    /// An outline around the whole logo, from Touch-up. It is part of the artwork, so the
+    /// bleed and the mask path go around it.
+    pub ring: Option<Ring>,
 }
 
 impl Choices {
@@ -175,6 +182,28 @@ impl Source {
         Size { tall, cm: cm.clamp(least, most), bleed }
     }
 
+    /// The size the path and the bleed of every size are made at, the largest of them all
+    /// made smaller: the size the logo has in its file, when that is larger than `largest`,
+    /// so that one small size also gets every detail of the path. Not past `BASE_PIXELS`,
+    /// as it takes time to make, and never smaller than `largest`.
+    pub fn base_size(&self, largest: Size) -> Size {
+        let own = self.own_size(largest.tall, largest.bleed, true);
+        let pixels = |size: Size| {
+            let [wide, high] = self.both_sides(size).map(|cm| f64::from(cm) / 2.54 * DPI);
+            wide * high
+        };
+        let most = (BASE_PIXELS / pixels(own)).sqrt().min(1.0);
+        let cm = (own.cm * most as f32).max(largest.cm);
+        if cm > largest.cm + 0.05 { Size { cm, ..own } } else { largest }
+    }
+
+    /// A logo found in a picture, at the usual pixels per inch.
+    #[cfg(test)]
+    pub fn for_tests(sheet: Sheet) -> Self {
+        let logo = find_logo(&sheet).expect("a logo");
+        Source { pdf: None, keep_rgb: false, marks: Vec::new(), preview: Arc::new(Preview::new(sheet)), logo, dpi: DPI, of_pictures: Some(DPI) }
+    }
+
     /// The size a logo gets for this number, counted from zero. `before` is the one before
     /// that.
     pub fn new_size(&self, new: &NewLogos, number: usize, before: Option<Size>, trim: bool) -> Size {
@@ -233,7 +262,28 @@ impl Source {
     /// The logo at the chosen size, on a page with room for its bleed, and where it is
     /// on that.
     pub fn place(&self, choices: &Choices) -> Result<(Sheet, [usize; 4]), String> {
-        let mut times = choices.size.pixels() / self.logo_size()[usize::from(choices.size.tall)];
+        self.place_on_page(choices).map(|(sheet, logo, _)| (sheet, logo))
+    }
+
+    /// The same, with where the page of the file is on it, as `write::Vector` has it:
+    /// pixels for a point of the page, and where its top left corner is.
+    pub fn place_on_page(&self, choices: &Choices) -> Result<(Sheet, [usize; 4], [f64; 3]), String> {
+        let mut dpi = self.dpi;
+        let own_size = self.logo_size();
+        let mut times = choices.size.pixels() / own_size[usize::from(choices.size.tall)];
+        // The size is that of the logo with its outline, so the logo is that much smaller.
+        if let Some(ring) = choices.ring {
+            times *= match ring.width {
+                crate::ring::Width::Share(share) => {
+                    let shorter = own_size[0].min(own_size[1]) / own_size[usize::from(choices.size.tall)];
+                    1.0 / (1.0 + 2.0 * f64::from(share) / 100.0 * shorter)
+                }
+                crate::ring::Width::Millimetres(mm) => {
+                    let all = choices.size.pixels();
+                    ((all - 2.0 * f64::from(mm) / 25.4 * DPI) / all).max(0.1)
+                }
+            };
+        }
         let mut logo = self.logo.map(|v| v as f64);
         let again;
         let own = self.preview.sheet();
@@ -249,15 +299,20 @@ impl Source {
             sheet = &again;
             logo = logo.map(|v| v * more);
             times /= more;
+            dpi *= more;
         }
         if (times - 1.0).abs() < SAME {
             times = 1.0;
             logo = logo.map(f64::round);
         }
         let bleed = pixels(choices.size.bleed).ceil();
-        // A little more, as edges can end up a pixel further out.
-        let need = f64::from(bleed) + 4.0;
         let [left, top, right, bottom] = logo.map(|v| v * times);
+        // The outline is as wide as it is at this size, and needs room too.
+        let at_size = [left, top, right, bottom].map(|v| v.max(0.0) as usize);
+        let ring = choices.ring.map(|ring| (ring, ring.pixels(at_size, DPI)));
+        let outline = ring.map_or(0.0, |(_, wide)| f64::from(wide).ceil() + 1.0);
+        // A little more, as edges can end up a pixel further out.
+        let need = f64::from(bleed) + 4.0 + outline;
         let whole = [sheet.width, sheet.height].map(|v| (v as f64 * times).round());
         // Where the page starts, counted from that of the file, and its size.
         let (from, size) = if choices.trim {
@@ -269,15 +324,20 @@ impl Source {
             let grow = (need - closest).max(0.0).ceil();
             ([-grow, -grow], whole.map(|v| v + 2.0 * grow))
         };
-        let placed = resample(sheet, times, from.map(|v| v / times), size.map(|v| v as usize));
+        let mut placed = resample(sheet, times, from.map(|v| v / times), size.map(|v| v as usize));
+        if let Some((ring, wide)) = &ring {
+            crate::ring::paint(&mut placed, ring, *wide);
+        }
         let logo = find_logo(&placed).ok_or("The logo is too thin for this size")?;
+        let page = [dpi / 72.0 * times, -from[0], -from[1]];
         if !choices.trim {
-            return Ok((placed, logo));
+            return Ok((placed, logo, page));
         }
         let bleed = bleed as usize;
         let [left, top] = [logo[0], logo[1]].map(|v| v.saturating_sub(bleed));
         let area = [left, top, (logo[2] + bleed).min(placed.width), (logo[3] + bleed).min(placed.height)];
-        Ok((cut(&placed, area), [logo[0] - left, logo[1] - top, logo[2] - left, logo[3] - top]))
+        let page = [page[0], page[1] - left as f64, page[2] - top as f64];
+        Ok((cut(&placed, area), [logo[0] - left, logo[1] - top, logo[2] - left, logo[3] - top], page))
     }
 }
 
@@ -289,6 +349,8 @@ pub struct Made {
     pub mask: Mask,
     /// Where the logo itself is on the page.
     pub logo: [usize; 4],
+    /// Where the page of the file is on it, as `write::Vector` has it.
+    pub page: [f64; 3],
     /// Its parts, to click one, and which part of the largest size each one is.
     pub logos: Arc<Logos>,
     pub to_largest: Vec<Option<usize>>,
@@ -298,23 +360,25 @@ pub struct Made {
 pub struct Placed {
     size: Size,
     trim: bool,
+    ring: Option<Ring>,
     sheet: Sheet,
     logo: [usize; 4],
+    page: [f64; 3],
     mask: Mask,
     pub logos: Arc<Logos>,
 }
 
 impl Placed {
     pub fn new(source: &Source, choices: &Choices) -> Result<Self, String> {
-        let (sheet, logo) = source.place(choices)?;
+        let (sheet, logo, page) = source.place_on_page(choices)?;
         let (mask, logos) = rayon::join(|| Arc::new(trace_mask(&sheet)), || Arc::new(Logos::find(&sheet)));
-        Ok(Self { size: choices.size, trim: choices.trim, sheet, logo, mask, logos })
+        Ok(Self { size: choices.size, trim: choices.trim, ring: choices.ring, sheet, logo, page, mask, logos })
     }
 
     /// Whether it is the one for these choices. What is done at the edge makes no
     /// difference.
     pub fn fits(&self, choices: &Choices) -> bool {
-        (self.size, self.trim) == (choices.size, choices.trim)
+        (self.size, self.trim, self.ring) == (choices.size, choices.trim, choices.ring)
     }
 
     pub fn pixels(&self) -> usize {
@@ -334,7 +398,7 @@ impl Placed {
         add_bleed(&mut sheet, width, &self.logos, &self.fixes(fix, &extra.parts, to_largest, times));
         self.add_lassos(&mut sheet, width, &extra.lassos, times);
         let to_largest = (0..self.logos.count()).map(to_largest).collect();
-        Made { choices: *choices, after: Arc::new(Preview::new(sheet)), mask: self.mask.clone(), logo: self.logo, logos: self.logos.clone(), to_largest }
+        Made { choices: *choices, after: Arc::new(Preview::new(sheet)), mask: self.mask.clone(), logo: self.logo, page: self.page, logos: self.logos.clone(), to_largest }
     }
 
     /// Gives what is inside each lasso an outline of one colour, also in the bleed.
@@ -696,13 +760,34 @@ mod tests {
     }
 
     #[test]
+    fn an_outline_fits_inside_the_chosen_size() {
+        use crate::ring::{Ring, Width};
+        let source = logo();
+        // 2 cm wide, of which 10 % of the 1 cm tall side on each side is the outline.
+        let size = Size { cm: 2.0, tall: false, bleed: 0.0 };
+        for ring in [Ring { width: Width::Share(10.0), ..Ring::USUAL }, Ring { width: Width::Millimetres(1.0), colour: [0, 0, 0] }] {
+            let choices = Choices { size, fix: Fix::nothing(0), trim: true, like: None, extra: 0, ring: Some(ring) };
+            let (sheet, logo) = source.place(&choices).unwrap();
+            let wide = logo[2] - logo[0];
+            assert!((cm(wide as f32) - 2.0).abs() < 0.03, "{ring:?}: {} cm", cm(wide as f32));
+            // The outline is round the logo, in its colour, and the logo is inside it.
+            let middle = (logo[1] + logo[3]) / 2;
+            let edge = sheet.pixels[middle * sheet.width + logo[0] + 4];
+            let ink = if ring.colour == [0; 3] { [0, 0, 0, 255, 255] } else { [0, 0, 0, 0, 255] };
+            assert_eq!(edge, ink);
+            let inside = sheet.pixels[middle * sheet.width + (logo[0] + logo[2]) / 2];
+            assert_eq!(inside, [0, 250, 250, 0, 255]);
+        }
+    }
+
+    #[test]
     fn a_logo_gets_the_chosen_size_and_bleed() {
         let source = logo();
         let own = source.own_size(true, 1.0, true);
         assert!((own.cm - cm(200.0)).abs() < 0.001 && own.name() == "1.7 cm tall");
 
         // At its own size nothing changes. The bleed of 11.8 pixels needs 12.
-        let made = make(&source, &Choices { size: own, fix: Fix::nothing(0), trim: true, like: None, extra: 0 }, &Extra::default()).unwrap();
+        let made = make(&source, &Choices { size: own, fix: Fix::nothing(0), trim: true, like: None, extra: 0, ring: None }, &Extra::default()).unwrap();
         let sheet = made.after.sheet();
         assert_eq!((sheet.width, sheet.height, made.logo), (424, 224, [12, 12, 412, 212]));
         assert_eq!(sheet.pixels[100 * 424 + 200], [0, 250, 250, 0, 255]);
@@ -714,7 +799,7 @@ mod tests {
         // Three times as large, by its width and with other bleed.
         for times in [3.0, 0.5] {
             let size = Size { tall: false, cm: cm(400.0 * times), bleed: 2.0 };
-            let made = make(&source, &Choices { size, fix: Fix::nothing(0), trim: true, like: None, extra: 0 }, &Extra::default()).unwrap();
+            let made = make(&source, &Choices { size, fix: Fix::nothing(0), trim: true, like: None, extra: 0, ring: None }, &Extra::default()).unwrap();
             let [left, top, right, bottom] = made.logo;
             // The soft edge of a larger one counts for a pixel on both sides.
             assert!((right - left).abs_diff((400.0 * times) as usize) <= 2, "{:?}", made.logo);
@@ -744,7 +829,7 @@ mod tests {
         assert_eq!(scaled(fix, 1.0 / 3.0).skip, 3);
         // How many pixels of the logo itself the fix changed.
         let changed = |like: Option<Size>| {
-            let choices = Choices { size: small, fix, trim: true, like, extra: 0 };
+            let choices = Choices { size: small, fix, trim: true, like, extra: 0, ring: None };
             let own = Placed::new(&source, &choices).unwrap();
             let made = make(&source, &choices, &Extra::default()).unwrap();
             let after = made.after.sheet();
@@ -770,7 +855,7 @@ mod tests {
         let large = Size { tall: false, cm: cm(1240.0), bleed: 1.0 };
         let small = Size { tall: false, cm: cm(100.0), bleed: 1.0 };
         let path = |size: Size, like: Option<Size>| {
-            let choices = Choices { size, fix: Fix::nothing(0), trim: true, like, extra: 0 };
+            let choices = Choices { size, fix: Fix::nothing(0), trim: true, like, extra: 0, ring: None };
             make(&source, &choices, &Extra::default()).unwrap()
         };
         let (big, alone, like_large) = (path(large, None), path(small, None), path(small, Some(large)));
@@ -786,7 +871,7 @@ mod tests {
     fn a_lasso_changes_only_its_own_part() {
         let source = logo();
         let size = source.own_size(true, 1.0, true);
-        let choices = Choices { size, fix: Fix::nothing(0), trim: true, like: None, extra: 0 };
+        let choices = Choices { size, fix: Fix::nothing(0), trim: true, like: None, extra: 0, ring: None };
         let solid = Solid { colour: Some([255, 255, 0]), choke: 2 };
         // The left half of the logo and the bleed around it.
         let lasso = Lasso { points: vec![[-0.2, -0.3], [0.5, -0.3], [0.5, 1.3], [-0.2, 1.3]], solid, logos: Vec::new() };
@@ -829,7 +914,7 @@ mod tests {
         let small = Size { cm: large.cm / 2.0, ..large };
         let solid = Solid { colour: Some([255, 0, 255]), choke: 2 };
         for (size, like) in [(large, None), (small, Some(large))] {
-            let choices = Choices { size, fix: Fix::nothing(0), trim: true, like, extra: 0 };
+            let choices = Choices { size, fix: Fix::nothing(0), trim: true, like, extra: 0, ring: None };
             let plain = make(&source, &choices, &Extra::default()).unwrap();
             // The part on the right on the largest size.
             let placed = Placed::new(&source, &Choices { size: large, like: None, ..choices }).unwrap();
@@ -851,7 +936,7 @@ mod tests {
     fn no_bleed_at_all_can_be_chosen() {
         let source = logo();
         let size = source.own_size(true, 0.0, true);
-        let made = make(&source, &Choices { size, fix: Fix::nothing(0), trim: true, like: None, extra: 0 }, &Extra::default()).unwrap();
+        let made = make(&source, &Choices { size, fix: Fix::nothing(0), trim: true, like: None, extra: 0, ring: None }, &Extra::default()).unwrap();
         let sheet = made.after.sheet();
         assert_eq!((sheet.width, sheet.height, made.logo), (400, 200, [0, 0, 400, 200]));
     }
@@ -860,14 +945,14 @@ mod tests {
     fn the_empty_space_can_stay() {
         let source = logo();
         let size = Size { bleed: 5.0, ..source.own_size(false, 0.0, false) };
-        let (sheet, logo) = source.place(&Choices { size, fix: Fix::nothing(0), trim: false, like: None, extra: 0 }).unwrap();
+        let (sheet, logo) = source.place(&Choices { size, fix: Fix::nothing(0), trim: false, like: None, extra: 0, ring: None }).unwrap();
         // It had 60 pixels on the left, and needs 60 and some more.
         let grow = (sheet.width - 900) / 2;
         assert!((1..8).contains(&grow) && sheet.height == 700 + 2 * grow);
         assert_eq!(logo, [60 + grow, 100 + grow, 460 + grow, 300 + grow]);
         // Otherwise the page stays as it was.
         let size = Size { bleed: 2.0, ..size };
-        let (sheet, _) = source.place(&Choices { size, fix: Fix::nothing(0), trim: false, like: None, extra: 0 }).unwrap();
+        let (sheet, _) = source.place(&Choices { size, fix: Fix::nothing(0), trim: false, like: None, extra: 0, ring: None }).unwrap();
         assert!(sheet.pixels == source.preview.sheet().pixels);
     }
 

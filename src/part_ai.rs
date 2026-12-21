@@ -181,7 +181,7 @@ mod tests {
         });
         picture.save(&file).unwrap();
         let source = Arc::new(Source::open(&file, false).unwrap());
-        let choices = Choices { size: source.own_size(false, 0.2, true), fix: crate::bleed::Fix::nothing(0), trim: true, like: None, extra: 0 };
+        let choices = Choices { size: source.own_size(false, 0.2, true), fix: crate::bleed::Fix::nothing(0), trim: true, like: None, extra: 0, ring: None };
         let (sheet, logo) = source.place(&choices).unwrap();
         let logos = Logos::find(&sheet);
         assert_eq!(logos.count(), 2);

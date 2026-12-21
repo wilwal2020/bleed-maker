@@ -34,6 +34,8 @@ pub struct Settings {
     pub backdrop: Backdrop,
     pub theme: Chosen,
     pub own_themes: Vec<Own>,
+    /// Ways of saving a single logo, kept under a name, that save the file on the screen.
+    pub presets: Vec<Preset>,
     pub window: Window,
     pub bad: BadBar,
     /// Show the sizes of a single logo as one picture that is divided, instead of side by
@@ -232,6 +234,8 @@ pub struct Saving {
     pub pms_100_white: bool,
     /// When adding bleed, vector artwork stays vector, with the bleed below it.
     pub keep_vector: bool,
+    /// The same for single logos, at every size.
+    pub keep_vector_single: bool,
     /// When adding bleed, what files with alignment marks get instead, if they get
     /// something of their own.
     pub marked: Option<Marked>,
@@ -281,6 +285,72 @@ pub struct LineUp {
 
 impl LineUp {
     pub const NOTHING: Self = Self { dots: false, frame: false, only_marked: false };
+}
+
+/// What Single logo saves and how, under a name of its own.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preset {
+    pub name: String,
+    pub output: Output,
+    pub apart: bool,
+    pub apart_files: bool,
+    pub keep_vector: bool,
+}
+
+impl Preset {
+    /// These settings in place of those of Single logo.
+    pub fn apply(&self, saving: &mut Saving) {
+        saving.single = self.output;
+        (saving.apart_single, saving.apart_single_files, saving.keep_vector_single) = (self.apart, self.apart_files, self.keep_vector);
+    }
+
+    /// What it makes, in a few words.
+    pub fn about(&self) -> String {
+        let output = self.output;
+        let made: Vec<&str> = [(output.bleed, "Bleed"), (output.mask, "Mask"), (output.original, "Original")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect();
+        let mut parts = vec![if made.is_empty() { "Nothing".to_owned() } else { made.join(", ") }];
+        let options = [
+            (output.one_file(), "all in one PDF"),
+            (output.one_file() && output.original && output.original_apart, "original as separate file"),
+            (self.apart && !self.apart_files, "each logo in a movable group"),
+            (self.apart && self.apart_files, "each logo as a separate file"),
+            (output.bleed && output.path, "path around the bleed"),
+            (output.trim, "no empty space around it"),
+            (self.keep_vector, "vector kept as vector"),
+        ];
+        parts.extend(options.into_iter().filter(|(on, _)| *on).map(|(_, name)| name.to_owned()));
+        parts.join(", ")
+    }
+
+    /// The choices as y and n, then the name.
+    fn to_text(&self) -> String {
+        let mut output = self.output;
+        let ons = output.options().map(|on| *on).into_iter().chain([self.apart, self.apart_files, self.keep_vector]);
+        let flags: String = ons.map(|on| if on { 'y' } else { 'n' }).collect();
+        format!("{flags} {}", self.name)
+    }
+
+    fn from_text(text: &str) -> Option<Self> {
+        let (flags, name) = text.split_once(' ')?;
+        let ons: Vec<bool> = flags.chars().map(|c| c == 'y').collect();
+        let name = clean_preset_name(name);
+        if ons.len() != 11 || name.is_empty() {
+            return None;
+        }
+        let mut output = Output::BOTH;
+        for (on, &value) in output.options().into_iter().zip(&ons) {
+            *on = value;
+        }
+        Some(Self { name, output, apart: ons[8], apart_files: ons[9], keep_vector: ons[10] })
+    }
+}
+
+/// A name for a preset: on one line, without space around it.
+pub fn clean_preset_name(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).collect::<String>().trim().to_owned()
 }
 
 /// Which files to make for each artwork.
@@ -350,6 +420,7 @@ impl Default for Settings {
             backdrop: Backdrop { brightness: BACKDROP, solid: false, colour: [255; 3] },
             theme: Chosen::Windows,
             own_themes: Vec::new(),
+            presets: Vec::new(),
             window: Window { size: [1240.0, 800.0], maximised: false, place: None },
             bad: BadBar::STANDARD,
             divided: false,
@@ -395,6 +466,7 @@ impl Default for Saving {
             keep_rgb: false,
             pms_100_white: false,
             keep_vector: false,
+            keep_vector_single: false,
             marked: None,
             line_up: LineUp { dots: true, frame: false, only_marked: false },
         }
@@ -464,8 +536,33 @@ impl Saving {
     }
 }
 
-/// "Name - original.pdf" becomes "Name".
+/// Names chosen for files in the lists, which what is saved of them is called by.
+static SAVE_NAMES: std::sync::Mutex<Option<std::collections::HashMap<PathBuf, String>>> = std::sync::Mutex::new(None);
+
+/// The name chosen for what is saved of this file, if one was.
+pub fn save_name(file: &Path) -> Option<String> {
+    SAVE_NAMES.lock().unwrap_or_else(|broken| broken.into_inner()).as_ref()?.get(file).cloned()
+}
+
+/// Chooses the name of what is saved of this file. Nothing, or the name it has, takes it away.
+pub fn set_save_name(file: &Path, name: &str) {
+    let name: String = name.chars().filter(|&c| fits_in_name(c)).collect();
+    let name = name.trim().trim_end_matches('.').trim_end();
+    let own = file.file_stem().unwrap_or_default().to_string_lossy();
+    let mut names = SAVE_NAMES.lock().unwrap_or_else(|broken| broken.into_inner());
+    let names = names.get_or_insert_with(Default::default);
+    if name.is_empty() || name == own {
+        names.remove(file);
+    } else {
+        names.insert(file.to_owned(), name.to_owned());
+    }
+}
+
+/// "Name - original.pdf" becomes "Name". A name chosen in the list comes first.
 pub fn short_name(artwork: &Path) -> String {
+    if let Some(name) = save_name(artwork) {
+        return name;
+    }
     let stem = artwork.file_stem().unwrap_or_default().to_string_lossy();
     let mut name = stem.trim();
     for ending in ["original", "orginal"] {
@@ -588,7 +685,7 @@ pub fn made_name(file: &Path, made: Made, number: u32, extension: &str) -> PathB
     let at = Made::ALL.iter().position(|&one| one == made).unwrap_or(0);
     let ending = MADE_ENDINGS.lock().unwrap_or_else(|broken| broken.into_inner()).as_ref().map(|all| all[at].clone());
     let ending = ending.unwrap_or_else(|| made.first_ending().to_owned());
-    let stem = file.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_else(|| "image".into());
+    let stem = save_name(file).or_else(|| file.file_stem().map(|stem| stem.to_string_lossy().into_owned())).unwrap_or_else(|| "image".into());
     let folder = file.parent().map(Path::to_owned).unwrap_or_default();
     match number {
         1 => folder.join(format!("{stem}{ending}.{extension}")),
@@ -653,6 +750,7 @@ impl Settings {
                     }
                 }
                 "keep vector" => me.saving.keep_vector = value == "yes",
+                "single keep vector" => me.saving.keep_vector_single = value == "yes",
                 "marked" if value == "yes" => {
                     me.saving.marked.get_or_insert(Marked {
                         output: me.saving.bleed,
@@ -755,6 +853,7 @@ impl Settings {
                 // By its place, as two can have the same name.
                 "chosen own theme" => own_theme = value.parse().ok(),
                 "own theme" => me.own_themes.extend(Own::from_text(value)),
+                "single preset" => me.presets.extend(Preset::from_text(value)),
                 "window" => {
                     let size: Vec<f32> = value.split('x').filter_map(|part| part.parse().ok()).collect();
                     if let &[width, height] = &size[..]
@@ -837,6 +936,7 @@ impl Settings {
             ("bleed width", &self.bleed_width.to_string()),
             ("mail summary leaves out", &self.mail_leaves_out.iter().map(|field| field.key()).collect::<Vec<_>>().join(" ")),
             ("keep vector", yes_no(saving.keep_vector)),
+            ("single keep vector", yes_no(saving.keep_vector_single)),
             ("files width", &self.files_width.to_string()),
             ("version seen", &self.seen_version),
             ("look for updates", yes_no(self.look_for_updates)),
@@ -917,6 +1017,9 @@ impl Settings {
         for own in &self.own_themes {
             text.push_str(&format!("own theme={}\n", own.to_text()));
         }
+        for preset in &self.presets {
+            text.push_str(&format!("single preset={}\n", preset.to_text()));
+        }
         text
     }
 }
@@ -966,6 +1069,7 @@ mod tests {
                 keep_rgb: true,
                 pms_100_white: true,
                 keep_vector: true,
+                keep_vector_single: true,
                 marked: Some(Marked {
                     output: Output { mask: false, together: true, ..Output::BOTH },
                     apart: true,
@@ -999,6 +1103,10 @@ mod tests {
             own_themes: ["Natt", "Dag = lys"]
                 .map(|name| Own { name: name.into(), colours: [[1, 2, 3], [4, 5, 6], [7, 8, 9], [250; 3], [0; 3]] })
                 .into(),
+            presets: vec![
+                Preset { name: "Sørhaug = 2 lag".into(), output: Output { together: true, path: true, ..Output::BOTH }, apart: false, apart_files: false, keep_vector: true },
+                Preset { name: "Bare maske".into(), output: Output { bleed: false, trim: true, close: true, ..Output::BOTH }, apart: true, apart_files: true, keep_vector: false },
+            ],
             window: Window { size: [1300.5, 900.0], maximised: true, place: Some([-8.0, 120.0]) },
             bad: BadBar { shown: false, single: true, width: 512.5, follow: false, auto: AutoFix::All, close_ups: 3, close_up: 150.0, whole: 90.0 },
         };
@@ -1031,6 +1139,14 @@ mod tests {
         assert!(!old.bleed.bleed && old.bleed.close && old.vector.together && old.vector.close);
         assert_eq!(old.single, Output { original: true, close: true, ..Output::BOTH });
         assert_eq!(Settings::parse("new logo sizes=9\nnew logo size=tall x 2").new_logos, NewLogos { count: 4, ..Default::default() });
+        // A preset that is broken is left out, and one puts its settings in place of those of Single logo.
+        assert!(Settings::parse("single preset=yyn Kort\nsingle preset=yynnnnnnnnn  \nsingle preset=").presets.is_empty());
+        let preset = &settings.presets[1];
+        let mut saving = Saving::default();
+        preset.apply(&mut saving);
+        assert_eq!((saving.single, saving.apart_single, saving.apart_single_files, saving.keep_vector_single), (preset.output, true, true, false));
+        assert_eq!(saving.bleed, Saving::default().bleed);
+        assert_eq!(preset.about(), "Mask, each logo as a separate file, no empty space around it");
         // One from before the window had to be larger grows a little.
         assert_eq!(Settings::parse("window=900x700").window.size, [SMALLEST_WINDOW[0], 700.0]);
     }
@@ -1043,6 +1159,10 @@ mod tests {
         assert_eq!(saving.place(art, "", 1), Path::new(r"C:\jobb\del 1.pdf"));
         assert_eq!(saving.place(art, "_mask", 2), Path::new(r"C:\jobb\del 1_mask 2.pdf"));
         assert_eq!(saving.place(Path::new("original.pdf"), " bleed", 1), Path::new("original bleed.pdf"));
+        set_save_name(Path::new(r"C:\jobb\IMG_2231.pdf"), "  Sørhaug: logo  ");
+        assert_eq!(saving.place(Path::new(r"C:\jobb\IMG_2231.pdf"), " bleed", 1), Path::new(r"C:\jobb\Sørhaug logo bleed.pdf"));
+        set_save_name(Path::new(r"C:\jobb\IMG_2231.pdf"), "IMG_2231");
+        assert_eq!(save_name(Path::new(r"C:\jobb\IMG_2231.pdf")), None);
         saving.grouped = true;
         assert_eq!(saving.place(art, " bleed", 1), Path::new(r"C:\jobb\del 1\del 1 bleed.pdf"));
         saving.folder = Some(r"D:\ut".into());

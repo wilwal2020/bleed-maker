@@ -99,6 +99,8 @@ struct Slot {
     kept: Option<Size>,
     /// What tells apart the lassos and parts with settings of their own.
     extra: u64,
+    /// The outline the file has from Touch-up.
+    ring: Option<crate::ring::Ring>,
 }
 
 struct Outcome {
@@ -111,13 +113,13 @@ const KEEP_OTHER: usize = 12_000_000;
 
 impl Slot {
     fn new(number: u64, size: Size, fix: Fix) -> Self {
-        Self { number, size, made: None, other: None, failed: None, fix, back: false, found: None, outline: None, original: false, like: None, kept: None, extra: 0 }
+        Self { number, size, made: None, other: None, failed: None, fix, back: false, found: None, outline: None, original: false, like: None, kept: None, extra: 0, ring: None }
     }
 
     fn choices(&self, trim: bool) -> Choices {
         match self.back {
-            true => Choices { size: self.size, fix: Fix::nothing(0), trim, like: self.like, extra: 0 },
-            false => Choices { size: self.size, fix: self.fix, trim, like: self.like, extra: self.extra },
+            true => Choices { size: self.size, fix: Fix::nothing(0), trim, like: self.like, extra: 0, ring: self.ring },
+            false => Choices { size: self.size, fix: self.fix, trim, like: self.like, extra: self.extra, ring: self.ring },
         }
     }
 
@@ -241,6 +243,9 @@ pub struct SingleMode {
     known: std::collections::BTreeMap<PathBuf, Before>,
     /// Sizes that files are to start with, once they are open.
     wished: std::collections::HashMap<PathBuf, Vec<crate::mail_sum::Wish>>,
+    /// The sizes a mail asked for a file with more than one, which can be for different
+    /// logos in it: to give each image separated from it one of them. Whether each is used.
+    mail_sizes: std::collections::HashMap<PathBuf, (Vec<crate::mail_sum::Wish>, Vec<bool>)>,
     /// The group of logos that was clicked last, for Shift and a click on another to join
     /// them: a place in it, from 0 to 1 across and down the logo.
     group_pick: Option<(PathBuf, [f32; 2])>,
@@ -253,6 +258,9 @@ pub struct SingleMode {
     pub ai_wish: Option<(PathBuf, Option<usize>)>,
     /// Those that are being cleaned up.
     pub cleaning: Vec<(PathBuf, Option<usize>)>,
+    /// How far each logo being cleaned up has come, as the AI tab says: what is happening
+    /// and how much is done.
+    pub cleaning_progress: Vec<(PathBuf, Option<usize>, String, f32)>,
 }
 
 /// Where the logos are on a size, by the picture of the size, once that is found.
@@ -301,11 +309,13 @@ impl SingleMode {
             history: Vec::new(),
             known: std::collections::BTreeMap::new(),
             wished: std::collections::HashMap::new(),
+            mail_sizes: std::collections::HashMap::new(),
             group_pick: None,
             boxing: None,
             pieces: Pieces::new(),
             ai_wish: None,
             cleaning: Vec::new(),
+            cleaning_progress: Vec::new(),
         }
     }
 
@@ -379,10 +389,32 @@ impl SingleMode {
         crate::parts::put_after(&mut self.items, files, source, |item| &item.path);
     }
 
+    /// The sizes a mail asked for this file, by name, and whether an image separated from it
+    /// has each one already.
+    pub fn mail_sizes(&self, file: &Path) -> Vec<(String, bool)> {
+        let Some((wishes, used)) = self.mail_sizes.get(file) else { return Vec::new() };
+        wishes.iter().zip(used).map(|(wish, used)| (wish.name(), *used)).collect()
+    }
+
+    /// An image separated from `from` gets that one of its sizes from the mail, alone, once
+    /// it is open.
+    pub fn separated_in_size(&mut self, from: &Path, file: &Path, at: usize) {
+        let Some((wishes, used)) = self.mail_sizes.get_mut(from) else { return };
+        let Some(wish) = wishes.get(at) else { return };
+        used[at] = true;
+        self.wished.insert(file.to_owned(), vec![*wish]);
+        if let Some(item) = self.items.iter_mut().find(|item| item.path == file) {
+            item.slots.clear();
+        }
+    }
+
     /// Adds files that are to have these sizes, as a mail asked for.
     pub fn add_in_sizes(&mut self, files: Vec<PathBuf>, wishes: Vec<crate::mail_sum::Wish>) {
         for file in &files {
             self.wished.insert(file.clone(), wishes.clone());
+            if wishes.len() > 1 {
+                self.mail_sizes.insert(file.clone(), (wishes.clone(), vec![false; wishes.len()]));
+            }
             // One that is open already starts again in these sizes.
             if let Some(item) = self.items.iter_mut().find(|item| item.path == *file) {
                 item.slots.clear();
@@ -465,8 +497,9 @@ impl SingleMode {
                 item.parts_of = of;
             }
             let extra = item.extra.key();
+            let ring = crate::ring::of(&item.path);
             for slot in &mut item.slots {
-                (slot.like, slot.extra) = (largest, extra);
+                (slot.like, slot.extra, slot.ring) = (largest, extra, ring);
             }
         }
         for slot in self.items.iter_mut().flat_map(|item| &mut item.slots) {
@@ -789,7 +822,8 @@ impl SingleMode {
             this: self.place().is_some_and(|at| self.items[at].status.can_save()),
             hidden: &mut settings.hide_saving[1],
             bleed: None,
-            keep_vector: None,
+            keep_vector: Some(&mut settings.saving.keep_vector_single),
+            presets: Some(&mut settings.presets),
         }
     }
 
@@ -852,6 +886,14 @@ impl SingleMode {
         {
             let file = self.items[at].path.clone();
             self.save(settings, |item| item.path == file && item.status.can_save());
+        } else if let Some(preset) = pressed.preset.and_then(|at| settings.presets.get(at))
+            && let Some(at) = self.place()
+        {
+            // Only this file, the way the preset says, and the settings stay as they are.
+            let mut own = settings.clone();
+            preset.apply(&mut own.saving);
+            let file = self.items[at].path.clone();
+            self.save(&own, |item| item.path == file && !item.is_broken());
         }
         pressed.changed
     }
@@ -1367,6 +1409,7 @@ impl SingleMode {
                 ui.add_space(8.0);
                 clean = ai_button(ui, cleaning, "Cleans up the logo with AI and takes away its background, in a new copy of the file. Costs about 0,50 to 1,30 kr");
             });
+            cleaning_bar(ui, &self.cleaning_progress, &item.path, None);
             ui.add_space(4.0);
             let after = fix_controls(ui, after, settings, self.wheel, None, slot.outline, &mut pick, Some(&mut self.lassoing));
             if sizes > 1 {
@@ -1455,6 +1498,7 @@ impl SingleMode {
                 let about = "Cleans up this part with AI, takes away its background and puts it back where it was, in a new copy of the file. Costs about 0,50 to 1,30 kr";
                 clean = ai_button(ui, cleaning, about);
             });
+            cleaning_bar(ui, &self.cleaning_progress, &item.path, Some(part));
             ui.add_space(4.0);
             fix_controls(ui, after, settings, self.wheel, None, None, &mut pick, None)
         });
@@ -1730,6 +1774,51 @@ fn part_at(slots: &[Slot], places: &[(u64, Rect, Rect, Spot, [usize; 4])], point
 
 // ------------------------------------------------------------------ bad bleed
 
+/// Small arrows beside a number, one above the other. Gives true when the upper one is
+/// clicked, false for the lower one.
+fn step_arrows(ui: &mut Ui, on: bool, can_up: bool, can_down: bool) -> Option<bool> {
+    let mut clicked = None;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+        for up in [true, false] {
+            let able = on && if up { can_up } else { can_down };
+            let sense = if able { egui::Sense::click() } else { egui::Sense::hover() };
+            let (half, response) = ui.allocate_exact_size(egui::vec2(18.0, 14.0), sense);
+            let visuals = if able { ui.style().interact(&response) } else { &ui.visuals().widgets.noninteractive };
+            let fill = if able && response.hovered() { visuals.bg_fill } else { ui.visuals().widgets.inactive.weak_bg_fill };
+            ui.painter().rect(half.shrink(0.5), 1.0, fill, visuals.bg_stroke, egui::StrokeKind::Inside);
+            let c = half.center();
+            let (w, h) = (4.0, 2.5);
+            let points = match up {
+                true => vec![egui::pos2(c.x - w, c.y + h), egui::pos2(c.x + w, c.y + h), egui::pos2(c.x, c.y - h)],
+                false => vec![egui::pos2(c.x - w, c.y - h), egui::pos2(c.x + w, c.y - h), egui::pos2(c.x, c.y + h)],
+            };
+            let colour = if able { visuals.fg_stroke.color } else { ui.visuals().weak_text_color() };
+            ui.painter().add(egui::Shape::convex_polygon(points, colour, egui::Stroke::NONE));
+            let about = if up { "0.1 cm larger" } else { "0.1 cm smaller" };
+            let response = response.on_hover_text(about);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, able, about));
+            if response.clicked() {
+                clicked = Some(up);
+            }
+        }
+    });
+    clicked
+}
+
+/// How far the AI clean-up of this logo, or of this part of it, has come, under its button.
+fn cleaning_bar(ui: &mut Ui, all: &[(PathBuf, Option<usize>, String, f32)], file: &Path, part: Option<usize>) {
+    let Some((_, _, text, done)) = all.iter().find(|(of, which, ..)| of == file && *which == part) else { return };
+    ui.add_space(6.0);
+    ui.label(RichText::new(text.as_str()).small().weak());
+    let (bar, _) = ui.allocate_exact_size(egui::vec2(ui.available_width().min(360.0), 4.0), egui::Sense::hover());
+    let mut filled = bar;
+    filled.set_width(bar.width() * done.clamp(0.0, 1.0));
+    ui.painter().rect_filled(bar, 2.0, look(ui).edge);
+    ui.painter().rect_filled(filled, 2.0, look(ui).accent);
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+}
+
 /// The button that cleans up a logo with AI and puts it back.
 fn ai_button(ui: &mut Ui, cleaning: bool, about: &str) -> bool {
     let text = if cleaning { "Cleaning up…" } else { "Clean up with AI" };
@@ -1943,6 +2032,12 @@ fn size_controls(ui: &mut Ui, name: &str, can_go: bool, slot: &mut Slot, source:
         let field = ui.add_enabled_ui(!*original, |ui| ui.add_sized([92.0, 28.0], field)).inner;
         field.widget_info(|| egui::WidgetInfo::labeled(egui::Role::SpinButton, true, format!("{name} in cm")));
         field.on_hover_text(format!("Click to type, or drag. At most {} cm for this logo", short(most)));
+        ui.add_space(-ui.spacing().item_spacing.x + 2.0);
+        if let Some(up) = step_arrows(ui, !*original, size.cm < most, size.cm > least) {
+            // A millimetre at a time, onto the next one.
+            let tenths = (size.cm * 10.0).round() + if up { 1.0 } else { -1.0 };
+            size.cm = (tenths / 10.0).clamp(least, most);
+        }
         ui.add_space(4.0);
         for (tall, text) in [(true, "tall"), (false, "wide")] {
             if ui.radio(size.tall == tall, text).clicked() && size.tall != tall {

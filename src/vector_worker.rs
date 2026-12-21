@@ -80,8 +80,12 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
                 Command::Keep { files, mode } => {
                     let (mut kept, mut problem) = (Vec::new(), None);
                     for todo in files {
+                        let from = todo.file.clone();
                         match unless_it_breaks(|| keep_drawing(&todo.file.clone(), &*draw(todo)?)) {
-                            Ok(file) => kept.push(file),
+                            Ok(file) => {
+                                crate::ring::pass_on(&from, &file);
+                                kept.push(file);
+                            }
                             Err(why) => problem = Some(why),
                         }
                     }
