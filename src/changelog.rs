@@ -30,6 +30,18 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.17.3",
+        hero: "The Atom",
+        date: "22 December 2026",
+        changes: &[change(
+            "Each file from a mail gets its own sizes",
+            "When a mail asks for different sizes for different files, Bring in as single logo gives each file its \
+             own. Before, it used the sizes in the settings for all of them. Hold the pointer over the button to see \
+             which file gets what. A size the mail gives without saying which file it is for goes to the files it says \
+             nothing else about, and files without any size get those in the settings.",
+        )],
+    },
+    Release {
         version: "1.17.2",
         hero: "Doorman",
         date: "22 December 2026",

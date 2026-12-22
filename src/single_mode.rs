@@ -407,9 +407,15 @@ impl SingleMode {
         }
     }
 
-    /// Adds files that are to have these sizes, as a mail asked for.
-    pub fn add_in_sizes(&mut self, files: Vec<PathBuf>, wishes: Vec<crate::mail_sum::Wish>) {
-        for file in &files {
+    /// Adds files with the sizes a mail asked for each. Those without any get the usual ones.
+    pub fn add_in_sizes(&mut self, files: Vec<(PathBuf, Vec<crate::mail_sum::Wish>)>) {
+        for (file, wishes) in &files {
+            // What an earlier mail asked for is over.
+            self.wished.remove(file);
+            self.mail_sizes.remove(file);
+            if wishes.is_empty() {
+                continue;
+            }
             self.wished.insert(file.clone(), wishes.clone());
             if wishes.len() > 1 {
                 self.mail_sizes.insert(file.clone(), (wishes.clone(), vec![false; wishes.len()]));
@@ -419,7 +425,7 @@ impl SingleMode {
                 item.slots.clear();
             }
         }
-        self.add(files);
+        self.add(files.into_iter().map(|(file, _)| file).collect());
     }
 
     pub fn add(&mut self, files: Vec<PathBuf>) {
@@ -2349,6 +2355,32 @@ mod tests {
         mode.note_changes();
         mode.undo();
         assert!(mode.items[0].extra.joins.is_empty());
+    }
+
+    #[test]
+    fn files_of_a_mail_start_with_their_own_sizes() {
+        let files = ["logo", "one", "two"].map(|name| std::env::temp_dir().join(format!("bleed-maker-wished-{name}-{}.png", std::process::id())));
+        for file in &files {
+            image::RgbaImage::from_pixel(600, 300, image::Rgba([20, 60, 200, 255])).save(file).unwrap();
+        }
+        let (ctx, mut settings) = (Context::default(), Settings::default());
+        settings.new_logos.count = 2;
+        settings.new_logos.sizes[0] = NewSize { fixed: true, tall: false, cm: 11.0, bleed: 0.6 };
+        settings.new_logos.sizes[1] = NewSize { fixed: true, tall: false, cm: 30.0, bleed: 0.6 };
+        let wide = |cm| crate::mail_sum::Wish { width: Some(cm), height: None };
+        let mut mode = SingleMode::new(&ctx);
+        let [logo, one, two] = files.clone();
+        mode.add_in_sizes(vec![(logo.clone(), vec![wide(24.0), wide(10.0)]), (one, vec![wide(20.0)]), (two, Vec::new())]);
+        finish(&mut mode, &settings);
+        let sizes = |mode: &SingleMode| -> Vec<Vec<f32>> { mode.items.iter().map(|item| item.slots.iter().map(|slot| slot.size.cm).collect()).collect() };
+        assert_eq!(sizes(&mode), [vec![24.0, 10.0], vec![20.0], vec![11.0, 30.0]]);
+        assert_eq!(mode.mail_sizes(&logo).len(), 2);
+        // Brought in again without sizes, it gets the usual ones.
+        mode.add_in_sizes(vec![(logo.clone(), Vec::new())]);
+        finish(&mut mode, &settings);
+        assert_eq!(sizes(&mode)[2], [11.0, 30.0]);
+        assert!(mode.mail_sizes(&logo).is_empty());
+        files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
     }
 
     #[test]

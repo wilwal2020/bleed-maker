@@ -112,8 +112,16 @@ pub enum Suggestion {
 }
 
 impl Suggestion {
-    pub fn text(&self) -> String {
-        let file = |file: &Option<String>| file.as_ref().map_or_else(|| "the chosen files".to_owned(), |file| format!("“{file}”"));
+    /// The file it is about, if that is known.
+    pub fn file(&self) -> Option<&str> {
+        let (Suggestion::Single { file, .. } | Suggestion::Bleed { file }) = self;
+        file.as_deref()
+    }
+
+    /// `others` is whether some of the chosen files have a suggestion of their own.
+    pub fn text(&self, others: bool) -> String {
+        let chosen = if others { "the other files" } else { "the chosen files" };
+        let file = |file: &Option<String>| file.as_ref().map_or_else(|| chosen.to_owned(), |file| format!("“{file}”"));
         match self {
             Suggestion::Single { file: name, sizes } => {
                 let sizes: Vec<String> = sizes.iter().map(|size| size.name()).collect();
@@ -124,7 +132,20 @@ impl Suggestion {
     }
 }
 
-fn and_list(items: &[String]) -> String {
+/// The sizes that suggestions have for a file: its own, or else those that aren't about a
+/// file that is known. Nothing for a file that is only to get bleed.
+pub fn sizes_of(suggestions: &[Suggestion], file: &str) -> Vec<Wish> {
+    let sizes = |about: Option<&str>| {
+        suggestions.iter().find_map(|suggestion| match suggestion {
+            Suggestion::Single { sizes, .. } if suggestion.file() == about => Some(sizes.clone()),
+            _ => None,
+        })
+    };
+    let named = suggestions.iter().any(|suggestion| suggestion.file() == Some(file));
+    sizes(if named { Some(file) } else { None }).unwrap_or_default()
+}
+
+pub fn and_list(items: &[String]) -> String {
     match items {
         [] => String::new(),
         [one] => one.clone(),
@@ -187,39 +208,47 @@ impl Summary {
     /// with all of them, and sheets get bleed. `files` are the names of those that can be
     /// used.
     pub fn suggestions(&self, files: &[String]) -> Vec<Suggestion> {
-        let known = |name: &str| -> Option<String> {
+        let known = |name: &str| -> Vec<String> {
             let name = name.trim();
             if name.is_empty() {
-                return None;
+                return Vec::new();
             }
             let same = files.iter().find(|file| file.eq_ignore_ascii_case(name));
             let stem = |file: &str| std::path::Path::new(file).file_stem().map(|stem| stem.to_string_lossy().to_lowercase()).unwrap_or_default();
-            same.or_else(|| files.iter().find(|file| stem(file) == stem(name))).cloned()
+            if let Some(one) = same.or_else(|| files.iter().find(|file| stem(file) == stem(name))) {
+                return vec![one.clone()];
+            }
+            // One order can name more files, as in "a.png, b.png".
+            let name = name.to_lowercase();
+            files.iter().filter(|file| name.contains(&file.to_lowercase())).cloned().collect()
         };
         // When there is only one file, everything is about that one.
         let only = (files.len() == 1).then(|| files[0].clone());
         let mut found: Vec<Suggestion> = Vec::new();
         for order in &self.orders {
-            let file = known(&order.file).or_else(|| only.clone());
+            let named = known(&order.file);
+            let about: Vec<Option<String>> = if named.is_empty() { vec![only.clone()] } else { named.into_iter().map(Some).collect() };
             let wish = Wish { width: order.width.filter(|v| *v > 0.0), height: order.height.filter(|v| *v > 0.0) };
-            if order.sheet {
-                let new = Suggestion::Bleed { file };
-                if !found.contains(&new) {
-                    found.push(new);
+            for file in about {
+                if order.sheet {
+                    let new = Suggestion::Bleed { file };
+                    if !found.contains(&new) {
+                        found.push(new);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            if wish.width.is_none() && wish.height.is_none() {
-                continue;
-            }
-            let same = found.iter_mut().find_map(|suggestion| match suggestion {
-                Suggestion::Single { file: other, sizes } if *other == file => Some(sizes),
-                _ => None,
-            });
-            match same {
-                Some(sizes) if !sizes.contains(&wish) => sizes.push(wish),
-                Some(_) => {}
-                None => found.push(Suggestion::Single { file, sizes: vec![wish] }),
+                if wish.width.is_none() && wish.height.is_none() {
+                    continue;
+                }
+                let same = found.iter_mut().find_map(|suggestion| match suggestion {
+                    Suggestion::Single { file: other, sizes } if *other == file => Some(sizes),
+                    _ => None,
+                });
+                match same {
+                    Some(sizes) if !sizes.contains(&wish) => sizes.push(wish),
+                    Some(_) => {}
+                    None => found.push(Suggestion::Single { file, sizes: vec![wish] }),
+                }
             }
         }
         for suggestion in &mut found {
@@ -423,7 +452,7 @@ mod tests {
                 Suggestion::Bleed { file: Some("Ark 3.pdf".into()) },
             ]
         );
-        assert_eq!(suggestions[0].text(), "Single logo: “Klubblogo.pdf” at 28 cm wide and 8,5 cm wide");
+        assert_eq!(suggestions[0].text(false), "Single logo: “Klubblogo.pdf” at 28 cm wide and 8,5 cm wide");
 
         // Without amounts or delivery.
         let text = summary.text(|field| !matches!(field, Field::Amount | Field::Delivery));
@@ -438,10 +467,34 @@ mod tests {
             ..Default::default()
         };
         let suggestions = summary.suggestions(&["bilde.png".to_owned()]);
-        assert_eq!(suggestions[0].text(), "Single logo: “bilde.png” at 28,6 × 41 cm");
+        assert_eq!(suggestions[0].text(false), "Single logo: “bilde.png” at 28,6 × 41 cm");
         // Without a known file, it is the chosen ones.
         let suggestions = summary.suggestions(&["a.pdf".to_owned(), "b.pdf".to_owned()]);
         assert_eq!(suggestions, [Suggestion::Single { file: None, sizes: vec![Wish { width: Some(28.6), height: Some(41.0) }] }]);
+    }
+
+    #[test]
+    fn every_file_gets_its_own_sizes() {
+        let order = |file: &str, width: f32| Order { file: file.into(), width: Some(width), ..Default::default() };
+        let wide = |cm: f32| Wish { width: Some(cm), height: None };
+        let files = ["logo - vektor.pdf", "image001.png", "image002.png"].map(str::to_owned);
+        // The two pictures are named one by one, in one order, or not at all.
+        let ways = [
+            vec![order("image001.png", 20.0), order("image002.png", 20.0)],
+            vec![order("image001.png, image002.png", 20.0)],
+            vec![order("", 20.0)],
+        ];
+        for pictures in ways {
+            let mut orders = vec![order("logo - vektor.pdf", 24.0), order("logo - vektor.pdf", 10.0)];
+            orders.extend(pictures);
+            let suggestions = Summary { orders, ..Default::default() }.suggestions(&files);
+            let sizes = files.each_ref().map(|file| sizes_of(&suggestions, file));
+            assert_eq!(sizes, [vec![wide(24.0), wide(10.0)], vec![wide(20.0)], vec![wide(20.0)]]);
+        }
+        // Not to a file the mail says something else about, or nothing at all.
+        let sheet = Order { file: "image001.png".into(), sheet: true, ..Default::default() };
+        let suggestions = Summary { orders: vec![order("logo - vektor.pdf", 24.0), sheet], ..Default::default() }.suggestions(&files);
+        assert_eq!(files.each_ref().map(|file| sizes_of(&suggestions, file)), [vec![wide(24.0)], vec![], vec![]]);
     }
 
     #[test]
@@ -533,7 +586,7 @@ mod tests {
                         if round == 0 {
                             let summary = read_answer(&answer).unwrap();
                             println!("    {}", summary.text(|_| true).replace('\n', "\n    "));
-                            println!("    {:?}", summary.suggestions(&files).iter().map(Suggestion::text).collect::<Vec<_>>());
+                            println!("    {:?}", summary.suggestions(&files).iter().map(|suggestion| suggestion.text(false)).collect::<Vec<_>>());
                         }
                     }
                     Ok((status, text)) => println!("{round} {model} {thinking}: {status} {}", String::from_utf8_lossy(&text).chars().take(200).collect::<String>()),

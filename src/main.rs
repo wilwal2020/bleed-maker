@@ -1503,15 +1503,14 @@ impl App {
             match ready {
                 Ready::Add(files, to) => {
                     self.pasted.extend(files.iter().filter(|file| paste::is_pasted(file)).cloned());
-                    // Sizes from a mail are for single logos.
-                    if to.sizes.is_empty() {
-                        self.add_to(to.mode, files);
-                    } else {
-                        self.single.add_in_sizes(files, to.sizes);
-                    }
-                    // To see the new ones. Only mails bring files in as single logos.
+                    // Only mails bring files in as single logos, with the sizes they ask for.
                     if to.mode == Mode::Single {
+                        let sizes = files.iter().map(|file| to.sizes_of(file)).collect::<Vec<_>>();
+                        self.single.add_in_sizes(files.into_iter().zip(sizes).collect());
+                        // To see the new ones.
                         self.go_to(Mode::Single);
+                    } else {
+                        self.add_to(to.mode, files);
                     }
                 }
                 Ready::Problem(why) => self.message = Some((why, Instant::now())),

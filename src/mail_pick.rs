@@ -40,8 +40,8 @@ enum News {
 pub enum Target {
     /// Where files are dropped now.
     Here,
-    /// Single logo, in these sizes.
-    Single(Vec<Wish>),
+    /// Single logo, each in the sizes the mail asks for, if any.
+    Single(Vec<(PathBuf, Vec<Wish>)>),
     /// Add bleed.
     Bleed,
 }
@@ -510,25 +510,35 @@ impl Open {
                         }
                     });
                     let suggestions = summary.suggestions(&self.names());
+                    let named: Vec<String> = suggestions.iter().filter_map(|suggestion| suggestion.file().map(str::to_owned)).collect();
                     if !suggestions.is_empty() {
                         ui.add_space(8.0);
                         ui.horizontal_wrapped(|ui| {
                             for (number, suggestion) in suggestions.into_iter().enumerate() {
-                                let (target, about) = match &suggestion {
-                                    Suggestion::Single { sizes, .. } => (Target::Single(sizes.clone()), "Brings it in to Add bleed as a single logo, with these sizes"),
-                                    Suggestion::Bleed { .. } => (Target::Bleed, "Brings it in to Add bleed"),
+                                let about = match &suggestion {
+                                    Suggestion::Single { .. } => "Brings it in to Add bleed as a single logo, with these sizes",
+                                    Suggestion::Bleed { .. } => "Brings it in to Add bleed",
                                 };
-                                let file = match &suggestion {
-                                    Suggestion::Single { file, .. } | Suggestion::Bleed { file } => file.clone(),
-                                };
-                                let parts: Vec<usize> = match &file {
-                                    Some(name) => self.mail.parts.iter().position(|part| part.name == *name).into_iter().collect(),
-                                    None => (0..self.chosen.len()).filter(|&at| self.chosen[at]).collect(),
+                                let mut others = false;
+                                let parts: Vec<usize> = match suggestion.file() {
+                                    Some(name) => self.mail.parts.iter().position(|part| part.name == name).into_iter().collect(),
+                                    None => {
+                                        let chosen: Vec<usize> = (0..self.chosen.len()).filter(|&at| self.chosen[at]).collect();
+                                        // Those that the mail says something else about aren't meant.
+                                        let meant = |&at: &usize| !named.contains(&self.mail.parts[at].name);
+                                        let rest: Vec<usize> = chosen.iter().copied().filter(meant).collect();
+                                        others = !rest.is_empty() && rest.len() < chosen.len();
+                                        if rest.is_empty() { chosen } else { rest }
+                                    }
                                 };
                                 let followed = self.followed.contains(&number);
-                                let text = if followed { format!("Brought in · {}", suggestion.text()) } else { format!("→  {}", suggestion.text()) };
+                                let text = if followed { format!("Brought in · {}", suggestion.text(others)) } else { format!("→  {}", suggestion.text(others)) };
                                 let button = ui.add_enabled(!followed && !parts.is_empty(), Button::new(text));
                                 if button.on_hover_text(about).on_disabled_hover_text("Brought in").clicked() {
+                                    let target = match &suggestion {
+                                        Suggestion::Single { sizes, .. } => Target::Single(self.in_sizes(&parts, |_| sizes.clone())),
+                                        Suggestion::Bleed { .. } => Target::Bleed,
+                                    };
                                     done = Some(Done::Suggested(target, parts, number));
                                 }
                             }
@@ -540,22 +550,16 @@ impl Open {
         done
     }
 
-    /// The sizes the summary of the mail asks for these parts as single logos, if they are
-    /// the same for all of them.
-    fn single_sizes(&self, chosen: &[usize]) -> Vec<Wish> {
-        let Summing::Done(summary) = &self.summing else { return Vec::new() };
-        let names: Vec<&str> = chosen.iter().map(|&at| self.mail.parts[at].name.as_str()).collect();
-        let mut found: Vec<Vec<Wish>> = Vec::new();
-        for suggestion in summary.suggestions(&self.names()) {
-            if let Suggestion::Single { file, sizes } = suggestion
-                && file.as_deref().is_none_or(|file| names.contains(&file))
-                && !found.contains(&sizes)
-            {
-                found.push(sizes);
-            }
-        }
-        match found.len() {
-            1 => found.remove(0),
+    /// The files of these parts, each with its sizes.
+    fn in_sizes(&self, parts: &[usize], sizes: impl Fn(&str) -> Vec<Wish>) -> Vec<(PathBuf, Vec<Wish>)> {
+        let parts = parts.iter().filter_map(|&at| self.mail.parts.get(at));
+        parts.filter_map(|part| Some((keep_file(&part.name, &part.bytes).ok()?, sizes(&part.name)))).collect()
+    }
+
+    /// What the summary of the mail says could be done, once it is there.
+    fn suggested(&self) -> Vec<Suggestion> {
+        match &self.summing {
+            Summing::Done(summary) => summary.suggestions(&self.names()),
             _ => Vec::new(),
         }
     }
@@ -638,14 +642,16 @@ impl Open {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let chosen: Vec<usize> = (0..self.chosen.len()).filter(|&at| self.chosen[at]).collect();
                 let text = if count == 1 { "Bring in 1 file".into() } else { format!("Bring in {count} files") };
-                let sizes = self.single_sizes(&chosen);
-                let about = match sizes.is_empty() {
-                    true => "Brings them in to Add bleed as single logos, without alignment marks".to_owned(),
-                    false => {
-                        let sizes: Vec<String> = sizes.iter().map(|size| size.name()).collect();
-                        format!("Brings them in to Add bleed as single logos, without alignment marks, in the sizes the mail asks for: {}", sizes.join(", "))
-                    }
-                };
+                let suggested = self.suggested();
+                let mut about = "Brings them in to Add bleed as single logos, without alignment marks".to_owned();
+                let sizes = chosen.iter().map(|&at| (&self.mail.parts[at].name, mail_sum::sizes_of(&suggested, &self.mail.parts[at].name)));
+                let sizes: Vec<String> = sizes
+                    .filter(|(_, sizes)| !sizes.is_empty())
+                    .map(|(name, sizes)| format!("{name}: {}", mail_sum::and_list(&sizes.iter().map(|size| size.name()).collect::<Vec<_>>())))
+                    .collect();
+                if !sizes.is_empty() {
+                    about = format!("{about}, in the sizes the mail asks for:\n{}", sizes.join("\n"));
+                }
                 // In Add bleed, most files of mails are single logos. Elsewhere they go to the tab.
                 let in_bleed = tabs.first().is_some_and(|&(_, open)| open);
                 let wide = vec2(140.0, 36.0);
@@ -661,7 +667,10 @@ impl Open {
                 let close = if self.followed.is_empty() { "Cancel" } else { "Close" };
                 let cancel = ui.add(Button::new(close).min_size(vec2(90.0, 36.0))).clicked();
                 match () {
-                    () if single || enter && in_bleed => done = Some(Done::Bring(Target::Single(sizes), chosen)),
+                    () if single || enter && in_bleed => {
+                        let files = self.in_sizes(&chosen, |name| mail_sum::sizes_of(&suggested, name));
+                        done = Some(Done::Bring(Target::Single(files), chosen));
+                    }
                     () if add || enter => done = Some(Done::Bring(Target::Here, chosen)),
                     () if cancel => done = Some(Done::Cancel),
                     () => {}
@@ -766,6 +775,41 @@ fn tile(ui: &mut Ui, part: &mail::Part, usable: bool, on: bool, picture: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_logos_come_in_with_the_sizes_of_the_mail() {
+        let mut png = Vec::new();
+        let picture = image::RgbaImage::from_pixel(8, 4, image::Rgba([20, 60, 200, 255]));
+        picture.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let names = ["logo", "one", "two"].map(|name| format!("wished {name} {}.png", std::process::id()));
+        let parts = names.iter().map(|name| mail::Part { name: name.clone(), bytes: png.clone(), inline: false }).collect();
+        let order = |file: &str, width: f32| mail_sum::Order { file: file.into(), width: Some(width), ..Default::default() };
+        let orders = vec![order(&names[0], 24.0), order(&names[0], 10.0), order("", 20.0)];
+        let ctx = egui::Context::default();
+        let mut pick = MailPick::new(&ctx);
+        pick.open(PathBuf::from("order.eml"), Mail { parts, ..Mail::default() });
+        pick.waiting[0].summing = Summing::Done(Summary { orders, ..Default::default() });
+        pick.tabs = vec![("Add bleed", true), ("Touch-up", false)];
+        let mut settings = Settings::default();
+        let key = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)));
+        let mut brought = None;
+        for events in [vec![], vec![key]] {
+            let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                let (files, target) = pick.show(ui, settings.backdrop, &mut settings);
+                if !files.is_empty() {
+                    brought = Some((files, target));
+                }
+            }).textures_delta.clear();
+        }
+        let (files, target) = brought.expect("Enter brings them in");
+        let Target::Single(sizes) = target else { panic!("not as single logos") };
+        assert!(files.iter().eq(sizes.iter().map(|(file, _)| file)));
+        let wide: Vec<Vec<f32>> = sizes.iter().map(|(_, sizes)| sizes.iter().filter_map(|size| size.width).collect()).collect();
+        assert_eq!(wide, [vec![24.0, 10.0], vec![20.0], vec![20.0]]);
+        files.iter().for_each(|file| crate::paste::throw_away(file));
+    }
 
     #[test]
     fn a_mail_can_say_that_pms_100_is_white() {

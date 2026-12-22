@@ -30,13 +30,20 @@ use crate::{
     worker::unless_it_breaks,
 };
 
-/// Where files go: a mode, and for a single logo the sizes a mail asked for, if any.
+/// Where files go: a mode, and for single logos the sizes a mail asked for each, if any.
 #[derive(Clone)]
 pub struct To {
     pub mode: Mode,
-    pub sizes: Vec<Wish>,
+    pub sizes: Vec<(PathBuf, Vec<Wish>)>,
     /// Backgrounds of pages can be taken away on the way in, as those of other files in mails.
     pub from_mail: bool,
+}
+
+impl To {
+    /// The sizes that were asked for this file.
+    pub fn sizes_of(&self, file: &Path) -> Vec<Wish> {
+        self.sizes.iter().find(|(other, _)| other == file).map(|(_, sizes)| sizes.clone()).unwrap_or_default()
+    }
 }
 
 /// What can happen to files that are brought in.
@@ -177,7 +184,7 @@ impl Pages {
             && let Some(chooser) = self.waiting.pop_front()
             && add
         {
-            let (file, to) = (chooser.file.clone(), chooser.to.clone());
+            let (file, mut to) = (chooser.file.clone(), chooser.to.clone());
             let pages: Vec<u32> = chooser.chosen.iter().copied().collect();
             self.busy += 1;
             // Those that were seen to have none needn't be looked at again.
@@ -192,6 +199,9 @@ impl Pages {
                         Ok(())
                     });
                 }
+                // Every page is wanted in the sizes of the PDF it is from.
+                let sizes = to.sizes_of(&file);
+                to.sizes = made.iter().flatten().map(|page| (page.clone(), sizes.clone())).collect();
                 Some(News::Taken(made, to))
             });
         }
