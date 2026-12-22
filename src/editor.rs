@@ -15,6 +15,7 @@ use eframe::egui::{
     self, Button, Color32, CursorIcon, Key, Label, Layout, PointerButton, Pos2, Rect, Response, RichText, Sense, Shape, Slider,
     Stroke, StrokeKind, Ui, Vec2, vec2,
 };
+use rayon::prelude::*;
 
 use crate::{
     settings::Hold,
@@ -188,8 +189,8 @@ fn work(todo: &Receiver<Todo>, tell: &Sender<News>, wake: &(impl Fn() + Clone + 
                     base = Some(Base { file, keep_rgb, left_out, sheet });
                 }
                 let Some(Base { sheet, .. }) = &base else { continue };
-                let colours: Vec<_> = sheet.pixels.iter().map(|&[c, m, y, k, _]| [c, m, y, k]).collect();
-                let opacity: Vec<u8> = sheet.pixels.iter().map(|pixel| pixel[4]).collect();
+                let colours: Vec<_> = sheet.pixels.par_iter().map(|&[c, m, y, k, _]| [c, m, y, k]).collect();
+                let opacity: Vec<u8> = sheet.pixels.par_iter().map(|pixel| pixel[4]).collect();
                 let Some(place) = pixel_at([sheet.width, sheet.height], [x, y]) else { continue };
                 let found = edit::click_at(sheet.width, &colours, &opacity, |ink| sheet.seen(ink), &cut, place);
                 let _ = tell.send(News::Found(found));
@@ -575,7 +576,6 @@ impl Editor {
         }
     }
 
-    /// Forgets what is selected.
     /// What is selected gets no bleed.
     fn no_bleed(&mut self) {
         if self.closed {
@@ -586,6 +586,7 @@ impl Editor {
         }
     }
 
+    /// Forgets what is selected.
     fn let_go(&mut self) {
         self.more.clear();
         self.start_again();
@@ -1420,8 +1421,6 @@ impl Editor {
     }
 }
 
-/// Without settings that do nothing.
-/// The part of an outline that is on the sheet, from 0 to 1 across and down.
 /// A small sign beside the pointer, for what a click does.
 #[derive(Clone, Copy)]
 pub enum Badge {
@@ -1511,6 +1510,7 @@ fn outline_box(outline: &[[f32; 2]]) -> [f32; 4] {
     outline.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |[l, t, r, b], &[x, y]| [l.min(x), t.min(y), r.max(x), b.max(y)])
 }
 
+/// The part of an outline that is on the sheet, from 0 to 1 across and down.
 fn on_sheet_only(outline: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let mut kept = outline.to_vec();
     // One side of the sheet after the other.
@@ -1533,6 +1533,7 @@ fn on_sheet_only(outline: &[[f32; 2]]) -> Vec<[f32; 2]> {
     kept
 }
 
+/// Without settings that do nothing.
 fn tidy(edits: &Edits) -> Edits {
     if edits.cut.points.is_empty() { Edits { cut: Cut::default(), ..edits.clone() } } else { edits.clone() }
 }
@@ -1544,7 +1545,6 @@ fn wide_button(ui: &mut Ui, on: bool, text: &str) -> bool {
     ui.add_enabled_ui(on, |ui| ui.add_sized(size, button)).inner.clicked()
 }
 
-/// One of the tools. `why` tells why it can't be used now.
 /// A button in the tool bar that isn't a tool: a square with an icon.
 pub fn bar_button(ui: &mut Ui, on: bool, name: &str, about: &str, icon: impl FnOnce(&Ui, Pos2, Color32)) -> Response {
     let size = Vec2::splat(ui.available_width());
@@ -1564,6 +1564,7 @@ pub fn bar_button(ui: &mut Ui, on: bool, name: &str, about: &str, icon: impl FnO
     })
 }
 
+/// One of the tools. `why` tells why it can't be used now.
 fn tool_button(ui: &mut Ui, kind: Kind, on: bool, why: Option<&str>) -> Response {
     let size = Vec2::splat(ui.available_width());
     let (place, response) = ui.allocate_exact_size(size, if why.is_none() { Sense::click() } else { Sense::hover() });

@@ -221,7 +221,6 @@ pub struct SingleMode {
     drawing: Option<(u64, Vec<[f32; 2]>)>,
     /// The room for one size in the window, for how close to zoom to a close-up.
     room: Vec2,
-    /// Close-ups of bad bleed: of which result, and the pictures.
     /// Whether changes go to every size from now on, once that was ticked or unticked.
     pub every_size: Option<bool>,
     /// Something to say for a moment.
@@ -780,7 +779,6 @@ impl SingleMode {
 
     // --------------------------------------------------------------- screens
 
-    /// The list of logos and what to save.
     /// How many files there are, and how they are.
     pub fn statuses(&self) -> impl Iterator<Item = &Status> {
         self.items.iter().map(|item| &item.status)
@@ -828,6 +826,7 @@ impl SingleMode {
     }
 
     /// The list of files. `shown` is whether the file on the screen is one of these.
+    /// The list of logos and what to save.
     pub fn list(&mut self, ui: &mut Ui, settings: &Settings, height: f32, shown: bool) -> Option<Picked> {
         let rows = self.items.iter().map(|item| Row {
             path: &item.path,
@@ -1531,13 +1530,14 @@ impl SingleMode {
         ui.ctx().request_repaint();
     }
 
-    /// Cuts a logo out of a file, or one part of it, to be cleaned up with AI.
-    pub fn cut_for_ai(&self, file: &Path, part: Option<usize>) -> Result<(crate::part_ai::Job, crate::gemini::Size), String> {
+    /// What cuts a logo out of a file, or one part of it, to be cleaned up with AI. That
+    /// takes a while, so it is for another thread.
+    pub fn cut_for_ai(&self, file: &Path, part: Option<usize>) -> Result<impl FnOnce() -> Result<(crate::part_ai::Job, crate::gemini::Size), String> + Send + use<>, String> {
         let item = self.items.iter().find(|item| item.path == file).ok_or("This file is no longer in the list")?;
         let source = item.source.clone().ok_or("This file isn't open yet")?;
         let largest = largest_slot(&item.slots).and_then(|slot| slot.made.as_ref()).ok_or("Wait until the logo is made")?;
-        let made = &largest.made;
-        crate::part_ai::cut(file, source, &made.logos, made.logo, part)
+        let (file, logos, logo) = (file.to_owned(), largest.made.logos.clone(), largest.made.logo);
+        Ok(move || crate::part_ai::cut(&file, source, &logos, logo, part))
     }
 
     /// Puts a new file in the place of another, with the same sizes. Parts with settings of
@@ -1571,8 +1571,6 @@ impl SingleMode {
     }
 }
 
-/// The size and part of the logo under the pointer, as a part of the largest size, when
-/// the logo has more than one part.
 /// The sizes on screen, to join their logos into groups.
 struct Groups<'a> {
     places: &'a [(u64, Rect, Rect, Spot, [usize; 4])],
@@ -1761,6 +1759,8 @@ impl Groups<'_> {
     }
 }
 
+/// The size and part of the logo under the pointer, as a part of the largest size, when
+/// the logo has more than one part.
 fn part_at(slots: &[Slot], places: &[(u64, Rect, Rect, Spot, [usize; 4])], pointer: Pos2, pixels: f32) -> Option<(u64, usize)> {
     let (number, .., place, _) = places.iter().find(|(_, strip, area, ..)| strip.intersect(*area).contains(pointer))?;
     let made = &slots.iter().find(|slot| slot.number == *number)?.made.as_ref()?.made;

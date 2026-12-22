@@ -38,7 +38,6 @@ pub struct Page {
     pub unsaved: bool,
     /// What is being typed for a colour of a theme.
     typed: Option<(usize, String)>,
-    /// The version number was clicked, to see what is new.
     /// Whether to ask if the theme should really go.
     deleting: bool,
     /// For how many frames to scroll to the colours of a theme that was just chosen.

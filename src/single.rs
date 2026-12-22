@@ -2,7 +2,7 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use rayon::prelude::*;
@@ -259,14 +259,9 @@ impl Source {
         lasso::edge_colour(self.preview.sheet(), &on_logo(points, self.logo))
     }
 
-    /// The logo at the chosen size, on a page with room for its bleed, and where it is
-    /// on that.
-    pub fn place(&self, choices: &Choices) -> Result<(Sheet, [usize; 4]), String> {
-        self.place_on_page(choices).map(|(sheet, logo, _)| (sheet, logo))
-    }
-
-    /// The same, with where the page of the file is on it, as `write::Vector` has it:
-    /// pixels for a point of the page, and where its top left corner is.
+    /// The logo at the chosen size, on a page with room for its bleed, where it is on that,
+    /// and where the page of the file is on it, as `write::Vector` has it: pixels for a point
+    /// of the page, and where its top left corner is.
     pub fn place_on_page(&self, choices: &Choices) -> Result<(Sheet, [usize; 4], [f64; 3]), String> {
         let mut dpi = self.dpi;
         let own_size = self.logo_size();
@@ -364,15 +359,25 @@ pub struct Placed {
     sheet: Sheet,
     logo: [usize; 4],
     page: [f64; 3],
-    mask: Mask,
+    /// Only traced once it is asked for: a smaller size has the path of the largest.
+    mask: OnceLock<Mask>,
     pub logos: Arc<Logos>,
 }
 
 impl Placed {
     pub fn new(source: &Source, choices: &Choices) -> Result<Self, String> {
         let (sheet, logo, page) = source.place_on_page(choices)?;
-        let (mask, logos) = rayon::join(|| Arc::new(trace_mask(&sheet)), || Arc::new(Logos::find(&sheet)));
-        Ok(Self { size: choices.size, trim: choices.trim, ring: choices.ring, sheet, logo, page, mask, logos })
+        let logos = Arc::new(Logos::find(&sheet));
+        Ok(Self { size: choices.size, trim: choices.trim, ring: choices.ring, sheet, logo, page, mask: OnceLock::new(), logos })
+    }
+
+    fn mask(&self) -> &Mask {
+        self.mask.get_or_init(|| Arc::new(trace_mask(&self.sheet)))
+    }
+
+    /// Before it gets bleed.
+    pub fn sheet(&self) -> &Sheet {
+        &self.sheet
     }
 
     /// Whether it is the one for these choices. What is done at the edge makes no
@@ -386,19 +391,24 @@ impl Placed {
     }
 
     pub fn make(&self, choices: &Choices, extra: &Extra) -> Made {
-        self.make_with(choices, choices.fix, extra, &Some, 1.0)
+        let bled = || Preview::new(self.with_bleed(pixels(choices.size.bleed), choices.fix, extra, &Some, 1.0));
+        let (mask, after) = rayon::join(|| self.mask().clone(), bled);
+        self.made(choices, after, mask, &Some)
     }
 
-    /// The same with another fix than the one chosen. `to_largest` gives the part of the
-    /// largest size that a part is, for its own settings, and what counts in pixels is
+    /// Its sheet with this much bleed, in pixels, and this fix. `to_largest` gives the part of
+    /// the largest size that a part is, for its own settings, and what counts in pixels is
     /// this many times as large.
-    fn make_with(&self, choices: &Choices, fix: Fix, extra: &Extra, to_largest: &(dyn Fn(usize) -> Option<usize> + Sync), times: f64) -> Made {
+    fn with_bleed(&self, width: f32, fix: Fix, extra: &Extra, to_largest: &(dyn Fn(usize) -> Option<usize> + Sync), times: f64) -> Sheet {
         let mut sheet = self.sheet.clone();
-        let width = pixels(choices.size.bleed);
         add_bleed(&mut sheet, width, &self.logos, &self.fixes(fix, &extra.parts, to_largest, times));
         self.add_lassos(&mut sheet, width, &extra.lassos, times);
+        sheet
+    }
+
+    fn made(&self, choices: &Choices, after: Preview, mask: Mask, to_largest: &(dyn Fn(usize) -> Option<usize> + Sync)) -> Made {
         let to_largest = (0..self.logos.count()).map(to_largest).collect();
-        Made { choices: *choices, after: Arc::new(Preview::new(sheet)), mask: self.mask.clone(), logo: self.logo, page: self.page, logos: self.logos.clone(), to_largest }
+        Made { choices: *choices, after: Arc::new(after), mask, logo: self.logo, page: self.page, logos: self.logos.clone(), to_largest }
     }
 
     /// Gives what is inside each lasso an outline of one colour, also in the bleed.
@@ -436,7 +446,11 @@ impl Placed {
             let distance = |at: &[f64; 2]| (at[0] - x).hypot(at[1] - y);
             (0..large_middles.len()).min_by(|a, b| distance(&large_middles[*a]).total_cmp(&distance(&large_middles[*b])))
         };
-        let mut made = self.make_with(choices, scaled(choices.fix, 1.0 / rx), extra, &to_largest, 1.0 / rx);
+        // The bleed of the large one is as wide as this one's, in its own pixels.
+        let width = pixels(choices.size.bleed);
+        let small = || self.with_bleed(width, scaled(choices.fix, 1.0 / rx), extra, &to_largest, 1.0 / rx);
+        let wide = || large.with_bleed(width * rx as f32, choices.fix, extra, &Some, 1.0);
+        let ((mut sheet, wide), large_mask) = rayon::join(|| rayon::join(small, wide), || large.mask());
         // The path is that of the large one too, made smaller, so that a small size keeps
         // all that the large one has, also details too small to trace at its own size.
         let place = |[x, y]: [f64; 2]| [sl + (x - ll) / rx, st + (y - lt) / ry];
@@ -451,13 +465,7 @@ impl Placed {
                 })
                 .collect(),
         };
-        made.mask = Arc::new(large.mask.iter().map(smaller).collect());
-        // As wide as this one's, in the pixels of the large one.
-        let mut wide = large.sheet.clone();
-        let width = pixels(choices.size.bleed) * rx as f32;
-        add_bleed(&mut wide, width, &large.logos, &large.fixes(choices.fix, &extra.parts, &Some, 1.0));
-        large.add_lassos(&mut wide, width, &extra.lassos, 1.0);
-        let mut sheet = made.after.sheet().clone();
+        let mask = Arc::new(large_mask.iter().map(smaller).collect());
         let (w, lw, lh) = (sheet.width, wide.width, wide.height);
         let own = &self.sheet.pixels;
         let at_edge = choices.fix.clean > 0 || choices.fix.skip > 0 || choices.fix.solid.is_some() || !extra.lassos.is_empty() || !extra.parts.is_empty();
@@ -501,8 +509,9 @@ impl Placed {
                 pixel[4] = pixel[4].max(covered);
             }
         });
-        made.after = Arc::new(Preview::new(sheet));
-        made
+        // It is large, and the preview needs room as well.
+        drop(wide);
+        self.made(choices, Preview::new(sheet), mask, &to_largest)
     }
 
     /// The part of the logo that matters most: the one with the worst bleed, or else the
@@ -557,6 +566,7 @@ fn fewer(v: usize, times: f64) -> usize {
     if v == 0 { 0 } else { ((v as f64 * times).round() as usize).max(1) }
 }
 
+#[cfg(test)]
 pub fn make(source: &Source, choices: &Choices, extra: &Extra) -> Result<Made, String> {
     let own = Placed::new(source, choices)?;
     match choices.of_largest() {
@@ -767,7 +777,7 @@ mod tests {
         let size = Size { cm: 2.0, tall: false, bleed: 0.0 };
         for ring in [Ring { width: Width::Share(10.0), ..Ring::USUAL }, Ring { width: Width::Millimetres(1.0), colour: [0, 0, 0] }] {
             let choices = Choices { size, fix: Fix::nothing(0), trim: true, like: None, extra: 0, ring: Some(ring) };
-            let (sheet, logo) = source.place(&choices).unwrap();
+            let (sheet, logo, _) = source.place_on_page(&choices).unwrap();
             let wide = logo[2] - logo[0];
             assert!((cm(wide as f32) - 2.0).abs() < 0.03, "{ring:?}: {} cm", cm(wide as f32));
             // The outline is round the logo, in its colour, and the logo is inside it.
@@ -945,14 +955,14 @@ mod tests {
     fn the_empty_space_can_stay() {
         let source = logo();
         let size = Size { bleed: 5.0, ..source.own_size(false, 0.0, false) };
-        let (sheet, logo) = source.place(&Choices { size, fix: Fix::nothing(0), trim: false, like: None, extra: 0, ring: None }).unwrap();
+        let (sheet, logo, _) = source.place_on_page(&Choices { size, fix: Fix::nothing(0), trim: false, like: None, extra: 0, ring: None }).unwrap();
         // It had 60 pixels on the left, and needs 60 and some more.
         let grow = (sheet.width - 900) / 2;
         assert!((1..8).contains(&grow) && sheet.height == 700 + 2 * grow);
         assert_eq!(logo, [60 + grow, 100 + grow, 460 + grow, 300 + grow]);
         // Otherwise the page stays as it was.
         let size = Size { bleed: 2.0, ..size };
-        let (sheet, _) = source.place(&Choices { size, fix: Fix::nothing(0), trim: false, like: None, extra: 0, ring: None }).unwrap();
+        let (sheet, ..) = source.place_on_page(&Choices { size, fix: Fix::nothing(0), trim: false, like: None, extra: 0, ring: None }).unwrap();
         assert!(sheet.pixels == source.preview.sheet().pixels);
     }
 

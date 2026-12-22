@@ -205,7 +205,7 @@ fn small_picture(file: &Path) -> Result<ColorImage, String> {
         true => {
             let scale = f64::from(LONGEST) / f64::from(longest);
             let size = [w, h].map(|v| ((f64::from(v) * scale).round() as u32).max(1));
-            image::imageops::resize(&picture, size[0], size[1], image::imageops::FilterType::Triangle)
+            crate::resize::colours(&picture, size[0], size[1], image::imageops::FilterType::Triangle)
         }
         false => picture,
     };

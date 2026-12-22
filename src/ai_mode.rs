@@ -232,12 +232,12 @@ impl Prefs {
     }
 }
 
-/// Today's date here, as 2026-12-15.
 /// Written text on one line, as the settings file has one line for each setting.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Today's date here, as 2026-12-15.
 fn today() -> String {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     // SAFETY: Windows fills in the whole struct.
@@ -356,6 +356,15 @@ impl AiMode {
             reference: None,
             to_show: Vec::new(),
         }
+    }
+
+    /// Asks a pretend Google instead, without a word to the bank.
+    #[cfg(test)]
+    pub fn pretend(ctx: &egui::Context, server: String, folder: &Path) -> Self {
+        let setup = Setup { server, key: Some("made-up-key-for-tests-0000000000".into()) };
+        let mut mode = Self::with(ctx, setup, true, folder.join("ai.txt"));
+        mode.prefs = Prefs { ask_each: true, rate: 10.0, rate_day: today(), ..Prefs::default() };
+        mode
     }
 
     pub fn is_empty(&self) -> bool {
@@ -493,7 +502,6 @@ impl AiMode {
         Ok(())
     }
 
-    /// Logos sent from another tab that are finished: what was sent, and the new file.
     /// How far a logo sent from Single logo has come: what is happening, and how much of it
     /// is done, from 0 to 1. Google doesn't say how far it is, so that part goes by how long
     /// it usually takes.
@@ -514,6 +522,7 @@ impl AiMode {
         }
     }
 
+    /// Logos sent from another tab that are finished: what was sent, and the new file.
     pub fn take_parts(&mut self) -> Vec<(PathBuf, Result<PathBuf, String>)> {
         std::mem::take(&mut self.parts_done)
     }

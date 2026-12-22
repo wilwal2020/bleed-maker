@@ -25,13 +25,16 @@ use crate::{
     image::{Picture, grey_ink, load_picture},
     pdf,
     shade::Shade,
-    sheet::{Blend, DPI, Pixel, Sheet, blend_over},
+    sheet::{Blend, DPI, Pixel, Sheet, blend_over, paint_over},
     space::{Base, ColourSpace},
     vector::ink_from_rgb,
 };
 
 /// Registration marks: small shapes in the rich black of the sheet template.
 const MARK_MAX_POINTS: f32 = 36.0;
+
+/// Shapes with more pixels around them than this are painted by several threads.
+const LARGE_SHAPE: usize = 1 << 15;
 
 pub type Result<T> = std::result::Result<T, String>;
 
@@ -1183,53 +1186,94 @@ impl<'a> Painter<'a, '_> {
             paint.ink = [0.0; 4];
         }
 
-        for row in 0..high {
-            let at = (top as usize + row) * self.sheet.width + left as usize;
-            for x in 0..wide {
-                let mut opacity = f32::from(cover.data()[row * wide + x]) / 255.0 * paint.opacity;
-                if let Some(clip) = clip {
-                    opacity *= f32::from(clip.data()[at + x]) / 255.0;
+        let (start, first, width) = (top as usize, left as usize, self.sheet.width);
+        let clip = clip.as_deref().map(Mask::data);
+        let opacity_at = |row: usize, x: usize| {
+            let opacity = f32::from(cover.data()[row * wide + x]) / 255.0 * paint.opacity;
+            match clip {
+                Some(clip) => opacity * (f32::from(clip[(start + row) * width + first + x]) / 255.0),
+                None => opacity,
+            }
+        };
+        if is_mark && !is_hole {
+            let [c, m, y, k] = paint.ink.map(|v| (v + 0.5) as u8);
+            for (row, x) in (0..high).flat_map(|row| (0..wide).map(move |x| (row, x))) {
+                let opacity = opacity_at(row, x);
+                if opacity > 0.0 {
+                    let mark: Pixel = [c, m, y, k, (opacity * 255.0 + 0.5) as u8];
+                    self.sheet.marks.push(((start + row) * width + first + x, mark));
                 }
+            }
+        }
+        let number = self.parts.as_ref().and_then(|parts| parts.list.last()).map(|part| part.number as u32);
+        // Where a colour covers all of what is under it, the pixel is always this one.
+        let full: Option<Pixel> = (field.is_none() && !is_hole && !is_mark && paint.blend == Blend::Normal).then(|| {
+            let mut pixel = [0; 5];
+            paint_over(&mut pixel, paint.ink, 1.0);
+            pixel
+        });
+        // One row of it. Gives what the part covers there: from, to and how many pixels.
+        let paint_row = |row: usize, pixels: &mut [Pixel], owners: Option<&mut [u32]>| {
+            let pixels = &mut pixels[first..first + wide];
+            let mut owners = owners.map(|owners| &mut owners[first..first + wide]);
+            let mut covered = (usize::MAX, 0, 0);
+            for (x, pixel) in pixels.iter_mut().enumerate() {
+                let opacity = opacity_at(row, x);
                 if opacity <= 0.0 {
                     continue;
                 }
                 let ink = match &field {
                     None => paint.ink,
-                    Some(field) => match field.at(left as usize + x, top as usize + row) {
+                    Some(field) => match field.at(first + x, start + row) {
                         Some(ink) => ink,
                         None => continue,
                     },
                 };
                 if is_hole {
-                    let pixel = &mut self.sheet.pixels[at + x];
                     pixel[4] = ((1.0 - opacity) * f32::from(pixel[4]) + 0.5) as u8;
                     if pixel[4] == 0 {
                         *pixel = [0; 5];
-                        if let Some(owner) = self.parts.as_mut().and_then(|parts| parts.at.get_mut(at + x)) {
-                            *owner = NO_PART;
-                        }
+                        owners.iter_mut().for_each(|owners| owners[x] = NO_PART);
                     }
                     continue;
                 }
-                if is_mark {
-                    let [c, m, y, k] = paint.ink.map(|v| (v + 0.5) as u8);
-                    let mark: Pixel = [c, m, y, k, (opacity * 255.0 + 0.5) as u8];
-                    self.sheet.marks.push((at + x, mark));
-                } else {
-                    blend_over(&mut self.sheet.pixels[at + x], ink, opacity, paint.blend);
+                match full {
+                    Some(full) if opacity >= 1.0 => *pixel = full,
+                    // Marks are painted later.
+                    _ if is_mark => {}
+                    _ => blend_over(pixel, ink, opacity, paint.blend),
                 }
                 if opacity > 0.5
-                    && let Some(Parts { list, at: owners }) = &mut self.parts
-                    && let Some(part) = list.last_mut()
+                    && let Some(number) = number
                 {
-                    if let Some(owner) = owners.get_mut(at + x) {
-                        *owner = part.number as u32;
-                    }
-                    let (x, y) = (left as usize + x, top as usize + row);
-                    part.area = join(part.area, [x, y, x + 1, y + 1]);
-                    part.covers += 1;
+                    owners.iter_mut().for_each(|owners| owners[x] = number);
+                    covered = (covered.0.min(first + x), first + x + 1, covered.2 + 1);
                 }
             }
+            (covered.2 > 0).then_some(([covered.0, start + row, covered.1, start + row + 1], covered.2))
+        };
+        let both = |a: ([usize; 4], usize), b: ([usize; 4], usize)| (join(a.0, b.0), a.1 + b.1);
+
+        let lines = start * width..(start + high) * width;
+        let owners = match &mut self.parts {
+            Some(parts) if !parts.at.is_empty() => &mut parts.at[lines.clone()],
+            _ => &mut [][..],
+        };
+        let rows = &mut self.sheet.pixels[lines];
+        let covered = if wide * high < LARGE_SHAPE {
+            let mut owners = owners.chunks_mut(width);
+            rows.chunks_mut(width).enumerate().filter_map(|(row, pixels)| paint_row(row, pixels, owners.next())).reduce(both)
+        } else if owners.is_empty() {
+            rows.par_chunks_mut(width).enumerate().filter_map(|(row, pixels)| paint_row(row, pixels, None)).reduce_with(both)
+        } else {
+            let rows = rows.par_chunks_mut(width).zip(owners.par_chunks_mut(width)).enumerate();
+            rows.filter_map(|(row, (pixels, owners))| paint_row(row, pixels, Some(owners))).reduce_with(both)
+        };
+        if let Some((area, count)) = covered
+            && let Some(part) = self.parts.as_mut().and_then(|parts| parts.list.last_mut())
+        {
+            part.area = join(part.area, area);
+            part.covers += count;
         }
         Ok(())
     }
@@ -1811,6 +1855,21 @@ pub mod tests {
         let at = |x: usize, y: usize| drawn.sheet.pixels[y * drawn.sheet.width + x];
         assert_eq!(at(50, 40)[0], 255);
         assert_eq!(at(5, 75)[4], 0);
+    }
+
+    #[test]
+    fn a_mark_that_leaves_a_hole_is_gone() {
+        let mut doc = Document::with_version("1.4");
+        // The whole page in one colour, with a mark on it.
+        page_with(Dictionary::new(), "1 0 0 0 k 0 0 500 500 re f 0.6 0.6 0.6 1 k 2 2 8 8 re f", &mut doc);
+        let edits = Edits { holes: vec![1], ..Edits::default() };
+        let drawn = draw_page(&doc, None, false, 72.0, &edits, true).unwrap();
+        let at = |x: usize, y: usize| y * drawn.sheet.width + x;
+        assert!(drawn.sheet.marks.is_empty());
+        assert_eq!(drawn.sheet.pixels[at(5, drawn.sheet.height - 5)], [0; 5]);
+        assert_eq!(drawn.sheet.pixels[at(50, 40)], [255, 0, 0, 0, 255]);
+        let parts = drawn.parts.unwrap();
+        assert_eq!((parts.at[at(5, drawn.sheet.height - 5)], parts.at[at(50, 40)]), (NO_PART, 0));
     }
 
     #[test]

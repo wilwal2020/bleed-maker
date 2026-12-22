@@ -410,17 +410,24 @@ fn clip(shapes: &[Shape], high: f64) -> String {
 
 /// The way the pen goes around shapes on a page of this height.
 fn path(shapes: &[Shape], high: f64) -> String {
-    let place = |[x, y]: Point| format!("{:.4} {:.4}", x * 72.0 / DPI, high - y * 72.0 / DPI);
+    use std::fmt::Write as _;
     let mut page = String::new();
-    for shape in shapes {
-        page += &format!("{} m\n", place(shape.start));
-        for segment in &shape.segments {
-            page += &match *segment {
-                Segment::Line(to) => format!("{} l\n", place(to)),
-                Segment::Curve(a, b, to) => format!("{} {} {} c\n", place(a), place(b), place(to)),
-            };
+    // Writing to text in memory always works.
+    let mut add = |points: &[Point], what: &str| {
+        for [x, y] in points {
+            let _ = write!(page, "{:.4} {:.4} ", x * 72.0 / DPI, high - y * 72.0 / DPI);
         }
-        page += "h\n";
+        page.push_str(what);
+    };
+    for shape in shapes {
+        add(&[shape.start], "m\n");
+        for segment in &shape.segments {
+            match *segment {
+                Segment::Line(to) => add(&[to], "l\n"),
+                Segment::Curve(a, b, to) => add(&[a, b, to], "c\n"),
+            }
+        }
+        add(&[], "h\n");
     }
     page
 }

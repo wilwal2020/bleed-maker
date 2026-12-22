@@ -4,7 +4,7 @@ use std::{io::Cursor, path::Path};
 
 use image::{
     DynamicImage, GrayImage, ImageDecoder, ImageReader, Limits, RgbaImage,
-    imageops::{self, FilterType},
+    imageops::FilterType,
     metadata::Orientation,
 };
 use rayon::prelude::*;
@@ -12,6 +12,7 @@ use rayon::prelude::*;
 use crate::{
     edit::{self, Edits},
     preview::screen,
+    resize,
     sheet::{DPI, Sheet},
     vector::ink_from_rgb,
 };
@@ -328,7 +329,7 @@ pub fn resize(mut picture: RgbaImage, to: (u32, u32), inks: bool) -> RgbaImage {
         });
     }
     let filter = if to.0 < picture.width() { FilterType::Triangle } else { FilterType::CatmullRom };
-    let mut picture = imageops::resize(&picture, to.0, to.1, filter);
+    let mut picture = resize::colours(&picture, to.0, to.1, filter);
     if !inks {
         picture.par_pixels_mut().for_each(|pixel| {
             let part = 255.0 / f32::from(pixel.0[3]).max(1.0);
@@ -403,7 +404,7 @@ impl Opened {
         let filled = self.inks && self.opacity.is_none();
         let opacity = self.opacity.map(|opacity| match opacity.dimensions() == to {
             true => opacity,
-            false => imageops::resize(&opacity, to.0, to.1, FilterType::Triangle),
+            false => resize::grey(&opacity, to.0, to.1, FilterType::Triangle),
         });
         let picture = resize(self.pixels, to, self.inks);
         let (w, h) = (to.0 as usize, to.1 as usize);

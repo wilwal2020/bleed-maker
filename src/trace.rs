@@ -82,8 +82,12 @@ fn without_narrow_holes(shapes: Vec<Shape>) -> Vec<Shape> {
         .par_iter()
         .zip(&areas)
         .filter(|(_, area)| area.signum() != outer.signum())
+        .filter(|(shape, area)| !has_room(shape, area.abs()))
         .filter_map(|(shape, area)| is_narrow(shape).map(|around| (around, area.abs())))
         .collect();
+    if filled.is_empty() {
+        return shapes;
+    }
     let gone = |shape: &Shape, area: f64| {
         let Some(path) = crate::vector::path(std::slice::from_ref(shape)) else { return false };
         let b = path.bounds();
@@ -110,6 +114,25 @@ fn signed_area(shape: &Shape) -> f64 {
         }
     }
     area(&points)
+}
+
+/// Whether there is room in a shape for a circle of `NARROWEST_HOLE` across for sure, by its
+/// size alone. What has none is nowhere further from its outline than such a circle is wide
+/// from its middle, so it is no larger than its outline is long times that.
+fn has_room(shape: &Shape, area: f64) -> bool {
+    let far = |a: Point, b: Point| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let (mut from, mut long) = (shape.start, 0.0);
+    for segment in &shape.segments {
+        // A curve is never longer than the way along its handles.
+        let (way, to) = match *segment {
+            Segment::Line(to) => (far(from, to), to),
+            Segment::Curve(a, b, to) => (far(from, a) + far(a, b) + far(b, to), to),
+        };
+        long += way;
+        from = to;
+    }
+    // Some more, as `is_narrow` looks at whole pixels.
+    area > (long + far(from, shape.start)) * (NARROWEST_HOLE / 2.0 + 2.0)
 }
 
 /// The box around a shape, if nowhere in it is there room for a circle of
@@ -327,17 +350,11 @@ impl Outline {
     }
 
     /// Points on one side of a point, up to a distance along the edge.
-    fn side(&self, from: usize, step: isize, reach: f64) -> Vec<usize> {
-        let mut found = Vec::new();
-        for k in 1..self.points.len() as isize / 2 {
-            let i = self.wrap(from as isize + step * k);
+    fn side(&self, from: usize, step: isize, reach: f64) -> impl Iterator<Item = usize> {
+        (1..self.points.len() as isize / 2).map(move |k| self.wrap(from as isize + step * k)).take_while(move |&i| {
             let gone = if step > 0 { self.between(from, i) } else { self.between(i, from) };
-            if gone > reach {
-                break;
-            }
-            found.push(i);
-        }
-        found
+            gone <= reach
+        })
     }
 
     fn fit(mut self) -> Shape {
@@ -417,7 +434,7 @@ impl Outline {
             return Vec::new();
         }
         let turn = |i: usize, reach: f64| -> f64 {
-            let end = |step| self.side(i, step, reach).last().copied();
+            let end = |step| self.side(i, step, reach).last();
             let (Some(before), Some(after)) = (end(-1), end(1)) else { return 0.0 };
             let arrive = unit(minus(self.points[i], self.points[before]));
             let depart = unit(minus(self.points[after], self.points[i]));
@@ -434,7 +451,6 @@ impl Outline {
             }
             let sharpest = |step| {
                 self.side(i, step, arm * 0.7)
-                    .into_iter()
                     .all(|j| turns[j] < turns[i] || (turns[j] == turns[i] && j > i))
             };
             // On a curve the turn is spread out, at a corner it is all in one place.
@@ -461,7 +477,6 @@ impl Outline {
             let skip = MEETS * self.times.powf(ARM_GROWS);
             let side: Vec<Point> = self
                 .side(corner, step, self.arm() + skip)
-                .into_iter()
                 .map(|i| self.points[i])
                 .filter(|&p| distance(p, here) > skip)
                 .collect();
@@ -483,7 +498,6 @@ impl Outline {
         let line = |step| {
             let points: Vec<Point> = self
                 .side(corner, step, arm + skip)
-                .into_iter()
                 .filter(|&i| distance(self.points[i], here) > skip)
                 .map(|i| self.points[i])
                 .collect();
@@ -536,26 +550,15 @@ impl Outline {
             if ahead > self.around / 2.0 { ahead - self.around } else { ahead }
         };
         // Least squares for p(t) = a + b t + c t2 + d t3, for x and y at once.
-        let mut sums = [[0.0; 4]; 4];
-        let mut right = [[0.0; 4]; 2];
-        for &j in near {
-            let t = at(j);
-            let powers = [1.0, t, t * t, t * t * t];
-            for r in 0..4 {
-                for c in 0..4 {
-                    sums[r][c] += powers[r] * powers[c];
-                }
-                right[0][r] += powers[r] * self.points[j][0];
-                right[1][r] += powers[r] * self.points[j][1];
-            }
-        }
-        let [x, y] = [solve(sums, right[0])?, solve(sums, right[1])?];
+        let powers = |t: f64| [1.0, t, t * t, t * t * t];
+        let [x, y] = least_squares(near.iter().map(|&j| (powers(at(j)), self.points[j])))?;
         let off: f64 = near
             .iter()
             .map(|&j| {
                 let t = at(j);
                 let place = |c: [f64; 4]| c[0] + t * (c[1] + t * (c[2] + t * c[3]));
-                distance([place(x), place(y)], self.points[j]).powi(2)
+                let off = minus([place(x), place(y)], self.points[j]);
+                dot(off, off)
             })
             .sum();
         Some((off / near.len() as f64).sqrt())
@@ -563,10 +566,11 @@ impl Outline {
 
     /// Points on both sides of a point, stopping at `stop`.
     fn near(&self, i: usize, reach: f64, stop: impl Fn(usize) -> bool) -> Vec<usize> {
-        let mut near: Vec<usize> = self.side(i, -1, reach).into_iter().take_while(|&j| !stop(j)).collect();
+        let mut near = Vec::with_capacity(4 * reach as usize);
+        near.extend(self.side(i, -1, reach).take_while(|&j| !stop(j)));
         near.reverse();
         near.push(i);
-        near.extend(self.side(i, 1, reach).into_iter().take_while(|&j| !stop(j)));
+        near.extend(self.side(i, 1, reach).take_while(|&j| !stop(j)));
         near
     }
 
@@ -580,26 +584,14 @@ impl Outline {
             if ahead > self.around / 2.0 { ahead - self.around } else { ahead }
         };
         // Least squares for p(t) = a + b t + c t2, for x and y at once.
-        let mut sums = [[0.0; 3]; 3];
-        let mut right = [[0.0; 3]; 2];
-        for &j in near {
-            let t = at(j);
-            let powers = [1.0, t, t * t];
-            for r in 0..3 {
-                for c in 0..3 {
-                    sums[r][c] += powers[r] * powers[c];
-                }
-                right[0][r] += powers[r] * self.points[j][0];
-                right[1][r] += powers[r] * self.points[j][1];
-            }
-        }
-        let [x, y] = [solve(sums, right[0])?, solve(sums, right[1])?];
+        let [x, y] = least_squares(near.iter().map(|&j| (at(j), self.points[j])).map(|(t, point)| ([1.0, t, t * t], point)))?;
         let off: f64 = near
             .iter()
             .map(|&j| {
                 let t = at(j);
                 let place = [x[0] + x[1] * t + x[2] * t * t, y[0] + y[1] * t + y[2] * t * t];
-                distance(place, self.points[j]).powi(2)
+                let off = minus(place, self.points[j]);
+                dot(off, off)
             })
             .sum();
         let off = (off / near.len() as f64).sqrt();
@@ -609,7 +601,7 @@ impl Outline {
     /// A good place to start when there are no corners.
     fn calmest(&self) -> usize {
         let bend = |i: usize| {
-            let end = |step| self.side(i, step, ARM).last().map_or(self.points[i], |&j| self.points[j]);
+            let end = |step| self.side(i, step, ARM).last().map_or(self.points[i], |j| self.points[j]);
             let (a, b) = (end(-1), end(1));
             distance([(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0], self.points[i])
         };
@@ -766,20 +758,22 @@ impl Outline {
         let mut rounds = 0;
         loop {
             let curve = best_curve(&points, &times, length, start, end, leave, arrive);
-            let mut worst = 0.0_f64;
+            rounds += 1;
+            // Whether it is too far off somewhere, and so far that trying again is no use.
+            let (mut off, hopeless) = (false, if rounds == 2 { 4.0 } else { f64::INFINITY });
             for ((&point, time), &i) in points.iter().zip(&mut times).zip(part) {
                 *time = nearest_time(&curve, point, *time);
-                worst = worst.max(distance(at_time(&curve, *time), point) / self.room[i]);
+                let place = at_time(&curve, *time);
+                off = off || is_further(place, point, self.room[i], room);
+                if off && (rounds == 6 || is_further(place, point, self.room[i], hopeless)) {
+                    return None;
+                }
             }
-            if worst <= room {
+            if !off {
                 // A curve with a loop or a spike in it is longer than the edge.
                 let places: Vec<Point> = (0..=24).map(|k| at_time(&curve, f64::from(k) / 24.0)).collect();
                 let drawn: f64 = places.windows(2).map(|p| distance(p[0], p[1])).sum();
                 return (drawn < length * 1.05 + 0.5).then_some(Segment::Curve(curve[1], curve[2], curve[3]));
-            }
-            rounds += 1;
-            if rounds == 6 || (rounds == 2 && worst > 4.0) {
-                return None;
             }
         }
     }
@@ -806,26 +800,65 @@ fn straight_line(points: &[Point]) -> Option<(Point, Point)> {
     (off.fold(0.0, f64::max) < 0.6).then_some((middle, direction))
 }
 
-/// Solves a small set of equations.
-fn solve<const N: usize>(mut m: [[f64; N]; N], mut right: [f64; N]) -> Option<[f64; N]> {
+/// Whether two points are further apart than this many times `room`. The exact distance takes
+/// long to work out, so that is only done where it is too close to tell.
+fn is_further(a: Point, b: Point, room: f64, times: f64) -> bool {
+    let off = minus(a, b);
+    let (far, most) = (dot(off, off), room * room * times * times);
+    match () {
+        () if far < most * 0.999_999 => false,
+        () if far > most * 1.000_001 => true,
+        () => distance(a, b) / room > times,
+    }
+}
+
+/// How much of each of `N` things add up to the points as closely as possible, across and
+/// down. For every point it is given how much of each thing there is there.
+fn least_squares<const N: usize>(points: impl Iterator<Item = ([f64; N], Point)>) -> Option<[[f64; N]; 2]> {
+    let mut sums = [[0.0; N]; N];
+    let mut right = [[0.0; N]; 2];
+    for (parts, point) in points {
+        for r in 0..N {
+            for c in r..N {
+                sums[r][c] += parts[r] * parts[c];
+            }
+            right[0][r] += parts[r] * point[0];
+            right[1][r] += parts[r] * point[1];
+        }
+    }
+    mirror(&mut sums);
+    solve(sums, right)
+}
+
+/// Fills in the lower left half, which is the same as the upper right one.
+fn mirror<const N: usize>(sums: &mut [[f64; N]; N]) {
+    for r in 1..N {
+        for c in 0..r {
+            sums[r][c] = sums[c][r];
+        }
+    }
+}
+
+/// Solves a small set of equations, for more than one right side at once.
+fn solve<const N: usize, const M: usize>(mut m: [[f64; N]; N], mut right: [[f64; N]; M]) -> Option<[[f64; N]; M]> {
     for column in 0..N {
         let best = (column..N).max_by(|&a, &b| m[a][column].abs().total_cmp(&m[b][column].abs()))?;
         if m[best][column].abs() < 1e-9 {
             return None;
         }
         m.swap(column, best);
-        right.swap(column, best);
+        right.iter_mut().for_each(|right| right.swap(column, best));
         for row in 0..N {
             if row != column {
                 let part = m[row][column] / m[column][column];
                 for k in column..N {
                     m[row][k] -= part * m[column][k];
                 }
-                right[row] -= part * right[column];
+                right.iter_mut().for_each(|right| right[row] -= part * right[column]);
             }
         }
     }
-    Some(std::array::from_fn(|i| right[i] / m[i][i]))
+    Some(right.map(|right| std::array::from_fn(|i| right[i] / m[i][i])))
 }
 
 fn at_time(curve: &[Point; 4], t: f64) -> Point {
@@ -877,12 +910,13 @@ fn best_curve(
             second[1].map(|v| v * two),
         ];
         for r in 0..4 {
-            for c in 0..4 {
+            for c in r..4 {
                 sums[r][c] += dot(moves[r], moves[c]);
             }
             right[r] += dot(moves[r], rest);
         }
     }
+    mirror(&mut sums);
     // A slight pull towards evenly spaced handles keeps short curves steady.
     let third = length / 3.0;
     let chord = unit(minus(end, start)).unwrap_or([1.0, 0.0]);
@@ -895,7 +929,7 @@ fn best_curve(
         sums[i][i] += pull;
         right[i] += pull * usual[i / 2][i % 2];
     }
-    let mut handles = solve(sums, right).unwrap_or([usual[0][0], usual[0][1], usual[1][0], usual[1][1]]);
+    let mut handles = solve(sums, [right]).map_or([usual[0][0], usual[0][1], usual[1][0], usual[1][1]], |[handles]| handles);
     // Handles that point backwards or are far too long make loops.
     for (i, direction) in [leave, arrive].into_iter().enumerate() {
         let size = handles[2 * i].hypot(handles[2 * i + 1]);
@@ -1025,6 +1059,33 @@ mod tests {
         sheet.pixels[200 * 10 + 10][4] = 255; // one dot outside
         sheet.pixels[200 * 100 + 100][4] = 0; // one hole inside
         assert_eq!(trace(&sheet).len(), 1);
+    }
+
+    #[test]
+    fn what_has_room_by_its_size_is_never_narrow() {
+        // From slivers to wide ones, long and short.
+        let (mut wide, mut narrow) = (0, 0);
+        for w in 1..40 {
+            for h in [w, 3 * w, 400] {
+                let (w, h) = (f64::from(w) / 2.0, f64::from(h) / 2.0);
+                let round = Shape {
+                    start: [w, 0.0],
+                    segments: vec![
+                        Segment::Curve([w, 0.55 * h], [0.55 * w, h], [0.0, h]),
+                        Segment::Curve([-0.55 * w, h], [-w, 0.55 * h], [-w, 0.0]),
+                        Segment::Curve([-w, -0.55 * h], [-0.55 * w, -h], [0.0, -h]),
+                        Segment::Curve([0.55 * w, -h], [w, -0.55 * h], [w, 0.0]),
+                    ],
+                };
+                let square = Shape { start: [0.0, 0.0], segments: [[w, 0.0], [w, h], [0.0, h]].map(Segment::Line).to_vec() };
+                for shape in [round, square] {
+                    let room = has_room(&shape, signed_area(&shape).abs());
+                    assert!(!room || is_narrow(&shape).is_none(), "{w} {h}");
+                    (wide, narrow) = (wide + usize::from(room), narrow + usize::from(is_narrow(&shape).is_some()));
+                }
+            }
+        }
+        assert!(wide > 50 && narrow > 20, "{wide} {narrow}");
     }
 
     #[test]

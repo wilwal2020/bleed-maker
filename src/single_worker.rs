@@ -12,8 +12,8 @@ use std::{
 
 use crate::{
     bleed::Fix,
-    settings::{LineUp, NewLogos, Saving},
-    single::{Choices, Extra, Made, Placed, Size, Source, cut, make},
+    settings::{LineUp, MOST_SIZES, NewLogos, Saving},
+    single::{Choices, Extra, Made, Placed, Size, Source, cut},
     thumb::Thumb,
     worker::{self, Parts, Suspect, save_files, unless_it_breaks},
     write::{Art, Group},
@@ -38,9 +38,11 @@ pub enum Command {
 const KEEP: usize = 20_000_000;
 
 /// The last ones that were placed, the latest last. Their sliders may still be moving.
-/// Two, as a smaller size is made with the largest one.
 #[derive(Default)]
 struct Last(Vec<(PathBuf, Arc<Source>, Placed)>);
+
+/// Every size of a logo, and the one that they are made like.
+const MOST_PLACED: usize = MOST_SIZES + 1;
 
 impl Last {
     /// Where it is, once it is there.
@@ -50,8 +52,9 @@ impl Last {
             let found = self.0.remove(at);
             self.0.push(found);
         } else {
-            // The oldest goes first, to make room.
-            if self.0.len() >= 2 {
+            // The oldest go first, to make room. The last one stays, as a smaller size is
+            // made with the largest one.
+            while self.0.len() > 1 && (self.0.len() >= MOST_PLACED || self.pixels() > KEEP) {
                 self.0.remove(0);
             }
             let placed = Placed::new(source, choices)?;
@@ -70,16 +73,24 @@ impl Last {
         let Some(largest) = choices.of_largest() else { return Ok(self.get(file, source, choices)?.make(choices, extra)) };
         self.find(file, &source, choices)?;
         self.find(file, &source, &largest)?;
-        let [own, large] = [0, 1].map(|at| &self.0[at].2);
+        let [.., (.., own), (.., large)] = &self.0[..] else { return Err("The largest size is gone".into()) };
         Ok(own.make_like(large, choices, extra))
+    }
+
+    fn pixels(&self) -> usize {
+        self.0.iter().map(|(.., placed)| placed.pixels()).sum()
+    }
+
+    /// Forgets those of other files.
+    fn only(&mut self, file: &Path) {
+        self.0.retain(|(of, ..)| of == file);
     }
 
     fn make_room(&mut self) {
         // The largest may stay a little longer, as the smaller ones need it.
         self.0.retain(|(.., placed)| placed.pixels() <= KEEP * 2);
-        let total: usize = self.0.iter().map(|(.., placed)| placed.pixels()).sum();
-        if total > KEEP * 2 {
-            self.0.clear();
+        while self.pixels() > KEEP * 2 {
+            self.0.remove(0);
         }
     }
 }
@@ -161,11 +172,13 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
                     tell(Event::Outline(file, number, found.unwrap_or_default()));
                 }
                 Command::Save { files, saving } => {
-                    last = Last::default();
                     for todo in files {
                         let file = todo.file.clone();
                         tell(Event::Saving(file.clone()));
-                        match unless_it_breaks(|| save(todo, &saving, &mut made)) {
+                        last.only(&file);
+                        let saved = unless_it_breaks(|| save(todo, &saving, &mut made, &mut last));
+                        last.make_room();
+                        match saved {
                             Ok(made) => tell(Event::Saved(file, made)),
                             Err(why) => tell(Event::NotSaved(file, why)),
                         }
@@ -178,7 +191,7 @@ pub fn start(wake: impl Fn() + Send + 'static) -> (Sender<Command>, Receiver<Eve
     (commands, events)
 }
 
-fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<PathBuf>, String> {
+fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made, last: &mut Last) -> Result<Vec<PathBuf>, String> {
     let ToSave { file, source, mut sizes, new: start, extra } = todo;
     let output = saving.single;
     let open = |file: &Path| Source::open(file, saving.keep_rgb).map(Arc::new);
@@ -206,13 +219,13 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made) -> Result<Vec<Pa
     for (number, (size, fix, ready)) in order {
         let mut new = Vec::new();
         let choices = Choices { size, fix, trim: output.trim, like: largest, extra: extra.key(), ring: crate::ring::of(&file) };
-        let result = ready.filter(|ready| ready.choices == choices).map_or_else(|| make(&source, &choices, &extra), Ok)?;
+        let result = ready.filter(|ready| ready.choices == choices).map_or_else(|| last.make(&file, source.clone(), &choices, &extra), Ok)?;
         let original = match output.original {
             true => {
-                let (sheet, logo) = source.place(&choices)?;
+                let placed = last.get(&file, source.clone(), &choices)?;
                 // By itself it needs no room for bleed. Its middle is still that of
                 // the others.
-                Some(if output.trim && !output.original_inside() { cut(&sheet, logo) } else { sheet })
+                Some(if output.trim && !output.original_inside() { cut(placed.sheet(), placed.logo()) } else { placed.sheet().clone() })
             }
             false => None,
         };
@@ -302,7 +315,7 @@ mod tests {
                 new: NewLogos::default(),
                 extra: Arc::new(Extra::default()),
             };
-            let files = save(todo, saving, &mut made).unwrap();
+            let files = save(todo, saving, &mut made, &mut Last::default()).unwrap();
             files.iter().map(|to| crate::parts::file_name(to)).collect::<Vec<_>>()
         };
         let all = Output { original: true, trim: true, ..Output::BOTH };
@@ -374,7 +387,7 @@ mod tests {
             };
             let sizes = vec![(Size { tall: false, cm: 3.0, bleed: 1.0 }, Fix::nothing(0), None), (Size { tall: false, cm, bleed: 1.0 }, Fix::nothing(0), None)];
             let todo = ToSave { file: file.clone(), source: None, sizes, new: NewLogos::default(), extra: Arc::new(Extra::default()) };
-            let files = save(todo, &saving, &mut made).unwrap();
+            let files = save(todo, &saving, &mut made, &mut Last::default()).unwrap();
             let of = |name: &str| files.iter().filter(|to| crate::parts::file_name(to).contains(name)).count();
             counts.push((of(" 3 cm "), of(&format!(" {} cm ", crate::single::short(cm)))));
         }
@@ -425,7 +438,7 @@ mod tests {
                 new: NewLogos::default(),
                 extra: Arc::new(Extra::default()),
             };
-            save(todo, &saving, &mut made).unwrap().remove(0)
+            save(todo, &saving, &mut made, &mut Last::default()).unwrap().remove(0)
         };
         for (trim, cm) in [(true, 4.0), (false, 9.0), (true, 1.5)] {
             let (vector, picture) = (save_as(true, trim, cm), save_as(false, trim, cm));

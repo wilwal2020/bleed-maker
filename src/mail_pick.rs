@@ -257,8 +257,10 @@ impl MailPick {
         let wanted = |part: &mail::Part| !part.inline || !attached && part.bytes.len() > 20_000 && !self.left_out.has(&part.bytes);
         let chosen = mail.parts.iter().zip(&usable).map(|(part, &usable)| usable && wanted(part)).collect();
         let wanted = Arc::new(AtomicBool::new(true));
-        let parts: Vec<(usize, String, Vec<u8>)> =
+        let mut parts: Vec<(usize, String, Vec<u8>)> =
             mail.parts.iter().enumerate().filter(|(at, _)| usable[*at]).map(|(at, part)| (at, part.name.clone(), part.bytes.clone())).collect();
+        // The smallest first, so that a large one doesn't keep the others waiting.
+        parts.sort_by_key(|(.., bytes)| bytes.len());
         let pictures = mail.parts.iter().map(|part| (!can_be_used(&part.name)).then_some(None)).collect();
         let (tell, ctx, keep_on, from, no_background) = (self.tell.clone(), self.ctx.clone(), wanted.clone(), file.clone(), self.no_background);
         thread::spawn(move || {
@@ -671,8 +673,7 @@ fn size_text(bytes: usize) -> String {
     }
 }
 
-/// One part, to click. Tells whether it was.
-/// Whether it was clicked, and whether it is to be shown as a reference.
+/// One part, to click. Tells whether it was, and whether it is to be shown as a reference.
 fn tile(ui: &mut Ui, part: &mail::Part, usable: bool, on: bool, picture: Option<&Option<Shown>>, backdrop: Backdrop) -> (bool, bool) {
     let sense = if usable { Sense::click() } else { Sense::hover() };
     let (place, response) = ui.allocate_exact_size(TILE, sense);

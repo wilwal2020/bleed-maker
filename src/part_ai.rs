@@ -15,6 +15,7 @@ use crate::{
     image_file,
     logos::Logos,
     paste,
+    resize,
     single::Source,
 };
 
@@ -52,8 +53,7 @@ fn whole(file: &Path, source: &Source) -> RgbaImage {
             return picture;
         }
     }
-    let pixels = (0..sheet.width * sheet.height).flat_map(|at| sheet.visible(at)).collect();
-    RgbaImage::from_raw(size.0, size.1, pixels).expect("as many pixels as the sheet")
+    sheet.picture()
 }
 
 /// Cuts out one logo of the file, or all of it, with nothing else around it. `logos` and
@@ -127,11 +127,11 @@ pub fn put_back(job: &Job, result: &Path) -> Result<PathBuf, String> {
     let times = if times < 1.05 { 1.0 } else { times };
     let scale = |v: u32| (f64::from(v) * times).round() as u32;
     if times > 1.0 {
-        picture = image::imageops::resize(&picture, scale(w), scale(h), FilterType::Lanczos3);
+        picture = resize::colours(&picture, scale(w), scale(h), FilterType::Lanczos3);
     }
     let area = [left, top, right, bottom].map(scale);
     let (aw, ah) = (area[2] - area[0], area[3] - area[1]);
-    let came = image::imageops::resize(&came, aw, ah, FilterType::Lanczos3);
+    let came = resize::colours(&came, aw, ah, FilterType::Lanczos3);
     for y in 0..ah {
         for x in 0..aw {
             // Which pixel of the mask this is.
@@ -182,7 +182,7 @@ mod tests {
         picture.save(&file).unwrap();
         let source = Arc::new(Source::open(&file, false).unwrap());
         let choices = Choices { size: source.own_size(false, 0.2, true), fix: crate::bleed::Fix::nothing(0), trim: true, like: None, extra: 0, ring: None };
-        let (sheet, logo) = source.place(&choices).unwrap();
+        let (sheet, logo, _) = source.place_on_page(&choices).unwrap();
         let logos = Logos::find(&sheet);
         assert_eq!(logos.count(), 2);
         let right = (0..2).max_by_key(|&part| logos.area(part)[0]).unwrap();

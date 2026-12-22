@@ -332,12 +332,12 @@ fn win_ansi(code: u8) -> Option<char> {
     }
 }
 
-/// Standard glyph names for the Windows character set.
 /// The standard name of a letter from 32 to 126.
 pub fn ascii_name(code: u8) -> Option<&'static str> {
     (32..=126).contains(&code).then(|| glyph_name(code)).flatten()
 }
 
+/// Standard glyph names for the Windows character set.
 fn glyph_name(code: u8) -> Option<&'static str> {
     const ASCII: &str = "space exclam quotedbl numbersign dollar percent ampersand quotesingle parenleft \
         parenright asterisk plus comma hyphen period slash zero one two three four five six seven eight nine \

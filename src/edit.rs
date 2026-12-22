@@ -160,7 +160,8 @@ pub fn background_of(file: &Path) -> Option<(Vec<usize>, Vec<usize>)> {
 
 /// Whether the background of this file is taken away.
 pub fn is_without_background(file: &Path) -> bool {
-    background_of(file).is_some_and(|(below, _)| below.iter().all(|part| of(file).hidden.contains(part)))
+    let Some((below, _)) = background_of(file) else { return false };
+    all().get(file).is_some_and(|edits| below.iter().all(|part| edits.hidden.contains(part)))
 }
 
 /// Takes the background away, or brings it back. Gives true if that changes anything.
@@ -222,15 +223,17 @@ pub fn take_marks(file: &Path, away: bool) -> bool {
     set(file, Edits { no_marks: away, ..of(file) })
 }
 
-/// Gives true if that changes anything.
 /// Forgets what was done to this file.
 pub fn forget(file: &Path) {
     all().remove(file);
 }
 
+/// Gives true if that changes anything.
 pub fn set(file: &Path, edits: Edits) -> bool {
-    let changed = of(file) != edits;
-    all().insert(file.to_owned(), edits);
+    let mut all = all();
+    let now = all.entry(file.to_owned()).or_default();
+    let changed = *now != edits;
+    *now = edits;
     changed
 }
 
@@ -437,10 +440,9 @@ fn shave(wide: usize, opacity: &mut [u8], much: f32) {
     opacity.par_iter_mut().zip(&out).filter(|(_, out)| **out).for_each(|(v, _)| *v = 0);
 }
 
-/// Which pixels belong to the background: the number of the click it goes with, or zero.
-/// And the colour there, for each of those.
-/// What is background: like where it was clicked in `colours`. Also how that looks in
-/// `shown`, the colours the pixels have.
+/// Which pixels belong to the background, as they are like where was clicked in `colours`:
+/// the number of the click each goes with, or zero. And for each click how that place looks
+/// in `shown`, the colours the pixels have.
 fn background(wide: usize, colours: &[Colour], shown: &[Colour], opacity: &[u8], seen: &(impl Fn(Colour) -> [f32; 3] + Sync), cut: &Cut) -> (Vec<u8>, Vec<[f32; 3]>) {
     let high = colours.len() / wide;
     let (mut gone, mut behind) = (vec![0_u8; colours.len()], Vec::new());

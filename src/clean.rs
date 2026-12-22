@@ -10,6 +10,8 @@
 //! it has the same colour as the outermost pixels further along the edge, so there
 //! those show the colour.
 
+use std::sync::{Arc, Mutex};
+
 use rayon::prelude::*;
 
 use crate::{
@@ -38,6 +40,37 @@ const BEHIND: usize = 3;
 /// How far outside the artwork its faintest pixels can be.
 const OUTSIDE: usize = 2;
 
+/// Everything that decides how an edge is cleaned, as two numbers that would hardly ever
+/// both be the same for something else.
+type Key = [u64; 2];
+/// Pixels that change, by their place on the whole sheet.
+type Changes = Vec<([u32; 2], Pixel)>;
+
+/// The last edges that were cleaned. Auto fix tries this, and then the bleed needs the same
+/// again, also every time that something else about it changes.
+static KNOWN: Mutex<Vec<(Key, Arc<Changes>)>> = Mutex::new(Vec::new());
+/// How many pixels to keep of those.
+const KEEP: usize = 2_000_000;
+
+fn known(key: Key) -> Option<Arc<Changes>> {
+    let mut known = KNOWN.lock().unwrap_or_else(|broken| broken.into_inner());
+    let at = known.iter().position(|(of, _)| *of == key)?;
+    // The last one is the one that was used last.
+    let found = known.remove(at);
+    let changes = found.1.clone();
+    known.push(found);
+    Some(changes)
+}
+
+fn keep(key: Key, changes: Changes) {
+    let mut known = KNOWN.lock().unwrap_or_else(|broken| broken.into_inner());
+    known.push((key, Arc::new(changes)));
+    // An empty one takes some room as well.
+    while known.len() > 1 && known.iter().map(|(_, changes)| changes.len() + 1000).sum::<usize>() > KEEP {
+        known.remove(0);
+    }
+}
+
 /// `edge` has the outermost pixels of the logo, and `depth` is how many pixels
 /// from there may change. The sheet is part of a larger one, from `corner`. Gives the
 /// pixels that change, in reading order.
@@ -60,6 +93,27 @@ pub fn clean(sheet: &Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [usize;
         near.map(|(i, found)| (i % wide + left, rows.start + i / wide + top, (found.0 as f32).sqrt())).collect::<Vec<_>>()
     });
     let near = near.concat();
+
+    // Nothing else is looked at from here on.
+    let mut key: Key = [depth as u64, 0x243f_6a88_85a3_08d3];
+    for &(x, y, far) in &near {
+        let at = y * width + x;
+        let [c, m, ye, k, opacity] = sheet.pixels[at];
+        let place = ((x + corner[0]) as u64) << 32 | (y + corner[1]) as u64;
+        let pixel = u64::from(u32::from_le_bytes([c, m, ye, k])) << 32
+            | u64::from(opacity) << 16
+            | u64::from(far == 0.0) << 1
+            | u64::from(shape[at]);
+        for (key, by) in key.iter_mut().zip([0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f_u64]) {
+            for part in [place, pixel] {
+                *key = (*key ^ part).wrapping_mul(by).rotate_left(29);
+            }
+        }
+    }
+    if let Some(changes) = known(key) {
+        let on_sheet = |&([x, y], pixel): &([u32; 2], Pixel)| ((y as usize - corner[1]) * width + x as usize - corner[0], pixel);
+        return changes.iter().map(on_sheet).collect();
+    }
 
     let band = near.iter().filter_map(|&(x, y, far)| {
         let [c, m, ye, k, opacity] = sheet.pixels[y * width + x];
@@ -127,7 +181,10 @@ pub fn clean(sheet: &Sheet, shape: &[bool], edge: &[(u32, u32)], corner: [usize;
         }
         (part > 0.0).then_some((at, pixel))
     };
-    near.into_par_iter().filter_map(change).collect()
+    let changes: Vec<(usize, Pixel)> = near.into_par_iter().filter_map(change).collect();
+    let place = |at: usize| [(at % width + corner[0]) as u32, (at / width + corner[1]) as u32];
+    keep(key, changes.iter().map(|&(at, pixel)| (place(at), pixel)).collect());
+    changes
 }
 
 #[cfg(test)]
@@ -158,6 +215,30 @@ mod tests {
             };
         }
         sheet
+    }
+
+    #[test]
+    fn an_edge_that_was_cleaned_before_gives_the_same_again() {
+        let sheet = neon();
+        let edges = |sheet: &Sheet| {
+            let shape = crate::bleed::find_shape(sheet);
+            let edge: Vec<(u32, u32)> = crate::bleed::find_ring(sheet, &shape).places().collect();
+            (shape, edge)
+        };
+        let (shape, edge) = edges(&sheet);
+        let first = clean(&sheet, &shape, &edge, [0, 0], 2);
+        assert!(!first.is_empty());
+        assert_eq!(first, clean(&sheet, &shape, &edge, [0, 0], 2));
+        // As a part of that sheet, from another corner.
+        let part = crate::single::cut(&sheet, [30, 40, 270, 280]);
+        let (part_shape, part_edge) = edges(&part);
+        let moved = clean(&part, &part_shape, &part_edge, [30, 40], 2);
+        let back: Vec<(usize, Pixel)> = moved.iter().map(|&(at, pixel)| ((at / 240 + 40) * 300 + at % 240 + 30, pixel)).collect();
+        assert_eq!(first, back);
+        // Without the rim there is something else to do, so nothing is remembered wrongly.
+        let mut other = sheet.clone();
+        (120..150).for_each(|y| other.pixels[y * 300 + 50] = PINK);
+        assert!(clean(&other, &shape, &edge, [0, 0], 2).is_empty());
     }
 
     #[test]

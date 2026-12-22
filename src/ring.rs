@@ -12,7 +12,11 @@ use std::{
 use eframe::egui;
 use rayon::prelude::*;
 
-use crate::sheet::{Pixel, Sheet};
+use crate::{
+    bleed::ring_of,
+    near::{BAND, nearest},
+    sheet::{Pixel, Sheet},
+};
 
 /// How wide the outline is.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -86,66 +90,6 @@ pub fn set(file: &Path, ring: Option<Ring>) {
     };
 }
 
-/// How far each pixel is from the nearest one of the artwork, squared. Further than the
-/// sheet is wide and high where there is none.
-fn distances(inside: &[bool], wide: usize, high: usize) -> Vec<f32> {
-    // Larger than any real distance, and small enough to stay exact.
-    let far = 2.0 * ((wide + high) as f64).powi(2);
-    // Along each row, then along each column of that: the exact distance, in two steps.
-    let mut rows: Vec<f64> = vec![far; wide * high];
-    rows.par_chunks_mut(wide).enumerate().for_each(|(y, row)| {
-        let line: Vec<f64> = (0..wide).map(|x| if inside[y * wide + x] { 0.0 } else { far }).collect();
-        row.copy_from_slice(&lower_envelope(&line));
-    });
-    let columns: Vec<Vec<f64>> = (0..wide)
-        .into_par_iter()
-        .map(|x| {
-            let line: Vec<f64> = (0..high).map(|y| rows[y * wide + x]).collect();
-            lower_envelope(&line)
-        })
-        .collect();
-    let mut all = vec![0.0; wide * high];
-    all.par_chunks_mut(wide).enumerate().for_each(|(y, row)| {
-        for (x, d) in row.iter_mut().enumerate() {
-            *d = columns[x][y] as f32;
-        }
-    });
-    all
-}
-
-/// The smallest of `given[q] + (p - q)²` for every place p, by Felzenszwalb and Huttenlocher.
-fn lower_envelope(given: &[f64]) -> Vec<f64> {
-    let n = given.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let (mut hull, mut starts) = (vec![0usize; n], vec![0.0f64; n + 1]);
-    let mut k = 0;
-    (starts[0], starts[1]) = (f64::NEG_INFINITY, f64::INFINITY);
-    let meet = |a: usize, b: usize| ((given[b] + (b * b) as f64) - (given[a] + (a * a) as f64)) / (2.0 * (b as f64 - a as f64));
-    for q in 1..n {
-        let mut s = meet(hull[k], q);
-        // The first start is minus infinity, so this stops there.
-        while s <= starts[k] {
-            k -= 1;
-            s = meet(hull[k], q);
-        }
-        k += 1;
-        hull[k] = q;
-        (starts[k], starts[k + 1]) = (s, f64::INFINITY);
-    }
-    k = 0;
-    (0..n)
-        .map(|p| {
-            while starts[k + 1] < p as f64 {
-                k += 1;
-            }
-            let q = hull[k];
-            (p as f64 - q as f64).powi(2) + given[q]
-        })
-        .collect()
-}
-
 /// How much of each pixel the outline covers, from 0 to 1, for an outline this many pixels
 /// wide around what is opaque enough.
 pub fn coverage(sheet: &Sheet, width: f32) -> Vec<f32> {
@@ -154,9 +98,23 @@ pub fn coverage(sheet: &Sheet, width: f32) -> Vec<f32> {
 }
 
 fn cover(inside: &[bool], wide: usize, high: usize, width: f32) -> Vec<f32> {
-    let far = distances(inside, wide, high);
-    // Smooth at its edge, like the rest of the artwork.
-    far.par_iter().map(|d| (width + 0.5 - d.sqrt()).clamp(0.0, 1.0)).collect()
+    let mut covered = vec![0.0; wide * high];
+    if wide == 0 || width <= -0.5 {
+        return covered;
+    }
+    // Past this it covers nothing. The nearest pixel of the artwork is always one at its edge.
+    let reach = (width + 0.5).ceil() as usize;
+    let edge = ring_of(inside, wide);
+    covered.par_chunks_mut(wide * BAND).enumerate().for_each_init(Vec::new, |near, (band, covered)| {
+        let top = band * BAND;
+        nearest(near, &edge, wide, top..top + covered.len() / wide, reach);
+        for ((covered, &(far, _)), &inside) in covered.iter_mut().zip(&*near).zip(&inside[top * wide..]) {
+            let far = if inside { 0.0 } else { (far as f32).sqrt() };
+            // Smooth at its edge, like the rest of the artwork.
+            *covered = (width + 0.5 - far).clamp(0.0, 1.0);
+        }
+    });
+    covered
 }
 
 /// The outline by itself, to show under a picture of `pixels` (opacity last), which is
@@ -312,15 +270,22 @@ mod tests {
     }
 
     #[test]
-    fn distances_are_exact() {
-        let inside = [false, false, true, false, false, false];
-        let far = distances(&inside, 6, 1);
-        assert_eq!(far, [4.0, 1.0, 0.0, 1.0, 4.0, 9.0]);
-        let mut inside = vec![false; 25];
-        inside[12] = true;
-        let far = distances(&inside, 5, 5);
-        assert_eq!(far[0], 8.0);
-        assert_eq!(far[7], 1.0);
-        assert_eq!(far[24], 8.0);
+    fn it_covers_what_is_close_enough() {
+        // Blocks, single pixels and some at the edges of the sheet, over several bands.
+        let (wide, high) = (90, 150);
+        let mut inside = vec![false; wide * high];
+        for (left, top, right, bottom) in [(0, 0, 9, 5), (30, 40, 60, 80), (45, 50, 50, 70), (70, 20, 71, 21), (88, 140, 90, 150), (20, 126, 21, 129)] {
+            for y in top..bottom {
+                inside[y * wide + left..y * wide + right].fill((left, top) != (45, 50));
+            }
+        }
+        let all: Vec<(usize, usize)> = (0..wide * high).filter(|&at| inside[at]).map(|at| (at % wide, at / wide)).collect();
+        for width in [0.3, 1.0, 5.0, 12.7, 200.0] {
+            let covered = cover(&inside, wide, high, width);
+            for (at, covered) in covered.iter().enumerate() {
+                let far = all.iter().map(|&(x, y)| (at % wide).abs_diff(x).pow(2) + (at / wide).abs_diff(y).pow(2)).min().unwrap();
+                assert_eq!(*covered, (width + 0.5 - (far as f32).sqrt()).clamp(0.0, 1.0), "{width} at {at}");
+            }
+        }
     }
 }

@@ -250,13 +250,18 @@ impl Outline {
         Self(spots, beside)
     }
 
-    /// How many pixels of streaks there are with these colours on screen.
-    pub fn streaks(&self, artwork: &Artwork, places: &[(u32, u32)], colours: &Colours) -> f32 {
-        let sums = self.0.iter().zip(LOOKS).map(|(spots, (_, agree))| {
+    /// How many pixels of streaks there are with these colours on screen. Stops looking once
+    /// there are `most` or more, and gives what it found by then.
+    pub fn streaks(&self, artwork: &Artwork, places: &[(u32, u32)], colours: &Colours, most: f32) -> f32 {
+        let mut worst = 0.0_f32;
+        for (spots, (_, agree)) in self.0.iter().zip(LOOKS) {
+            if worst >= most {
+                break;
+            }
             let found = spots.par_iter().filter_map(|spot| spot.streak(artwork, places, &self.1, colours, agree));
-            found.map(|(_, odd)| odd).collect::<Vec<_>>().iter().sum()
-        });
-        sums.fold(0.0, f32::max)
+            worst = worst.max(found.map(|(_, odd)| odd).collect::<Vec<_>>().iter().sum());
+        }
+        worst
     }
 }
 
@@ -470,7 +475,23 @@ fn is_meant(
     beside: &[[u32; 8]],
 ) -> bool {
     let colour = colours[me];
-    let mut own = artwork.behind(places[me], colour);
+    let own = artwork.behind(places[me], colour);
+    // How much of it there is behind the rest of the edge, once that makes a difference.
+    let usual = std::cell::OnceCell::new();
+    let is_more = |own: f32| {
+        own > MEANT
+            && own - usual.get_or_init(|| {
+                let rest: Vec<usize> =
+                    near.iter().map(|&i| i as usize).filter(|&i| difference(colours[i], colour) >= ODD).collect();
+                let some = rest.iter().step_by(rest.len() / 8 + 1);
+                let mut usual: Vec<f32> = some.map(|&i| artwork.behind(places[i], colour)).collect();
+                usual.sort_by(f32::total_cmp);
+                usual.get(usual.len() / 2).copied().unwrap_or(0.0)
+            }) > MEANT
+    };
+    if is_more(own) {
+        return true;
+    }
     if own <= 2.0 * MEANT {
         // The rest of its piece of edge: a part that gets thin belongs to what it is part of.
         let mut run = vec![me as u32];
@@ -484,18 +505,9 @@ fn is_meant(
             }
             last += 1;
         }
-        let some = run.iter().step_by(run.len() / RUN_PLACES + 1);
-        own = some.map(|&i| artwork.behind(places[i as usize], colour)).fold(own, f32::max);
+        return run.iter().step_by(run.len() / RUN_PLACES + 1).any(|&i| is_more(artwork.behind(places[i as usize], colour)));
     }
-    if own <= MEANT {
-        return false;
-    }
-    let rest: Vec<usize> =
-        near.iter().map(|&i| i as usize).filter(|&i| difference(colours[i], colour) >= ODD).collect();
-    let some = rest.iter().step_by(rest.len() / 8 + 1);
-    let mut usual: Vec<f32> = some.map(|&i| artwork.behind(places[i], colour)).collect();
-    usual.sort_by(f32::total_cmp);
-    own - usual.get(usual.len() / 2).copied().unwrap_or(0.0) > MEANT
+    false
 }
 
 #[cfg(test)]

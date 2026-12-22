@@ -464,8 +464,7 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
 }
 
 /// The logos of a sheet as pictures without the marks, each with its place on the sheet
-/// when it starts at `corner`.
-/// The marks go in groups of their own, as the mask has them too.
+/// when it starts at `corner`. The marks go in groups of their own, as the mask has them too.
 pub fn grouped(sheet: &Sheet, pieces: &[Piece], corner: [usize; 2]) -> Vec<(Sheet, [usize; 2])> {
     let place = |area: [usize; 4]| [area[0].saturating_sub(corner[0]), area[1].saturating_sub(corner[1])];
     let one = |piece: &Piece| (piece.cut(sheet), place(piece.area));

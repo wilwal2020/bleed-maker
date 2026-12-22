@@ -14,6 +14,7 @@ use tiny_skia::{FillRule, PathBuilder, Transform};
 
 use crate::{
     colours::{Colours, EMPTY, Image, Lab},
+    even::ByNumber,
     image_file,
     preview::{Look, screen},
     sheet::{DPI, Pixel, Sheet, paint_over},
@@ -243,14 +244,9 @@ impl Source {
         // Simplify the colours, and take out what should be see-through.
         let mut colours: Vec<u8> = self.colours.own.par_iter().map(|&fine| place[fine as usize]).collect();
         let smallest = (pixels(choices.smallest).powi(2) as usize).max(2);
-        let changed = clean(&mut colours, w, &labs, smallest);
-        let areas = Areas::new(&colours, w);
-        let (gone, switched) = areas.see_through(&colours, w, &swatches, &choices.switched);
-        let kept: Vec<u8> = colours
-            .par_iter()
-            .zip(&areas.number)
-            .map(|(&colour, &area)| if gone[area as usize] { EMPTY } else { colour })
-            .collect();
+        let (changed, areas) = clean(&mut colours, w, &labs, smallest);
+        let (gone, switched) = areas.see_through(&swatches, &choices.switched);
+        let kept = areas.painted(|area| if gone[area] { EMPTY } else { areas.list[area].colour });
         let others: Vec<u8> = self.colours.other.par_iter().map(|&fine| place[fine as usize]).collect();
         let share = |at: usize| {
             let same = others[at] == colours[at] || changed[at];
@@ -262,19 +258,20 @@ impl Source {
         let edge = bleed.ceil() as usize + 2;
         let (wide, high) = (w + 2 * edge, h + 2 * edge);
         let mut large = Flat::new(wide, high, w as f64 / self.size.0.max(1) as f64);
-        for y in 0..h {
+        let rows = (large.colours.par_chunks_mut(wide), large.other.par_chunks_mut(wide), large.share.par_chunks_mut(wide));
+        rows.into_par_iter().skip(edge).take(h).enumerate().for_each(|(y, (own, other, much))| {
+            own[edge..edge + w].copy_from_slice(&kept[y * w..][..w]);
             for x in 0..w {
-                let (from, to) = (y * w + x, (y + edge) * wide + x + edge);
-                large.colours[to] = kept[from];
+                let from = y * w + x;
                 let part = share(from);
                 if part < 255 {
-                    let other = across(&colours, &kept, w, from, others[from]);
-                    if other != UNKNOWN {
-                        (large.other[to], large.share[to]) = (other, part);
+                    let found = across(&colours, &kept, w, from, others[from]);
+                    if found != UNKNOWN {
+                        (other[x + edge], much[x + edge]) = (found, part);
                     }
                 }
             }
-        }
+        });
         large.find_shading(|at| {
             let (x, y) = (at % wide, at / wide);
             let inside = x >= edge && y >= edge && x < w + edge && y < h + edge;
@@ -374,9 +371,27 @@ pub fn to_rgb([l, a, b]: Lab) -> [f32; 3] {
 
 // ---------------------------------------------------------------------- areas
 
+/// Pixels beside each other in a row that have one colour.
+#[derive(Clone, Copy)]
+struct Run {
+    start: u32,
+    end: u32,
+    area: u32,
+}
+
+impl Run {
+    /// How many pixels of another row's run are right above or below this one.
+    fn shared(&self, other: &Run) -> usize {
+        self.end.min(other.end).saturating_sub(self.start.max(other.start)) as usize
+    }
+}
+
 /// Every stretch of one colour, numbered.
 struct Areas {
-    number: Vec<u32>,
+    w: usize,
+    /// Row by row, and where each row starts in that.
+    runs: Vec<Run>,
+    rows: Vec<usize>,
     list: Vec<Area>,
 }
 
@@ -395,11 +410,6 @@ fn beside(at: usize, w: usize, count: usize) -> impl Iterator<Item = usize> {
         .flatten()
 }
 
-/// The pixels to the left of and above one.
-fn before(at: usize, w: usize) -> impl Iterator<Item = usize> {
-    [(at % w > 0).then(|| at - 1), at.checked_sub(w)].into_iter().flatten()
-}
-
 fn top(parent: &mut [u32], mut i: u32) -> u32 {
     while parent[i as usize] != i {
         parent[i as usize] = parent[parent[i as usize] as usize];
@@ -410,44 +420,150 @@ fn top(parent: &mut [u32], mut i: u32) -> u32 {
 
 impl Areas {
     fn new(colours: &[u8], w: usize) -> Self {
-        let mut parent: Vec<u32> = (0..colours.len() as u32).collect();
-        for at in 0..colours.len() {
-            for near in before(at, w).filter(|&near| colours[near] == colours[at]) {
-                let (a, b) = (top(&mut parent, at as u32), top(&mut parent, near as u32));
-                parent[a.max(b) as usize] = a.min(b);
+        let found: Vec<Vec<Run>> = colours
+            .par_chunks(w)
+            .map(|row| {
+                let mut runs = Vec::new();
+                let mut start = 0;
+                for same in row.chunk_by(|a, b| a == b) {
+                    let end = start + same.len() as u32;
+                    runs.push(Run { start, end, area: 0 });
+                    start = end;
+                }
+                runs
+            })
+            .collect();
+        let mut rows = Vec::with_capacity(found.len() + 1);
+        rows.push(0);
+        found.iter().for_each(|row| rows.push(rows[rows.len() - 1] + row.len()));
+        let mut areas = Self { w, runs: found.concat(), rows, list: Vec::new() };
+        drop(found);
+
+        // Those above each other with the same colour belong together, under the first of them.
+        let colour = |y: usize, run: &Run| colours[y * w + run.start as usize];
+        let mut parent: Vec<u32> = (0..areas.runs.len() as u32).collect();
+        for y in 1..areas.height() {
+            areas.each_above(y, |i, above| {
+                if colour(y, &areas.runs[i]) == colour(y - 1, &areas.runs[above]) {
+                    let (a, b) = (top(&mut parent, i as u32), top(&mut parent, above as u32));
+                    parent[a.max(b) as usize] = a.min(b);
+                }
+            });
+        }
+        let h = areas.height();
+        for y in 0..h {
+            for i in areas.rows[y]..areas.rows[y + 1] {
+                let first = top(&mut parent, i as u32) as usize;
+                // The first run of an area always comes before the others.
+                if first == i {
+                    areas.runs[i].area = areas.list.len() as u32;
+                    areas.list.push(Area { colour: colour(y, &areas.runs[i]), size: 0, border: false });
+                } else {
+                    areas.runs[i].area = areas.runs[first].area;
+                }
+                let run = areas.runs[i];
+                let area = &mut areas.list[run.area as usize];
+                area.size += (run.end - run.start) as usize;
+                area.border |= run.start == 0 || y == 0 || run.end as usize == w || y + 1 == h;
             }
         }
-        let h = colours.len() / w;
-        let mut number = vec![0_u32; colours.len()];
-        let mut list: Vec<Area> = Vec::new();
-        for at in 0..colours.len() {
-            let first = top(&mut parent, at as u32) as usize;
-            // The first pixel of an area always comes before the others.
-            if first == at {
-                number[at] = list.len() as u32;
-                list.push(Area { colour: colours[at], size: 0, border: false });
-            } else {
-                number[at] = number[first];
+        areas
+    }
+
+    fn height(&self) -> usize {
+        self.rows.len() - 1
+    }
+
+    fn row(&self, y: usize) -> &[Run] {
+        &self.runs[self.rows[y]..self.rows[y + 1]]
+    }
+
+    /// Calls `each` with every run in a row and every one that it lies against in the row above.
+    fn each_above(&self, y: usize, mut each: impl FnMut(usize, usize)) {
+        let (mut above, last) = (self.rows[y - 1], self.rows[y]);
+        for i in self.rows[y]..self.rows[y + 1] {
+            let run = self.runs[i];
+            while self.runs[above].end <= run.start {
+                above += 1;
             }
-            let area = &mut list[number[at] as usize];
-            area.size += 1;
-            let (x, y) = (at % w, at / w);
-            area.border |= x == 0 || y == 0 || x + 1 == w || y + 1 == h;
+            let mut next = above;
+            while next < last && self.runs[next].start < run.end {
+                each(i, next);
+                next += 1;
+            }
         }
-        Self { number, list }
+    }
+
+    /// The runs of a row that a run of a row beside it lies against.
+    fn against(&self, y: usize, run: Run) -> impl Iterator<Item = &Run> {
+        let row = self.row(y);
+        let first = row.partition_point(|other| other.end <= run.start);
+        row[first..].iter().take_while(move |other| other.start < run.end)
+    }
+
+    /// Which area is at this pixel.
+    fn at(&self, x: usize, y: usize) -> usize {
+        let row = self.row(y);
+        row[row.partition_point(|run| run.end as usize <= x)].area as usize
+    }
+
+    /// Something for every pixel that only depends on its area.
+    fn painted<T: Copy + Default + Send>(&self, with: impl Fn(usize) -> T + Sync) -> Vec<T> {
+        let mut out = vec![T::default(); self.w * self.height()];
+        out.par_chunks_mut(self.w).enumerate().for_each(|(y, out)| {
+            for run in self.row(y) {
+                out[run.start as usize..run.end as usize].fill(with(run.area as usize));
+            }
+        });
+        out
+    }
+
+    /// Which areas have room for a block of three by three pixels.
+    fn solid(&self) -> Vec<bool> {
+        let blocks = |y: usize| {
+            let has_block = move |run: &&Run| {
+                let same = |y: usize| self.against(y, **run).filter(|other| other.area == run.area);
+                run.end - run.start >= 3
+                    && same(y - 1).any(|above| {
+                        same(y + 1).any(|below| run.start.max(above.start).max(below.start) + 3 <= run.end.min(above.end).min(below.end))
+                    })
+            };
+            let mut found: Vec<u32> = self.row(y).iter().filter(has_block).map(|run| run.area).collect();
+            found.dedup();
+            found
+        };
+        let found: Vec<u32> = (1..self.height().max(2) - 1).into_par_iter().flat_map_iter(blocks).collect();
+        let mut solid = vec![false; self.list.len()];
+        found.into_iter().for_each(|area| solid[area as usize] = true);
+        solid
     }
 
     /// For each area, the areas that lie against it.
-    fn neighbours(&self, w: usize) -> Vec<Vec<u32>> {
-        let mut found = HashSet::new();
-        for at in 0..self.number.len() {
-            for next in before(at, w) {
-                let (a, b) = (self.number[at], self.number[next]);
-                if a != b {
-                    found.insert((a.min(b), a.max(b)));
+    fn neighbours(&self) -> Vec<Vec<u32>> {
+        const ROWS: usize = 32;
+        let mut found: Vec<(u32, u32)> = (0..self.height().div_ceil(ROWS))
+            .into_par_iter()
+            .flat_map_iter(|band| {
+                let mut found: Vec<(u32, u32)> = Vec::new();
+                let mut add = |a: u32, b: u32| {
+                    let pair = (a.min(b), a.max(b));
+                    if a != b && found.last() != Some(&pair) {
+                        found.push(pair);
+                    }
+                };
+                for y in band * ROWS..((band + 1) * ROWS).min(self.height()) {
+                    self.row(y).windows(2).for_each(|pair| add(pair[0].area, pair[1].area));
+                    if y > 0 {
+                        self.each_above(y, |i, above| add(self.runs[i].area, self.runs[above].area));
+                    }
                 }
-            }
-        }
+                found.sort_unstable();
+                found.dedup();
+                found
+            })
+            .collect();
+        found.par_sort_unstable();
+        found.dedup();
         let mut near = vec![Vec::new(); self.list.len()];
         for (a, b) in found {
             near[a as usize].push(b);
@@ -458,18 +574,12 @@ impl Areas {
 
     /// Which areas are taken out, and the places that were switched over without
     /// the ones that undid another.
-    fn see_through(
-        &self,
-        colours: &[u8],
-        w: usize,
-        swatches: &[Swatch],
-        switched: &[[f32; 2]],
-    ) -> (Vec<bool>, Vec<[f32; 2]>) {
+    fn see_through(&self, swatches: &[Swatch], switched: &[[f32; 2]]) -> (Vec<bool>, Vec<[f32; 2]>) {
         let clear = |area: &Area| match area.colour {
             EMPTY => Clear::Outside,
             colour => swatches[colour as usize].clear,
         };
-        let near = self.neighbours(w);
+        let near = self.neighbours();
         // Start at the border and go on through everything that can go.
         let mut gone: Vec<bool> = self.list.iter().map(|a| a.border && clear(a) != Clear::Keep).collect();
         let mut todo: Vec<usize> = (0..gone.len()).filter(|&i| gone[i]).collect();
@@ -484,11 +594,10 @@ impl Areas {
         for (gone, area) in gone.iter_mut().zip(&self.list) {
             *gone |= clear(area) == Clear::Everywhere || area.colour == EMPTY;
         }
-        let h = colours.len() / w;
         let mut kept: Vec<(usize, [f32; 2])> = Vec::new();
         for &[x, y] in switched {
             let place = |v: f32, size: usize| ((v * size as f32) as usize).min(size - 1);
-            let area = self.number[place(y, h) * w + place(x, w)] as usize;
+            let area = self.at(place(x, self.w), place(y, self.height()));
             if self.list[area].colour != EMPTY {
                 gone[area] = !gone[area];
                 match kept.iter().position(|(other, _)| *other == area) {
@@ -502,55 +611,66 @@ impl Areas {
 }
 
 /// Removes specks, and thin lines of a mixed colour between two others. Gives
-/// the pixels that changed.
-fn clean(colours: &mut [u8], w: usize, labs: &[Lab], smallest: usize) -> Vec<bool> {
+/// the pixels that changed, and the areas there are then.
+fn clean(colours: &mut [u8], w: usize, labs: &[Lab], smallest: usize) -> (Vec<bool>, Areas) {
     let mut changed = vec![false; colours.len()];
     for _ in 0..2 {
         let areas = Areas::new(colours, w);
-        let h = colours.len() / w;
-        // Solid areas have room for a block of three by three pixels.
-        let mut solid = vec![false; areas.list.len()];
-        for y in 1..h.saturating_sub(1) {
-            for x in 1..w.saturating_sub(1) {
-                let at = y * w + x;
-                let number = areas.number[at];
-                if !solid[number as usize] {
-                    let block = [at - w - 1, at - w, at - w + 1, at - 1, at + 1, at + w - 1, at + w, at + w + 1];
-                    solid[number as usize] = block.iter().all(|&i| areas.number[i] == number);
-                }
-            }
-        }
-        // Which colours lie around the thin areas.
-        let mut around: HashMap<u32, HashMap<u8, usize>> = HashMap::new();
-        for at in 0..colours.len() {
-            let number = areas.number[at];
-            if !solid[number as usize] && colours[at] != EMPTY {
-                for next in beside(at, w, colours.len()).filter(|&i| colours[i] != colours[at]) {
-                    *around.entry(number).or_default().entry(colours[next]).or_default() += 1;
-                }
-            }
-        }
+        let h = areas.height();
         let mut remove: Vec<bool> = areas.list.iter().map(|a| a.size < smallest).collect();
-        for (number, near) in around {
-            let mut near: Vec<(u8, usize)> = near.into_iter().collect();
-            near.sort_by_key(|&(colour, count)| (std::cmp::Reverse(count), colour));
-            if let [(a, _), (b, count), ..] = near[..]
+        // Which colours lie around the thin areas, and along how many pixels.
+        let solid = areas.solid();
+        let looked_at = |area: usize| !remove[area] && !solid[area] && areas.list[area].colour != EMPTY;
+        let colour = |run: &Run| areas.list[run.area as usize].colour;
+        let mut around: ByNumber<u64, usize> = (0..h)
+            .into_par_iter()
+            .fold(ByNumber::default, |mut around, y| {
+                let row = areas.row(y);
+                for (i, run) in row.iter().enumerate().filter(|(_, run)| looked_at(run.area as usize)) {
+                    let mut add = |other: &Run, count: usize| {
+                        if colour(other) != colour(run) {
+                            *around.entry(u64::from(run.area) << 8 | u64::from(colour(other))).or_default() += count;
+                        }
+                    };
+                    let sides = [i.checked_sub(1).map(|i| &row[i]), row.get(i + 1)];
+                    sides.into_iter().flatten().for_each(|other| add(other, 1));
+                    for y in [y.checked_sub(1), Some(y + 1).filter(|&y| y < h)].into_iter().flatten() {
+                        areas.against(y, *run).for_each(|other| add(other, run.shared(other)));
+                    }
+                }
+                around
+            })
+            .reduce(ByNumber::default, |mut a, b| {
+                b.into_iter().for_each(|(key, count)| *a.entry(key).or_default() += count);
+                a
+            });
+        let mut near: Vec<(u32, std::cmp::Reverse<usize>, u8)> =
+            around.drain().map(|(key, count)| ((key >> 8) as u32, std::cmp::Reverse(count), key as u8)).collect();
+        near.par_sort_unstable();
+        for near in near.chunk_by(|a, b| a.0 == b.0) {
+            if let [(number, _, a), (_, std::cmp::Reverse(count), b), ..] = *near
                 && a != EMPTY
                 && b != EMPTY
-                && count * 5 > near.iter().map(|n| n.1).sum::<usize>()
+                && count * 5 > near.iter().map(|n| n.1.0).sum::<usize>()
                 && is_mix(labs[areas.list[number as usize].colour as usize], labs[a as usize], labs[b as usize])
             {
                 remove[number as usize] = true;
             }
         }
         if !remove.contains(&true) || !remove.contains(&false) {
-            break;
+            return (changed, areas);
         }
         // Let the colours around them grow in from all sides.
-        let mut missing: Vec<bool> = areas.number.iter().map(|&n| remove[n as usize]).collect();
-        let mut todo: VecDeque<usize> = (0..colours.len())
-            .filter(|&at| !missing[at] && beside(at, w, missing.len()).any(|i| missing[i]))
-            .collect();
+        let mut missing: Vec<bool> = areas.painted(|area| remove[area]);
+        let beside_missing = |y: usize| {
+            let missing = &missing;
+            let row = |y: usize| &missing[y * w..][..w];
+            let (here, above, below) = (row(y), row(y.saturating_sub(1)), row((y + 1).min(h - 1)));
+            (0..w)
+                .filter(move |&x| !here[x] && (above[x] || below[x] || x > 0 && here[x - 1] || x + 1 < w && here[x + 1]))
+                .map(move |x| y * w + x)
+        };
+        let mut todo: VecDeque<usize> = (0..h).into_par_iter().flat_map_iter(beside_missing).collect::<Vec<_>>().into();
         while let Some(at) = todo.pop_front() {
             for next in beside(at, w, colours.len()) {
                 if missing[next] {
@@ -562,7 +682,7 @@ fn clean(colours: &mut [u8], w: usize, labs: &[Lab], smallest: usize) -> Vec<boo
             }
         }
     }
-    changed
+    (changed, Areas::new(colours, w))
 }
 
 /// Whether a colour lies between two others, like on a blurry edge.
@@ -664,7 +784,8 @@ impl Flat {
 
     /// Carries the colours outwards.
     fn add_bleed(&mut self, width: f32) {
-        let nearest = nearest(&self.colours, self.w, self.h);
+        // Without bleed nothing is asked for it.
+        let nearest = if width > 0.5 { nearest(&self.colours, self.w, self.h) } else { Vec::new() };
         let w = self.w;
         let old = self.colours.clone();
         (&mut self.colours, &mut self.other, &mut self.share).into_par_iter().enumerate().for_each(
@@ -699,7 +820,7 @@ impl Flat {
     /// The shapes of each colour, the first at the bottom.
     fn layers(&self, count: usize) -> Vec<Vec<Shape>> {
         let areas = Areas::new(&self.colours, self.w);
-        let near = areas.neighbours(self.w);
+        let near = areas.neighbours();
         (0..count)
             .into_par_iter()
             .map(|layer| self.layer(layer as u8, &areas, &fully_under(&areas, &near, layer)))
@@ -708,12 +829,12 @@ impl Flat {
 
     fn layer(&self, me: u8, areas: &Areas, under: &HashSet<u32>) -> Vec<Shape> {
         let w = self.w;
+        let is_me = |run: &&Run| areas.list[run.area as usize].colour == me;
         // Only the part of the sheet that has this colour.
         let (mut left, mut top, mut right, mut bottom) = (usize::MAX, usize::MAX, 0, 0);
-        for (y, row) in self.colours.chunks(w).enumerate() {
-            if let Some(first) = row.iter().position(|&c| c == me) {
-                let last = row.iter().rposition(|&c| c == me).unwrap_or(first);
-                (left, right) = (left.min(first), right.max(last));
+        for y in 0..self.h {
+            for run in areas.row(y).iter().filter(is_me) {
+                (left, right) = (left.min(run.start as usize), right.max(run.end as usize - 1));
                 (top, bottom) = (top.min(y), y);
             }
         }
@@ -724,30 +845,30 @@ impl Flat {
         (left, top) = (left.saturating_sub(room), top.saturating_sub(room));
         (right, bottom) = ((right + room).min(w - 1), (bottom + room).min(self.h - 1));
         let (wide, high) = (right - left + 1, bottom - top + 1);
-        let full = |at: usize| (top + at / wide) * w + left + at % wide;
 
         let above = |colour: u8| colour > me && colour != EMPTY;
-        let mut near = vec![false; wide * high];
-        for at in 0..near.len() {
-            if self.colours[full(at)] == me {
-                let (x, y) = (at % wide, at / wide);
-                for y in y.saturating_sub(UNDER)..(y + UNDER + 1).min(high) {
-                    near[y * wide + x.saturating_sub(UNDER)..y * wide + (x + UNDER + 1).min(wide)].fill(true);
+        let part = |from: usize, to: usize| from.clamp(left, right + 1) - left..to.clamp(left, right + 1) - left;
+        let mut inside = vec![false; wide * high];
+        inside.par_chunks_mut(wide).enumerate().for_each(|(row, inside)| {
+            let y = top + row;
+            // A bit underneath those above it, and all the way under some.
+            for y in y.saturating_sub(UNDER).max(top)..=(y + UNDER).min(bottom) {
+                for run in areas.row(y).iter().filter(is_me) {
+                    inside[part((run.start as usize).saturating_sub(UNDER), run.end as usize + UNDER)].fill(true);
                 }
             }
-        }
-        let inside: Vec<bool> = (0..near.len())
-            .map(|at| {
-                let place = full(at);
-                let colour = self.colours[place];
-                colour == me || above(colour) && (near[at] || under.contains(&areas.number[place]))
-            })
-            .collect();
-        let value = |at: usize| {
-            let place = full(at);
+            for run in areas.row(y).iter().filter(|run| !is_me(run)) {
+                if !above(areas.list[run.area as usize].colour) {
+                    inside[part(run.start as usize, run.end as usize)].fill(false);
+                } else if under.contains(&run.area) {
+                    inside[part(run.start as usize, run.end as usize)].fill(true);
+                }
+            }
+        });
+        let value = |x: usize, y: usize| {
+            let place = (top + y) * w + left + x;
             // Shading has no edge to follow, so round off its pixel steps.
             if self.shading[place] && !above(self.colours[place]) {
-                let (x, y) = (at % wide, at / wide);
                 let (mut count, mut all) = (0_u32, 0_u32);
                 for y in y.saturating_sub(3)..(y + 4).min(high) {
                     for x in x.saturating_sub(3)..(x + 4).min(wide) {
@@ -757,9 +878,10 @@ impl Flat {
                 }
                 return (count * 255 / all) as u8;
             }
-            self.value(place, inside[at], |c| c == me || above(c))
+            self.value(place, inside[y * wide + x], |c| c == me || above(c))
         };
-        let values: Vec<u8> = (0..near.len()).map(value).collect();
+        let mut values = vec![0_u8; wide * high];
+        values.par_chunks_mut(wide).enumerate().for_each(|(y, row)| row.iter_mut().enumerate().for_each(|(x, v)| *v = value(x, y)));
         let shapes = trace_enlarged(wide, high, self.times, |at| values[at]);
         shapes.into_iter().map(|shape| moved(shape, |[x, y]| [x + left as f64, y + top as f64])).collect()
     }
@@ -798,30 +920,63 @@ fn fully_under(areas: &Areas, near: &[Vec<u32>], layer: usize) -> HashSet<u32> {
 /// For every pixel, the closest one that isn't empty.
 fn nearest(colours: &[u8], w: usize, h: usize) -> Vec<u32> {
     const NONE: u32 = u32::MAX;
-    // First up and down, then sideways using those.
-    let mut up_down = vec![NONE; colours.len()];
-    for at in 0..colours.len() {
-        if colours[at] != EMPTY {
-            up_down[at] = (at / w) as u32;
-        } else if at >= w {
-            up_down[at] = up_down[at - w];
-        }
-    }
-    let mut below = vec![NONE; w];
-    for y in (0..h).rev() {
-        for x in 0..w {
-            let at = y * w + x;
-            if colours[at] != EMPTY {
-                below[x] = y as u32;
-            }
-            let here = y as u32;
-            if below[x] != NONE && (up_down[at] == NONE || below[x] - here < here.abs_diff(up_down[at])) {
-                up_down[at] = below[x];
+    const ROWS: usize = 64;
+    // First up and down, then sideways using those, in bands of rows. What is closest above
+    // and below a band is found first.
+    let band = |band: usize| band * ROWS..((band + 1) * ROWS).min(h);
+    let bands = h.div_ceil(ROWS);
+    let ends = |rows: std::ops::Range<usize>| {
+        let (mut first, mut last) = (vec![NONE; w], vec![NONE; w]);
+        for y in rows {
+            for (x, _) in colours[y * w..][..w].iter().enumerate().filter(|(_, colour)| **colour != EMPTY) {
+                first[x] = first[x].min(y as u32);
+                last[x] = y as u32;
             }
         }
+        (first, last)
+    };
+    let ends: Vec<(Vec<u32>, Vec<u32>)> = (0..bands).into_par_iter().map(|i| ends(band(i))).collect();
+    let (mut above, mut below) = (vec![vec![NONE; w]], vec![vec![NONE; w]]);
+    let or = |a: &[u32], b: &[u32]| a.iter().zip(b).map(|(&a, &b)| if a == NONE { b } else { a }).collect::<Vec<u32>>();
+    for i in 1..bands {
+        above.push(or(&ends[i - 1].1, &above[i - 1]));
+        below.push(or(&ends[bands - i].0, &below[i - 1]));
     }
+    below.reverse();
+    drop(ends);
+
     let mut out = vec![0_u32; colours.len()];
-    out.par_chunks_mut(w).zip(up_down.par_chunks(w)).enumerate().for_each(|(y, (out, rows))| {
+    out.par_chunks_mut(ROWS * w).enumerate().for_each(|(i, out)| {
+        let from = band(i).start;
+        let colours = &colours[from * w..][..out.len()];
+        let mut up_down = vec![NONE; out.len()];
+        for at in 0..colours.len() {
+            up_down[at] = match () {
+                () if colours[at] != EMPTY => (from + at / w) as u32,
+                () if at >= w => up_down[at - w],
+                () => above[i][at],
+            };
+        }
+        let mut below = below[i].clone();
+        for row in (0..out.len() / w).rev() {
+            let here = (from + row) as u32;
+            for x in 0..w {
+                let at = row * w + x;
+                if colours[at] != EMPTY {
+                    below[x] = here;
+                }
+                if below[x] != NONE && (up_down[at] == NONE || below[x] - here < here.abs_diff(up_down[at])) {
+                    up_down[at] = below[x];
+                }
+            }
+        }
+        out.chunks_mut(w).zip(up_down.chunks(w)).enumerate().for_each(|(row, (out, rows))| sideways(out, rows, from + row));
+    });
+    return out;
+
+    /// Finishes one row, from the closest row in each of its columns.
+    fn sideways(out: &mut [u32], rows: &[u32], y: usize) {
+        let w = out.len();
         // The columns whose nearest pixel wins somewhere, and from where.
         let mut winners: Vec<(usize, f32)> = Vec::new();
         let height = |x: usize| (rows[x] as f32 - y as f32).powi(2);
@@ -850,8 +1005,7 @@ fn nearest(colours: &[u8], w: usize, h: usize) -> Vec<u32> {
                 *out = rows[column] * w as u32 + column as u32;
             }
         }
-    });
-    out
+    }
 }
 
 fn moved(shape: Shape, to: impl Fn(Point) -> Point) -> Shape {

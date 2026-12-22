@@ -1169,10 +1169,10 @@ pub fn add_buttons(ui: &mut Ui) -> [bool; 2] {
     pressed.inner
 }
 
-/// The width of the bleed, in millimetres: a number to type, and a slider.
 /// How tall the bleed width with its slider is.
 const BLEED_FIELD: f32 = 52.0;
 
+/// The width of the bleed, in millimetres: a number to type, and a slider.
 pub fn bleed_field(ui: &mut Ui, bleed: &mut f32, enabled: bool) -> Response {
     ui.add_enabled_ui(enabled, |ui| {
         let (size, layout) = (vec2(ui.available_width(), 32.0), Layout::left_to_right(Align::Center));

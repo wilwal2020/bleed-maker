@@ -30,6 +30,26 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.17.1",
+        hero: "Quicksilver",
+        date: "22 December 2026",
+        changes: &[
+            change(
+                "Faster, with the same results",
+                "On the files it was tested with, Make vector draws 2 to 5 times as fast, PDFs with large shapes open \
+                 up to 4 times as fast, making a picture larger takes about an eighth of the time, and a logo is \
+                 saved in two sizes in about 60 % of the time. PDFs that are mostly pictures open about as fast as before.",
+            ),
+            change(
+                "Clean up with AI doesn't hold up the window",
+                "In Single logo, the logo is now cut out next to everything else, so the rest can be used meanwhile. \
+                 It says that it is getting ready from the moment the button is clicked.",
+            ),
+            plain("AI clean-up uses less memory with large pictures"),
+            plain("The smallest pictures of a mail show first, so a large file doesn't keep the others waiting"),
+        ],
+    },
+    Release {
         version: "1.17.0",
         hero: "Wolverine",
         date: "21 December 2026",

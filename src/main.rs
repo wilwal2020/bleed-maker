@@ -66,6 +66,7 @@ mod trace;
 #[cfg(test)]
 mod vector_bench;
 mod twins;
+mod resize;
 mod ring;
 mod type1;
 mod vector;
@@ -227,6 +228,9 @@ struct Found {
 }
 
 type Stamp = (u64, SystemTime);
+
+/// A logo that was cut out to be cleaned up with AI: the file, which part, and what to send.
+type CutOut = (PathBuf, Option<usize>, Result<(part_ai::Job, gemini::Size), String>);
 
 /// The artwork with this much bleed, and these fixes.
 struct After {
@@ -533,7 +537,6 @@ struct App {
     bleed: f32,
     /// The bleed to show. Follows `bleed` once it isn't being dragged.
     wanted: f32,
-    /// The bleed for files with alignment marks while it is dragged.
     /// The group of logos that was clicked last, by a place in it, and its file.
     group_pick: Option<(PathBuf, [usize; 2])>,
     /// The box drawn with Shift to join groups, from where it started to the pointer.
@@ -542,6 +545,10 @@ struct App {
     references: reference::References,
     /// Logos of Single logo that are being cleaned up with AI.
     part_jobs: Vec<part_ai::Job>,
+    /// Those that aren't sent yet: the file, and which part. And where they come in once
+    /// they are cut out.
+    part_cutting: Vec<(PathBuf, Option<usize>)>,
+    cut_out: (Sender<CutOut>, Receiver<CutOut>),
     /// One that waits for a yes before it is sent, and at what size.
     part_asking: Option<(part_ai::Job, gemini::Size)>,
     /// Cleaned-up logos that were put back: the file, which part, and the new file.
@@ -742,6 +749,8 @@ impl App {
             boxing: None,
             references: reference::References::new(),
             part_jobs: Vec::new(),
+            part_cutting: Vec::new(),
+            cut_out: std::sync::mpsc::channel(),
             part_asking: None,
             put_back: std::sync::mpsc::channel(),
             opening: None,
@@ -1327,9 +1336,6 @@ impl App {
         (self.opening, self.cutting, self.finding, self.fixing) = (None, false, None, None);
     }
 
-    /// Adds what was looked into, and passes on what the other modes have to say.
-    /// Sends a logo that was asked to be cleaned up with AI in Single logo, and puts what
-    /// comes back where it was.
     /// The file on screen in the tab that is open.
     fn on_screen(&self) -> Option<&Path> {
         match self.mode {
@@ -1340,14 +1346,36 @@ impl App {
         }
     }
 
+    /// Sends a logo that was asked to be cleaned up with AI in Single logo, and puts what
+    /// comes back where it was.
     fn clean_parts(&mut self, ui: &Ui) {
         let say = |why: String| Some((why, Instant::now()));
         if let Some((file, part)) = self.single.ai_wish.take() {
             match self.single.cut_for_ai(&file, part) {
                 _ if !self.ai.has_key() => self.message = say("Add your Google API key in Touch-up first".into()),
+                Ok(cut) => {
+                    self.single.cleaning.push((file.clone(), part));
+                    self.part_cutting.push((file.clone(), part));
+                    let (news, wake) = (self.cut_out.0.clone(), ui.ctx().clone());
+                    std::thread::spawn(move || {
+                        let _ = news.send((file, part, worker::unless_it_breaks(cut)));
+                        wake.request_repaint();
+                    });
+                }
+                Err(why) => self.message = say(why),
+            }
+        }
+        // One question at a time.
+        while self.part_asking.is_none()
+            && let Ok((file, part, cut)) = self.cut_out.1.try_recv()
+        {
+            match cut {
                 Ok((job, size)) if self.ai.asks_each() => self.part_asking = Some((job, size)),
                 Ok((job, size)) => self.send_part(job, size),
-                Err(why) => self.message = say(why),
+                Err(why) => {
+                    self.not_sent(&file, part);
+                    self.message = say(why);
+                }
             }
         }
         self.ask_to_send_part(ui);
@@ -1375,6 +1403,9 @@ impl App {
             .cleaning
             .iter()
             .map(|(file, part)| {
+                if self.part_cutting.iter().any(|(cut, which)| (cut, which) == (file, part)) {
+                    return (file.clone(), *part, "Getting it ready to send".into(), 0.02);
+                }
                 let job = self.part_jobs.iter().find(|job| job.file == *file && job.part == *part);
                 let (text, done) = job
                     .and_then(|job| self.ai.part_progress(&job.crop))
@@ -1398,11 +1429,21 @@ impl App {
     fn send_part(&mut self, job: part_ai::Job, size: gemini::Size) {
         match self.ai.send_part(job.crop.clone(), size) {
             Ok(()) => {
-                self.single.cleaning.push((job.file.clone(), job.part));
+                self.part_cutting.retain(|(file, part)| (file, *part) != (&job.file, job.part));
                 self.part_jobs.push(job);
             }
-            Err(why) => self.message = Some((why, Instant::now())),
+            Err(why) => {
+                self.not_sent(&job.file, job.part);
+                self.message = Some((why, Instant::now()));
+            }
         }
+    }
+
+    /// For a logo that won't be sent after all.
+    fn not_sent(&mut self, file: &Path, part: Option<usize>) {
+        let others = |(old, which): &(PathBuf, Option<usize>)| (old.as_path(), *which) != (file, part);
+        self.part_cutting.retain(others);
+        self.single.cleaning.retain(others);
     }
 
     /// Asks before a logo is sent to be cleaned up, if every file is to be asked about.
@@ -1440,11 +1481,17 @@ impl App {
                 let (job, size) = self.part_asking.take().expect("it was there");
                 self.send_part(job, size);
             }
-            Some(false) => self.part_asking = None,
-            None => {}
+            Some(false) => {
+                let (job, _) = self.part_asking.take().expect("it was there");
+                self.not_sent(&job.file, job.part);
+            }
+            None => return,
         }
+        // There can be another one to ask about.
+        ui.ctx().request_repaint();
     }
 
+    /// Adds what was looked into, and passes on what the other modes have to say.
     fn take_pages(&mut self) {
         // Also for a mail that is opened before the mail window was first shown.
         (self.mails.summarise, self.mails.no_background) = (self.settings.mail_summary, self.settings.mail_no_background);
@@ -1649,8 +1696,6 @@ impl App {
         move |_: &Path| wanted
     }
 
-    /// Opens the file on screen first, then the others, so that they are ready
-    /// when they are clicked.
     /// The file to get ready next: of those added last, the first one after the file on the
     /// screen, as that is the one looked at next.
     fn next_in_line(&self, can: impl Fn(&Item) -> bool) -> Option<usize> {
@@ -1660,6 +1705,8 @@ impl App {
         all.max_by_key(|(at, i)| (i.batch, after(*at), std::cmp::Reverse(*at))).map(|(at, _)| at)
     }
 
+    /// Opens the file on screen first, then the others, so that they are ready
+    /// when they are clicked.
     fn open_next(&mut self) {
         if self.opening.is_some() || self.saving {
             return;
@@ -4031,6 +4078,59 @@ mod tests {
         app.start_auto_fix(1, &[0]);
         settle(&mut app);
         assert!(app.items[1].fixes.is_empty() && app.message.is_some(), "{by_hand:?}");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_logo_is_sent_after_a_yes_and_comes_back_in_its_place() {
+        use ai_worker::tests::{answer_with, made_up_logo, pretend};
+        let folder = std::env::temp_dir().join(format!("bleed-maker-send-part-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("logo.png");
+        made_up_logo(&file, (300, 200));
+        let back = ::image::RgbaImage::from_pixel(600, 400, ::image::Rgba([20, 30, 210, 255]));
+        let google = pretend(vec![(200, answer_with(&back))], Duration::from_millis(20));
+        let asked = || google.asked.lock().unwrap().len();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx);
+        app.settings = Settings::default();
+        app.ai = AiMode::pretend(&ctx, google.server.clone(), &folder);
+        app.single.add(vec![file.clone()]);
+        let until = |app: &mut App, key: Option<egui::Key>, done: &dyn Fn(&App) -> bool| {
+            let start = Instant::now();
+            while !done(app) {
+                assert!(start.elapsed().as_secs() < 30);
+                let press = key.map(|key| Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+                let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)));
+                let input = egui::RawInput { screen_rect, events: press.into_iter().collect(), focused: true, ..Default::default() };
+                ctx.run_ui(input, |ui| {
+                    app.single.work(&app.settings);
+                    app.ai.work();
+                    app.clean_parts(ui);
+                }).textures_delta.clear();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut app, None, &|app| app.single.cut_for_ai(&file, None).is_ok());
+        // It is cut out next to the window, and shown as being cleaned up from the start.
+        app.single.ai_wish = Some((file.clone(), None));
+        until(&mut app, None, &|app| app.single.ai_wish.is_none());
+        assert_eq!(app.single.cleaning, [(file.clone(), None)]);
+        assert_eq!(app.single.cleaning_progress[0].2, "Getting it ready to send");
+        until(&mut app, None, &|app| app.part_asking.is_some());
+        // Escape is a no: nothing is sent, and it can be asked for again.
+        until(&mut app, Some(egui::Key::Escape), &|app| app.part_asking.is_none());
+        assert!(app.single.cleaning.is_empty() && app.part_cutting.is_empty() && app.part_jobs.is_empty());
+        app.single.ai_wish = Some((file.clone(), None));
+        until(&mut app, None, &|app| app.part_asking.is_some());
+        assert_eq!(asked(), 0);
+        let (job, size) = app.part_asking.take().unwrap();
+        app.send_part(job, size);
+        until(&mut app, None, &|app| app.single.cleaning.is_empty());
+        assert!(asked() == 1 && app.part_cutting.is_empty() && app.part_jobs.is_empty());
+        let new = app.single.selected().unwrap();
+        assert!(new != file && parts::file_name(new).contains("AI"), "{new:?}");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

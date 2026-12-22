@@ -13,7 +13,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use image::{DynamicImage, ImageFormat, RgbaImage, imageops::FilterType};
+use image::{ImageFormat, RgbaImage, imageops::FilterType};
+use rayon::prelude::*;
 use serde_json::Value;
 
 use crate::{
@@ -22,6 +23,7 @@ use crate::{
     gemini::{self, Ask, Task},
     image_file,
     preview::{Photo, screen},
+    resize,
     sheet::DPI,
     trace::Segment,
     vector::{Choices, Drawing, open_image},
@@ -157,9 +159,7 @@ pub fn pixels(file: &Path) -> Result<RgbaImage, String> {
 fn pixels_and_dpi(file: &Path) -> Result<(RgbaImage, f64), String> {
     if image_file::is_pdf(file) {
         let sheet = load(file, false)?;
-        let pixels = (0..sheet.width * sheet.height).flat_map(|at| sheet.visible(at)).collect();
-        let picture = RgbaImage::from_raw(sheet.width as u32, sheet.height as u32, pixels).ok_or("Can't open this PDF")?;
-        Ok((picture, crate::sheet::DPI))
+        Ok((sheet.picture(), DPI))
     } else {
         let opened = image_file::open_with_background(file)?;
         let dpi = opened.dpi;
@@ -237,14 +237,13 @@ fn vector_of(picture: &Path) -> Result<(String, RgbaImage), String> {
     if drawing.mask.is_empty() {
         return Err("Everything in this picture is see-through".into());
     }
-    let sheet = drawing.to_sheet();
+    let mut look = drawing.to_sheet().picture();
     // Without the opacity multiplied in, as pictures are kept.
-    let pixels = (0..sheet.width * sheet.height).flat_map(|at| {
-        let [r, g, b, a] = sheet.visible(at);
+    look.par_pixels_mut().filter(|pixel| pixel.0[3] < 255).for_each(|pixel| {
+        let [r, g, b, a] = pixel.0;
         let plain = |v: u8| if a == 0 { 0 } else { (u16::from(v) * 255 / u16::from(a)).min(255) as u8 };
-        [plain(r), plain(g), plain(b), a]
+        pixel.0 = [plain(r), plain(g), plain(b), a];
     });
-    let look = RgbaImage::from_raw(sheet.width as u32, sheet.height as u32, pixels.collect()).ok_or("Can't draw the vector")?;
     Ok((svg_of(&drawing), look))
 }
 
@@ -316,7 +315,7 @@ pub fn edge_colour(picture: &RgbaImage) -> [u8; 4] {
 
 pub fn png(picture: &RgbaImage) -> Result<Vec<u8>, String> {
     let mut bytes = Cursor::new(Vec::new());
-    DynamicImage::ImageRgba8(picture.clone()).write_to(&mut bytes, ImageFormat::Png).map_err(|e| e.to_string())?;
+    picture.write_to(&mut bytes, ImageFormat::Png).map_err(|e| e.to_string())?;
     Ok(bytes.into_inner())
 }
 
@@ -347,18 +346,18 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
     }
     let ask = Ask { see_through: original.pixels().any(|pixel| pixel.0[3] < 250), ..ask.clone() };
     // Made smaller if it is very large, then padded out to a shape the model can make.
-    let sent = if longest > LONGEST_SENT {
+    let smaller = (longest > LONGEST_SENT).then(|| {
         let scale = f64::from(LONGEST_SENT) / f64::from(longest);
         let size = [w, h].map(|v| ((f64::from(v) * scale).round() as u32).max(1));
-        image::imageops::resize(&original, size[0], size[1], FilterType::Lanczos3)
-    } else {
-        original.clone()
-    };
+        resize::colours(&original, size[0], size[1], FilterType::Lanczos3)
+    });
+    let sent = smaller.as_ref().unwrap_or(&original);
     let (sw, sh) = sent.dimensions();
     let shape = gemini::ratio(sw, sh);
     let (pw, ph, left, top) = gemini::padded(sw, sh, shape);
-    let mut canvas = RgbaImage::from_pixel(pw, ph, image::Rgba(if ask.see_through { [0; 4] } else { edge_colour(&sent) }));
-    image::imageops::overlay(&mut canvas, &sent, i64::from(left), i64::from(top));
+    let mut canvas = RgbaImage::from_pixel(pw, ph, image::Rgba(if ask.see_through { [0; 4] } else { edge_colour(sent) }));
+    image::imageops::overlay(&mut canvas, sent, i64::from(left), i64::from(top));
+    drop(smaller);
     let reference = match &ask.reference {
         Some(path) => Some(unless_it_breaks(|| reference_png(path)).map_err(|why| failed(format!("The reference picture can't be used ({why})")))?),
         None => None,
@@ -411,7 +410,7 @@ fn run(setup: &Setup, stop: &Stop, round: u64, file: &Path, ask: &Ask, said: imp
     let result = image::imageops::crop_imm(&got, x, y, width, height).to_image();
     drop(got);
     let result = match ask.keep_size && result.dimensions() != (w, h) {
-        true => image::imageops::resize(&result, w, h, FilterType::Lanczos3),
+        true => resize::colours(&result, w, h, FilterType::Lanczos3),
         false => result,
     };
     let changed = changed(&original, &result);
@@ -439,7 +438,7 @@ fn reference_png(file: &Path) -> Result<Vec<u8>, String> {
     let picture = match longest > 1024 {
         true => {
             let scale = 1024.0 / f64::from(longest);
-            image::imageops::resize(&picture, ((f64::from(w) * scale) as u32).max(1), ((f64::from(h) * scale) as u32).max(1), FilterType::Triangle)
+            resize::colours(&picture, ((f64::from(w) * scale) as u32).max(1), ((f64::from(h) * scale) as u32).max(1), FilterType::Triangle)
         }
         false => picture,
     };
@@ -452,7 +451,7 @@ pub fn changed(original: &RgbaImage, result: &RgbaImage) -> f32 {
     let (w, h) = original.dimensions();
     let scale = (400.0 / f64::from(w.max(h))).min(1.0);
     let size = [w, h].map(|v| ((f64::from(v) * scale).round() as u32).max(1));
-    let small = |picture: &RgbaImage| image::imageops::resize(picture, size[0], size[1], FilterType::Triangle);
+    let small = |picture: &RgbaImage| resize::colours(picture, size[0], size[1], FilterType::Triangle);
     let (a, b) = (small(original), small(result));
     let behind = edge_colour(original).map(f32::from);
     let seen = |pixel: [u8; 4]| {

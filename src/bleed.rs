@@ -178,11 +178,27 @@ impl Ring {
         })
     }
 
-    /// How much of the edge around a ring pixel has the same colour as it.
-    fn share(inks: &[Ink], me: usize, near: &[Near]) -> f32 {
+    /// Whether at least this part of the edge around a ring pixel has the same colour as it.
+    fn agrees(inks: &[Ink], me: usize, near: &[Near], least: f32) -> bool {
         let all: usize = near.iter().map(|near| near.to - near.from).sum();
-        let same: usize = near.iter().map(|near| count_alike(&inks[near.from..near.to], inks[me])).sum();
-        same as f32 / all as f32
+        let is_enough = |same: usize| same as f32 / all as f32 >= least;
+        let mut wanted = (least * all as f32) as usize;
+        while !is_enough(wanted) {
+            wanted += 1;
+        }
+        while wanted > 0 && is_enough(wanted - 1) {
+            wanted -= 1;
+        }
+        // Until it is certain, whatever the rest is.
+        let (mut same, mut left) = (0, all);
+        for near in near {
+            if same >= wanted || same + left < wanted {
+                break;
+            }
+            same += count_alike(&inks[near.from..near.to], inks[me]);
+            left -= near.to - near.from;
+        }
+        same >= wanted
     }
 }
 
@@ -504,7 +520,7 @@ pub fn colours_of(pixel: impl Fn(usize) -> Pixel + Sync, shape: &[bool], size: [
     let outer = ring.settle(&layers[0], |_| true);
     // Where the outermost pixels keep changing colour, and where the others are needed for
     // that: all around there.
-    let differs = ring.map_near(STRETCH, |_| true, |_| false, |i, near, _: &mut ()| Ring::share(&outer, i, near) < DISAGREE);
+    let differs = ring.map_near(STRETCH, |_| true, |_| false, |i, near, _: &mut ()| !Ring::agrees(&outer, i, near, DISAGREE));
     let is_wanted = around(ring, &differs, size);
     let inner: Vec<Vec<Ink>> = if differs.contains(&true) {
         layers[1..].iter().map(|layer| ring.settle(layer, |i| is_wanted[i])).collect()
@@ -512,7 +528,7 @@ pub fn colours_of(pixel: impl Fn(usize) -> Pixel + Sync, shape: &[bool], size: [
         Vec::new()
     };
     let chosen: Vec<Ink> = ring.map_near(STRETCH, |i| differs[i], |i| outer[i], |i, near, _: &mut ()| {
-        inner.iter().find(|layer| Ring::share(layer, i, near) >= AGREE).map_or(outer[i], |layer| layer[i])
+        inner.iter().find(|layer| Ring::agrees(layer, i, near, AGREE)).map_or(outer[i], |layer| layer[i])
     });
     let settled = ring.settle(&chosen, |_| true);
     let strong: Vec<Ink> =

@@ -76,9 +76,10 @@ impl Edge {
         (0..self.own.len()).filter(|&i| self.own[i])
     }
 
-    /// How many pixels of streaks there are with these colours on screen.
-    fn streaks(&self, artwork: &Artwork, colours: &Vec<[f32; 3]>) -> f32 {
-        self.outline.streaks(artwork, &self.places, colours)
+    /// How many pixels of streaks there are with these colours on screen, or some number from
+    /// `most` on if there are that many.
+    fn streaks(&self, artwork: &Artwork, colours: &Vec<[f32; 3]>, most: f32) -> f32 {
+        self.outline.streaks(artwork, &self.places, colours, most)
     }
 
     /// The colours of the bleed once it is smoothed this much.
@@ -87,12 +88,11 @@ impl Edge {
         let edge: Vec<(u32, u32, Ink)> =
             self.own().map(|i| (self.places[i].0 + left, self.places[i].1 + top, inks[i])).collect();
         let field = Field::even_at_edge(&edge, bleed, amount);
-        let mut smooth = inks.to_vec();
-        for i in self.own() {
+        let at = |(i, &ink): (usize, &Ink)| {
             let (x, y) = self.places[i];
-            smooth[i] = field.at((x + left) as usize, (y + top) as usize);
-        }
-        smooth
+            if self.own[i] { field.at((x + left) as usize, (y + top) as usize) } else { ink }
+        };
+        inks.par_iter().enumerate().with_min_len(256).map(at).collect()
     }
 }
 
@@ -189,17 +189,23 @@ impl Search<'_> {
     }
 
     /// What it costs to do it with one of these amounts of smoothing: the least, and for which
-    /// of them that is.
-    fn least(&mut self, way: &mut Way, amounts: &[Option<f32>], bleed: f32) -> (f32, Option<f32>) {
+    /// of them that is. From `most` on it makes no difference how much it is, so that isn't
+    /// worked out any further.
+    fn least(&mut self, way: &mut Way, amounts: &[Option<f32>], bleed: f32, most: f32) -> (f32, Option<f32>) {
         swap(&mut self.sheet, &mut way.changed);
         let artwork = Artwork::new(&self.sheet, &self.edge.shape);
-        let costs: Vec<_> = amounts.par_iter().map(|&even| (self.cost(way, &artwork, even, bleed), even)).collect();
+        let costs: Vec<_> = amounts.par_iter().map(|&even| (self.cost(way, &artwork, even, bleed, most), even)).collect();
         swap(&mut self.sheet, &mut way.changed);
         costs.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).expect("some")
     }
 
-    /// While its changes are on the sheet.
-    fn cost(&self, way: &Way, artwork: &Artwork, even: Option<f32>, bleed: f32) -> f32 {
+    /// While its changes are on the sheet. Some number from `most` on if it is that much.
+    fn cost(&self, way: &Way, artwork: &Artwork, even: Option<f32>, bleed: f32, most: f32) -> f32 {
+        // Without looking at the colours it is this much already.
+        let known = way.cost + even.map_or(0.0, |amount| 0.02 * (1.0 + amount));
+        if known >= most {
+            return known;
+        }
         let smooth = even.map(|amount| self.edge.smooth(&way.inks, bleed, amount));
         let inks = smooth.as_deref().unwrap_or(&way.inks);
         let seen = self.sheet.all_seen(inks);
@@ -220,7 +226,15 @@ impl Search<'_> {
             FOREIGN * foreign + RIM * rim + CHANGED * differ(self.seen[i], ink)
         };
         let edge: Vec<f32> = self.own.par_iter().map(at).collect();
-        way.cost + STREAK * self.edge.streaks(artwork, &seen) + edge.iter().sum::<f32>() + even.map_or(0.0, |amount| 0.02 * (1.0 + amount))
+        let edge = edge.iter().sum::<f32>();
+        // Looking for streaks takes longest, so not if it is too much without them. A little
+        // more than that, as it is added up in another order here.
+        let enough = (most * 1.001 - known - edge) / STREAK;
+        let streaks = if enough > 0.0 { self.edge.streaks(artwork, &seen, enough) } else { 0.0 };
+        if streaks >= enough {
+            return most * 1.001;
+        }
+        way.cost + STREAK * streaks + edge + even.map_or(0.0, |amount| 0.02 * (1.0 + amount))
     }
 }
 
@@ -240,7 +254,7 @@ pub fn auto_fix(sheet: &Sheet, corner: [usize; 2], bleed: f32, logos: &Logos, lo
 
     let before = edge_colours(&original, &edge.shape, &edge.ring);
     let seen = original.all_seen(&before);
-    if edge.streaks(&Artwork::new(&original, &edge.shape), &seen) == 0.0 {
+    if edge.streaks(&Artwork::new(&original, &edge.shape), &seen, f32::MIN_POSITIVE) == 0.0 {
         return None;
     }
     let layers = ring_layers(&original, &edge.shape, &edge.ring);
@@ -260,7 +274,8 @@ pub fn auto_fix(sheet: &Sheet, corner: [usize; 2], bleed: f32, logos: &Logos, lo
         if found.len() == BEST && way.cost >= found[BEST - 1].0 {
             continue;
         }
-        let (cost, even) = search.least(&mut way, &FIRST, bleed);
+        let most = if found.len() == BEST { found[BEST - 1].0 } else { f32::INFINITY };
+        let (cost, even) = search.least(&mut way, &FIRST, bleed, most);
         found.push((cost, even, way));
         // The others need not stay in memory.
         found.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -271,10 +286,13 @@ pub fn auto_fix(sheet: &Sheet, corner: [usize; 2], bleed: f32, logos: &Logos, lo
             break;
         }
     }
+    // Only what is better than all of them so far makes a difference.
+    let mut best = found.first()?.0;
     for (cost, even, way) in &mut found {
-        let better = search.least(way, &THEN, bleed);
-        if better.0 < *cost {
+        let better = search.least(way, &THEN, bleed, best);
+        if better.0 < best {
             (*cost, *even) = better;
+            best = better.0;
         }
     }
     let (_, even, way) = found.into_iter().min_by(|a, b| a.0.total_cmp(&b.0))?;

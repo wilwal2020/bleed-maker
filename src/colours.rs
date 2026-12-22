@@ -72,8 +72,10 @@ impl Colours {
     pub fn new(image: &Image) -> Self {
         let (w, h) = (image.width, image.height);
         let mixed = mix(image);
-        let edges = settle_edges(&mixed, w, h);
-        let clean = smooth(&edges.iter().map(|e| e.own).collect::<Vec<_>>(), w, h);
+        let (own, edges) = settle_edges(&mixed, w, h);
+        drop(mixed);
+        let clean = smooth(&own, w, h);
+        drop(own);
 
         let (fine, table) = fine_colours(&clean, &edges);
         let number = |colour: Mixed| if colour[3] < 0.5 { EMPTY } else { table[cell(plain(colour))] };
@@ -129,15 +131,23 @@ fn mix_lab(r: f32, g: f32, b: f32) -> Lab {
 
 fn mix(image: &Image) -> Vec<Mixed> {
     let light: [f32; 256] = std::array::from_fn(|v| straighten(v as f32 / 255.0));
-    image
-        .pixels
-        .par_iter()
-        .map(|&[r, g, b, opacity]| {
-            let part = f32::from(opacity) / 255.0;
-            let [l, a, b] = mix_lab(light[r as usize], light[g as usize], light[b as usize]);
-            [l * part, a * part, b * part, part]
-        })
-        .collect()
+    let mix = |[r, g, b, opacity]: [u8; 4]| {
+        let part = f32::from(opacity) / 255.0;
+        let [l, a, b] = mix_lab(light[r as usize], light[g as usize], light[b as usize]);
+        [l * part, a * part, b * part, part]
+    };
+    let mut out = vec![[0.0; 4]; image.pixels.len()];
+    out.par_chunks_mut(1024).zip(image.pixels.par_chunks(1024)).for_each(|(out, pixels)| {
+        // Neighbours are often the same.
+        let mut last = (pixels[0], mix(pixels[0]));
+        for (out, &pixel) in out.iter_mut().zip(pixels) {
+            if last.0 != pixel {
+                last = (pixel, mix(pixel));
+            }
+            *out = last.1;
+        }
+    });
+    out
 }
 
 fn plain([l, a, b, opacity]: Mixed) -> Lab {
@@ -148,14 +158,14 @@ fn plain([l, a, b, opacity]: Mixed) -> Lab {
 
 #[derive(Clone, Copy)]
 struct Edge {
-    own: Mixed,
     other: Mixed,
     share: f32,
     /// Not on an edge, so its colour can be trusted.
     flat: bool,
 }
 
-fn settle_edges(mixed: &[Mixed], w: usize, h: usize) -> Vec<Edge> {
+/// For every pixel the colour of the side of the edge it is on, and the rest.
+fn settle_edges(mixed: &[Mixed], w: usize, h: usize) -> (Vec<Mixed>, Vec<Edge>) {
     let at = |x: isize, y: isize| {
         mixed[y.clamp(0, h as isize - 1) as usize * w + x.clamp(0, w as isize - 1) as usize]
     };
@@ -169,12 +179,13 @@ fn settle_edges(mixed: &[Mixed], w: usize, h: usize) -> Vec<Edge> {
                 + (four[2][i] * (1.0 - part_x) + four[3][i] * part_x) * part_y
         })
     };
+    let (mut own, mut edges) = (Vec::new(), Vec::new());
     (0..w * h)
         .into_par_iter()
         .map(|i| {
             let (x, y) = ((i % w) as isize, (i / w) as isize);
             let me = mixed[i];
-            let still = Edge { own: me, other: me, share: 1.0, flat: true };
+            let still = (me, Edge { other: me, share: 1.0, flat: true });
             let across = minus(at(x + 1, y), at(x - 1, y));
             let down = minus(at(x, y + 1), at(x, y - 1));
             let (xx, xy, yy) = (dot(across, across), dot(across, down), dot(down, down));
@@ -214,33 +225,59 @@ fn settle_edges(mixed: &[Mixed], w: usize, h: usize) -> Vec<Edge> {
             let part = (dot(minus(me, a), whole) / (length * length)).clamp(0.0, 1.0);
             let flat = false;
             if part < 0.5 {
-                Edge { own: a, other: b, share: 1.0 - part, flat }
+                (a, Edge { other: b, share: 1.0 - part, flat })
             } else {
-                Edge { own: b, other: a, share: part, flat }
+                (b, Edge { other: a, share: part, flat })
             }
         })
-        .collect()
+        .unzip_into_vecs(&mut own, &mut edges);
+    (own, edges)
 }
 
 /// Averages every pixel with similar ones around it, which removes noise.
 fn smooth(colours: &[Mixed], w: usize, h: usize) -> Vec<Mixed> {
+    /// Rows and pixels that are done together.
+    const ROWS: usize = 16;
+    const MANY: usize = 8;
+    const REACH: usize = 2;
+    let long = w.next_multiple_of(MANY) + 2 * REACH;
     let mut out = vec![[0.0; 4]; colours.len()];
-    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
-        for (x, out) in row.iter_mut().enumerate() {
-            let me = colours[y * w + x];
-            let (mut sum, mut total) = ([0.0; 4], 0.0);
-            for y in y.saturating_sub(2)..(y + 3).min(h) {
-                for &near in &colours[y * w + x.saturating_sub(2)..y * w + (x + 3).min(w)] {
-                    let off = minus(near, me);
-                    if dot(off, off) < ALIKE * ALIKE {
-                        total += 1.0;
-                        for (s, v) in sum.iter_mut().zip(near) {
-                            *s += v;
+    out.par_chunks_mut(ROWS * w).enumerate().for_each_init(Vec::new, |planes: &mut Vec<[f32; 4]>, (band, out)| {
+        // These rows and those around them, with something around those that is like nothing.
+        let (from, count) = (band * ROWS, out.len() / w);
+        planes.clear();
+        planes.resize((count + 2 * REACH) * long, [f32::NAN; 4]);
+        for (i, row) in planes.chunks_exact_mut(long).enumerate() {
+            if let Some(y) = (from + i).checked_sub(REACH).filter(|&y| y < h) {
+                row[REACH..REACH + w].copy_from_slice(&colours[y * w..][..w]);
+            }
+        }
+        let take = |at: usize| -> [[f32; MANY]; 4] {
+            let pixels: &[[f32; 4]; MANY] = planes[at..at + MANY].try_into().expect("this many");
+            std::array::from_fn(|i| std::array::from_fn(|x| pixels[x][i]))
+        };
+        for (i, row) in out.chunks_exact_mut(w).enumerate() {
+            for (part, out) in row.chunks_mut(MANY).enumerate() {
+                let at = (i + REACH) * long + REACH + part * MANY;
+                let me = take(at);
+                let (mut sum, mut total) = ([[0.0_f32; MANY]; 4], [0.0_f32; MANY]);
+                for row in 0..2 * REACH + 1 {
+                    for column in 0..2 * REACH + 1 {
+                        let near = take(at + row * long + column - REACH * long - REACH);
+                        for x in 0..MANY {
+                            let off = |i: usize| (near[i][x] - me[i][x]) * (near[i][x] - me[i][x]);
+                            let alike = off(0) + off(1) + off(2) + off(3) < ALIKE * ALIKE;
+                            total[x] += if alike { 1.0 } else { 0.0 };
+                            for i in 0..4 {
+                                sum[i][x] += if alike { near[i][x] } else { 0.0 };
+                            }
                         }
                     }
                 }
+                for (x, out) in out.iter_mut().enumerate() {
+                    *out = std::array::from_fn(|i| sum[i][x] / total[x]);
+                }
             }
-            *out = sum.map(|s: f32| s / total);
         }
     });
     out

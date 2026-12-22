@@ -92,6 +92,15 @@ impl Sheet {
         rest.iter_mut().enumerate().for_each(|(i, seen)| *seen = self.visible(at + i));
     }
 
+    /// All of it as `visible` gives it.
+    pub fn picture(&self) -> image::RgbaImage {
+        let mut bytes = vec![0; self.pixels.len() * 4];
+        let (seen, _) = bytes.as_chunks_mut();
+        let wide = self.width.max(1);
+        seen.par_chunks_mut(wide).enumerate().for_each(|(y, row)| self.visible_row(y * wide, row));
+        image::RgbaImage::from_raw(self.width as u32, self.height as u32, bytes).expect("four bytes for each pixel")
+    }
+
     /// Red, green and blue of a pixel already multiplied by the opacity, and the opacity.
     pub fn visible(&self, at: usize) -> [u8; 4] {
         let [c, m, y, k, opacity] = self.pixels[at];
