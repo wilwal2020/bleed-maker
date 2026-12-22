@@ -445,13 +445,9 @@ fn heading_of(ui: &mut Ui, wide: f32, name: &str, count: usize, busy: bool) -> b
             return;
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Only a cross where the word doesn't fit.
-            let font = egui::FontId::proportional(12.0);
-            let room = ui.available_width();
-            let word = ui.painter().layout_no_wrap("Clear".into(), font, Color32::WHITE).size().x + 4.0;
-            let text = if word <= room { "Clear" } else { "×" };
+            // A cross on both, as the word doesn't fit beside the longer name.
             let about = format!("Empties only the list {}. Nothing is deleted from your computer", name.to_lowercase());
-            let pressed = ui.add_enabled_ui(!busy, |ui| button(ui, text)).inner.on_hover_text(about);
+            let pressed = ui.add_enabled_ui(!busy, |ui| button(ui, "×")).inner.on_hover_text(about);
             asking = pressed.clicked();
         });
     });

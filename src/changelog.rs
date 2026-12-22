@@ -30,6 +30,21 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.17.2",
+        hero: "Doorman",
+        date: "22 December 2026",
+        changes: &[
+            change(
+                "Backgrounds are removed from PDFs with more pages too",
+                "With Remove backgrounds on, each page of a PDF from a mail loses its background layer on the way in, \
+                 as PDFs of one page already did. The window where you choose the pages has the same tick, and shows \
+                 the pages as they will come in.",
+            ),
+            plain("Bring in as single logo always shows the new file, also when the files with marks were open"),
+            plain("The button that empties one of the two lists looks the same on both"),
+        ],
+    },
+    Release {
         version: "1.17.1",
         hero: "Quicksilver",
         date: "22 December 2026",

@@ -20,6 +20,7 @@ use eframe::egui::{
 use crate::{
     Mode,
     image_file::is_pdf,
+    mail_background::{self, Look},
     mail_sum::Wish,
     look::{self, bold, look},
     parts::{file_name, primary},
@@ -34,12 +35,8 @@ use crate::{
 pub struct To {
     pub mode: Mode,
     pub sizes: Vec<Wish>,
-}
-
-impl From<Mode> for To {
-    fn from(mode: Mode) -> Self {
-        Self { mode, sizes: Vec::new() }
-    }
+    /// Backgrounds of pages can be taken away on the way in, as those of other files in mails.
+    pub from_mail: bool,
 }
 
 /// What can happen to files that are brought in.
@@ -52,7 +49,7 @@ enum News {
     /// Files that can be added right away, and PDFs with this many pages.
     Counted { files: Vec<PathBuf>, many: Vec<(PathBuf, u32)>, to: To },
     /// Nothing if it can't be drawn.
-    Page(PathBuf, u32, Option<Thumb>),
+    Page(PathBuf, u32, Option<Look>),
     Taken(Result<Vec<PathBuf>, String>, To),
 }
 
@@ -63,7 +60,7 @@ struct Chooser {
     count: u32,
     chosen: BTreeSet<u32>,
     /// A picture of each page that was drawn.
-    thumbs: BTreeMap<u32, Option<Thumb>>,
+    looks: BTreeMap<u32, Option<Look>>,
     /// Whether the pictures are still wanted, once that was started.
     open: Option<Arc<AtomicBool>>,
 }
@@ -101,8 +98,7 @@ impl Pages {
     }
 
     /// Looks into files before they are added to this mode.
-    pub fn look_into(&mut self, files: Vec<PathBuf>, to: impl Into<To>) {
-        let to = to.into();
+    pub fn look_into(&mut self, files: Vec<PathBuf>, to: To) {
         self.busy += 1;
         self.start(move |_| {
             let count = |file: &Path| if is_pdf(file) { pieces::count_pages(file) } else { 1 };
@@ -124,13 +120,13 @@ impl Pages {
                         ready.push(Ready::Add(files, to.clone()));
                     }
                     let chooser = |(file, count)| {
-                        Chooser { file, to: to.clone(), count, chosen: (1..=count).collect(), thumbs: BTreeMap::new(), open: None }
+                        Chooser { file, to: to.clone(), count, chosen: (1..=count).collect(), looks: BTreeMap::new(), open: None }
                     };
                     self.waiting.extend(many.into_iter().map(chooser));
                 }
-                News::Page(file, page, thumb) => {
+                News::Page(file, page, look) => {
                     if let Some(chooser) = self.waiting.front_mut().filter(|chooser| chooser.file == file) {
-                        chooser.thumbs.insert(page, thumb);
+                        chooser.looks.insert(page, look);
                     }
                 }
                 News::Taken(made, to) => {
@@ -143,12 +139,12 @@ impl Pages {
             }
         }
         if let Some(chooser) = self.waiting.front_mut().filter(|chooser| chooser.open.is_none()) {
-            let (open, file) = (Arc::new(AtomicBool::new(true)), chooser.file.clone());
+            let (open, file, bare) = (Arc::new(AtomicBool::new(true)), chooser.file.clone(), chooser.to.from_mail);
             chooser.open = Some(open.clone());
             let ctx = self.ctx.clone();
             self.start(move |tell| {
-                pieces::show_pages(&file, |page, thumb| {
-                    let _ = tell.send(News::Page(file.clone(), page, thumb));
+                pieces::show_pages(&file, bare, |page, look| {
+                    let _ = tell.send(News::Page(file.clone(), page, look));
                     ctx.request_repaint();
                     open.load(Ordering::Relaxed)
                 });
@@ -162,15 +158,16 @@ impl Pages {
         !self.waiting.is_empty()
     }
 
-    /// Asks which pages to add, if there is something to ask.
-    pub fn show(&mut self, ui: &Ui, backdrop: Backdrop) {
+    /// Asks which pages to add, if there is something to ask. `no_background` is whether those
+    /// of mails lose their background, which can be changed here.
+    pub fn show(&mut self, ui: &Ui, backdrop: Backdrop, no_background: &mut bool) {
         let more = self.waiting.len().saturating_sub(1);
         let Some(chooser) = self.waiting.front_mut() else { return };
         let room = ui.ctx().content_rect().size();
         let frame = Frame::new().fill(look(ui).panel).stroke(Stroke::new(1.0, look(ui).edge)).inner_margin(Margin::same(20));
         let shown = Modal::new(egui::Id::unique("pages")).frame(frame).show(ui.ctx(), |ui| {
             ui.set_width((room.x - 160.0).clamp(400.0, 780.0));
-            chooser.show(ui, room.y - 260.0, more, backdrop)
+            chooser.show(ui, room.y - 260.0, more, backdrop, no_background)
         });
         let done = match shown.inner {
             None if shown.should_close() => Some(false),
@@ -183,7 +180,20 @@ impl Pages {
             let (file, to) = (chooser.file.clone(), chooser.to.clone());
             let pages: Vec<u32> = chooser.chosen.iter().copied().collect();
             self.busy += 1;
-            self.start(move |_| Some(News::Taken(unless_it_breaks(|| pieces::take_pages(&file, &pages)), to)));
+            // Those that were seen to have none needn't be looked at again.
+            let has_none = |page: &u32| chooser.looks.get(page).is_some_and(|look| look.as_ref().is_some_and(|look| look.bare.is_none()));
+            let bare: Vec<bool> = pages.iter().map(|page| to.from_mail && *no_background && !has_none(page)).collect();
+            self.start(move |_| {
+                let made = unless_it_breaks(|| pieces::take_pages(&file, &pages));
+                for (file, _) in made.iter().flatten().zip(bare).filter(|(_, bare)| *bare) {
+                    // It comes in as it is if that doesn't work.
+                    let _ = unless_it_breaks(|| {
+                        mail_background::find_and_take(file);
+                        Ok(())
+                    });
+                }
+                Some(News::Taken(made, to))
+            });
         }
     }
 }
@@ -194,7 +204,7 @@ const TILE: Vec2 = vec2(162.0, 184.0);
 
 impl Chooser {
     /// Gives whether to add the chosen pages, once that was decided.
-    fn show(&mut self, ui: &mut Ui, high: f32, more: usize, backdrop: Backdrop) -> Option<bool> {
+    fn show(&mut self, ui: &mut Ui, high: f32, more: usize, backdrop: Backdrop, no_background: &mut bool) -> Option<bool> {
         let mut done = None;
         ui.label(bold("Which pages do you want to add?", 19.0));
         let others = match more {
@@ -204,18 +214,27 @@ impl Chooser {
         };
         ui.label(RichText::new(format!("{} has {} pages{others}", file_name(&self.file), self.count)).weak());
         ui.add_space(10.0);
+        let high = if self.to.from_mail { high - 34.0 } else { high };
         ScrollArea::vertical().max_height(high.max(TILE.y)).auto_shrink([false, true]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             ui.horizontal_wrapped(|ui| {
                 for page in 1..=self.count {
                     let on = self.chosen.contains(&page);
-                    if tile(ui, page, on, self.thumbs.get(&page), backdrop) {
+                    let look = self.looks.get(&page).map(Option::as_ref);
+                    // As it will be brought in.
+                    let thumb = look.map(|look| look.map(|look| look.bare.as_ref().filter(|_| *no_background).unwrap_or(&look.plain)));
+                    if tile(ui, page, on, thumb, backdrop) {
                         if on { self.chosen.remove(&page) } else { self.chosen.insert(page) };
                     }
                 }
             });
         });
         ui.add_space(14.0);
+        if self.to.from_mail {
+            look::tick(ui, no_background, "Remove backgrounds")
+                .on_hover_text("Takes away the background layer of each page that has one. The same as for the other files in mails");
+            ui.add_space(8.0);
+        }
         let row = vec2(ui.available_width(), 36.0);
         ui.allocate_ui_with_layout(row, Layout::left_to_right(Align::Center), |ui| {
             let count = self.chosen.len();
@@ -242,7 +261,7 @@ impl Chooser {
 }
 
 /// One page, to click. Tells whether it was.
-fn tile(ui: &mut Ui, page: u32, on: bool, thumb: Option<&Option<Thumb>>, backdrop: Backdrop) -> bool {
+fn tile(ui: &mut Ui, page: u32, on: bool, thumb: Option<Option<&Thumb>>, backdrop: Backdrop) -> bool {
     let (place, response) = ui.allocate_exact_size(TILE, Sense::click());
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, format!("Page {page}")));
     let look = look(ui);

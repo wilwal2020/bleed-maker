@@ -809,7 +809,7 @@ impl App {
                 }
             }
         }
-        self.bring_in(files);
+        self.bring_in(files, false);
     }
 
     /// Whether a file is in the list of any mode.
@@ -818,7 +818,7 @@ impl App {
     }
 
     /// Adds files to the list on screen, once it is known how many pages they have.
-    fn bring_in(&mut self, files: Vec<PathBuf>) {
+    fn bring_in(&mut self, files: Vec<PathBuf>, from_mail: bool) {
         // What is in zip files comes in as if it was dropped.
         let (zips, mut files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|file| zip::is_zip(file));
         for zip in zips {
@@ -839,7 +839,7 @@ impl App {
         // Files go to the list with alignment marks, and move on once it is known they have none.
         let mode = self.mode.tab();
         match files.iter().any(|file| is_pdf(file)) {
-            true => self.pages.look_into(files, mode),
+            true => self.pages.look_into(files, pages::To { mode, sizes: Vec::new(), from_mail }),
             false => self.add_to(mode, files),
         }
     }
@@ -1494,7 +1494,8 @@ impl App {
     /// Adds what was looked into, and passes on what the other modes have to say.
     fn take_pages(&mut self) {
         // Also for a mail that is opened before the mail window was first shown.
-        (self.mails.summarise, self.mails.no_background) = (self.settings.mail_summary, self.settings.mail_no_background);
+        self.mails.summarise = self.settings.mail_summary;
+        self.mails.set_no_background(self.settings.mail_no_background);
         for why in self.mails.take() {
             self.message = Some((why, Instant::now()));
         }
@@ -1507,6 +1508,9 @@ impl App {
                         self.add_to(to.mode, files);
                     } else {
                         self.single.add_in_sizes(files, to.sizes);
+                    }
+                    // To see the new ones. Only mails bring files in as single logos.
+                    if to.mode == Mode::Single {
                         self.go_to(Mode::Single);
                     }
                 }
@@ -3183,7 +3187,11 @@ impl eframe::App for App {
         self.watch_paste_keys(ui);
         self.show_message(ui);
         self.checkers.backdrop = self.settings.backdrop;
-        self.pages.show(ui, self.settings.backdrop);
+        let away = self.settings.mail_no_background;
+        self.pages.show(ui, self.settings.backdrop, &mut self.settings.mail_no_background);
+        if self.settings.mail_no_background != away {
+            self.keep_settings();
+        }
         if !self.pages.is_asking() {
             let backdrop = self.settings.backdrop;
             let mail_settings = |settings: &Settings| (settings.mail_summary, settings.mail_leaves_out.clone(), settings.mail_no_background);
@@ -3212,15 +3220,15 @@ impl eframe::App for App {
                 match target {
                     // What was done to them on the way in stays. PDFs of more pages first ask
                     // which of them to bring in.
-                    mail_pick::Target::Here => self.bring_in(brought),
+                    mail_pick::Target::Here => self.bring_in(brought, true),
                     mail_pick::Target::Bleed => {
                         self.pasted.extend(brought.iter().filter(|file| paste::is_pasted(file)).cloned());
-                        self.pages.look_into(brought, Mode::Bleed);
+                        self.pages.look_into(brought, pages::To { mode: Mode::Bleed, sizes: Vec::new(), from_mail: true });
                         self.go_to_tab(Mode::Bleed);
                     }
                     mail_pick::Target::Single(sizes) => {
                         self.pasted.extend(brought.iter().filter(|file| paste::is_pasted(file)).cloned());
-                        self.pages.look_into(brought, pages::To { mode: Mode::Single, sizes });
+                        self.pages.look_into(brought, pages::To { mode: Mode::Single, sizes, from_mail: true });
                     }
                 }
             }
@@ -4132,6 +4140,42 @@ mod tests {
         let new = app.single.selected().unwrap();
         assert!(new != file && parts::file_name(new).contains("AI"), "{new:?}");
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn pages_from_a_mail_come_in_without_background_and_are_shown() {
+        let blocks = "1 0 0 0 k\n10 10 30 30 re\nf\n0 0 1 0 k\n80 10 40 40 re\nf\n";
+        let file = pieces::tests::pdf("mail-pages", &[pieces::tests::PAGE, blocks]);
+        let ctx = egui::Context::default();
+        let mut made = Vec::new();
+        // From a mail with backgrounds taken away and with them kept, and not from a mail.
+        for (from_mail, mut away, gone) in [(true, true, true), (true, false, false), (false, true, false)] {
+            let mut app = App::new(&ctx);
+            app.settings = Settings { mail_no_background: away, ..Settings::default() };
+            let marked = PathBuf::from("sheet with marks.pdf");
+            edit::found_marks(&marked, true);
+            app.add(vec![marked.clone()]);
+            assert_eq!(app.mode, Mode::Bleed);
+            app.pages.look_into(vec![file.clone()], pages::To { mode: Mode::Single, sizes: Vec::new(), from_mail });
+            let start = Instant::now();
+            while app.single.is_empty() {
+                assert!(start.elapsed().as_secs() < 30);
+                app.take_pages();
+                let key = Input::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+                let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)));
+                let input = egui::RawInput { screen_rect, events: vec![key], focused: true, ..Default::default() };
+                ctx.run_ui(input, |ui| app.pages.show(ui, app.settings.backdrop, &mut away)).textures_delta.clear();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // The side with marks was open, and the first new one is on the screen.
+            assert_eq!((app.mode, app.single.len()), (Mode::Single, 2));
+            let first = app.single.selected().unwrap().to_owned();
+            assert_eq!(edit::is_without_background(&first), gone, "{from_mail} {away}");
+            made.push(first.with_file_name(parts::file_name(&first).replace("page 1", "page 2")));
+            assert!(!edit::is_without_background(made.last().unwrap()));
+            made.push(first);
+        }
+        made.iter().chain([&file]).for_each(|file| _ = std::fs::remove_file(file));
     }
 
     #[test]

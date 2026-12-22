@@ -183,7 +183,7 @@ pub struct MailPick {
     /// Mails get a summary from Gemini.
     pub summarise: bool,
     /// Backgrounds are taken away as soon as they are found.
-    pub no_background: bool,
+    no_background: bool,
     /// The tabs of the app, and whether each is the one that is open.
     pub tabs: Vec<(&'static str, bool)>,
     /// The tab that was clicked at the top of the mail.
@@ -209,6 +209,19 @@ impl MailPick {
             let _ = tell.send(News::Read(file, read));
             ctx.request_repaint();
         });
+    }
+
+    /// Whether backgrounds are taken away, also those that were found already.
+    pub fn set_no_background(&mut self, away: bool) {
+        if self.no_background == away {
+            return;
+        }
+        self.no_background = away;
+        for shown in self.waiting.iter().flat_map(|open| &open.pictures).flatten().flatten() {
+            if let Some((_, file)) = &shown.bare {
+                mail_background::take(file, away);
+            }
+        }
     }
 
     pub fn is_asking(&self) -> bool {
@@ -305,7 +318,6 @@ impl MailPick {
     pub fn show(&mut self, ui: &Ui, backdrop: Backdrop, settings: &mut Settings) -> (Vec<PathBuf>, Target) {
         let nothing = (Vec::new(), Target::Here);
         self.summarise = settings.mail_summary;
-        self.no_background = settings.mail_no_background;
         let more = self.waiting.len().saturating_sub(1);
         let Some(open) = self.waiting.front_mut() else { return nothing };
         let room = ui.ctx().content_rect().size();
@@ -314,6 +326,7 @@ impl MailPick {
             ui.set_width((room.x - 160.0).clamp(400.0, 780.0));
             open.show(ui, room.y - 280.0, more, backdrop, settings, &self.tabs, &mut self.go_to)
         });
+        self.set_no_background(settings.mail_no_background);
         if let Some(open) = self.waiting.front_mut() {
             self.references.extend(open.refer_now.drain(..).map(|picture| (picture, Vec::new())));
         }
@@ -392,8 +405,8 @@ fn picture_of(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<TextureHa
     let file = keep_file(name, bytes).ok()?;
     if is_pdf(&file) {
         let mut found = None;
-        crate::pieces::show_pages(&file, |_, thumb| {
-            found = thumb.map(|thumb| thumb.texture(ctx).clone());
+        crate::pieces::show_pages(&file, false, |_, look| {
+            found = look.map(|look| look.plain.texture(ctx).clone());
             false
         });
         return found;
@@ -620,14 +633,8 @@ impl Open {
                 self.chosen.iter_mut().for_each(|on| *on = false);
             }
             ui.add_space(10.0);
-            let tick = look::tick(ui, &mut settings.mail_no_background, "Remove backgrounds");
-            if tick.on_hover_text("Takes away the background layer of each PDF that has one, as soon as the mail is opened. Pictures are left as they are").changed() {
-                for shown in self.pictures.iter().flatten().flatten() {
-                    if let Some((_, file)) = &shown.bare {
-                        mail_background::take(file, settings.mail_no_background);
-                    }
-                }
-            }
+            look::tick(ui, &mut settings.mail_no_background, "Remove backgrounds")
+                .on_hover_text("Takes away the background layer of each PDF that has one, as soon as the mail is opened. Pictures are left as they are");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let chosen: Vec<usize> = (0..self.chosen.len()).filter(|&at| self.chosen[at]).collect();
                 let text = if count == 1 { "Bring in 1 file".into() } else { format!("Bring in {count} files") };

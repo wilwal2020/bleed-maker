@@ -4,17 +4,20 @@
 
 use std::path::Path;
 
+use lopdf::Document;
+
 use crate::{
     edit::{self, Edits},
     image_file::is_pdf,
-    read::draw_page,
+    read::{Drawn, draw_page},
+    sheet::Sheet,
     thumb::Thumb,
 };
 
 /// Pixels per inch of a page, for a small picture of it.
-const SMALL: f64 = 36.0;
+pub const SMALL: f64 = 36.0;
 
-/// A small picture of a PDF, as it is, and without its background if it has one.
+/// A small picture of a page, as it is, and without its background if it has one.
 pub struct Look {
     pub plain: Thumb,
     pub bare: Option<Thumb>,
@@ -36,17 +39,39 @@ pub fn look_at(file: &Path) -> Option<Look> {
         return None;
     }
     let doc = crate::pdf::open(file).ok()?;
-    // Only a single page can be brought in as it is.
+    // Only a single page can be brought in as it is. Those of more are looked at once they
+    // are files of their own.
     let drawn = draw_page(&doc, None, false, SMALL, &Edits::default(), true).ok()?;
-    let found = drawn.parts.as_ref().map(|parts| parts.background([drawn.sheet.width, drawn.sheet.height])).unwrap_or_default();
+    let found = found_in(&drawn);
     let plain = Thumb::of_page(&drawn.sheet);
     if found.0.is_empty() {
         return Some(Look { plain, bare: None });
     }
-    edit::found_background(file, found.clone());
-    let without = Edits { hidden: found.0, holes: found.1, ..Edits::default() };
-    let bare = draw_page(&doc, None, false, SMALL, &without, false).ok().map(|drawn| Thumb::of_page(&drawn.sheet));
-    Some(Look { plain, bare })
+    edit::found_background(file, found);
+    Some(Look { plain, bare: without(&doc, None, &drawn).map(|sheet| Thumb::of_page(&sheet)) })
+}
+
+/// The parts of a page that are its background, and those that show it inside the artwork.
+fn found_in(drawn: &Drawn) -> (Vec<usize>, Vec<usize>) {
+    drawn.parts.as_ref().map(|parts| parts.background([drawn.sheet.width, drawn.sheet.height])).unwrap_or_default()
+}
+
+/// A small page again without its background, if it has one.
+pub fn without(doc: &Document, page: Option<u32>, drawn: &Drawn) -> Option<Sheet> {
+    let (hidden, holes) = found_in(drawn);
+    if hidden.is_empty() {
+        return None;
+    }
+    draw_page(doc, page, false, SMALL, &Edits { hidden, holes, ..Edits::default() }, false).ok().map(|drawn| drawn.sheet)
+}
+
+/// Takes the background of a PDF of one page away, if it has one, without a picture of it.
+pub fn find_and_take(file: &Path) {
+    let Ok(doc) = crate::pdf::open(file) else { return };
+    if let Ok(drawn) = draw_page(&doc, None, false, SMALL, &Edits::default(), false) {
+        edit::found_background(file, found_in(&drawn));
+        take(file, true);
+    }
 }
 
 #[cfg(test)]

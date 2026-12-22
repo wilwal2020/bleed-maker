@@ -10,6 +10,7 @@ use tiny_skia::{FillRule, PathBuilder, Transform};
 use crate::{
     edit::{self, Edits},
     image_file,
+    mail_background::{self, Look, SMALL},
     paste::place_for_piece,
     pdf,
     read::{draw_page, number, resolve},
@@ -34,23 +35,25 @@ pub fn count_pages(file: &Path) -> u32 {
     pdf::count_pages(file).map_or(1, |count| count.max(1))
 }
 
-/// A small picture of every page, as soon as it is there. Stops once it gives false.
-pub fn show_pages(file: &Path, mut show: impl FnMut(u32, Option<Thumb>) -> bool) {
-    /// Pixels per inch. Enough for something this small.
-    const SMALL: f64 = 36.0;
+/// A small picture of every page, as soon as it is there, and one without its background if
+/// that is asked for. Stops once it gives false.
+pub fn show_pages(file: &Path, bare: bool, mut show: impl FnMut(u32, Option<Look>) -> bool) {
     let Ok(doc) = pdf::open(file) else { return };
     for page in doc.get_pages().into_keys() {
         let drawn = crate::worker::unless_it_breaks(|| draw_page(&doc, Some(page), false, SMALL, &Edits::default(), false));
-        let thumb = match drawn {
+        let look = match drawn {
             Ok(drawn) => {
-                let mut sheet = drawn.sheet;
-                crate::bleed::paint_marks(&mut sheet);
-                Some(Thumb::of_page(&sheet))
+                let small = |mut sheet: Sheet| {
+                    crate::bleed::paint_marks(&mut sheet);
+                    Thumb::of_page(&sheet)
+                };
+                let without = || crate::worker::unless_it_breaks(|| Ok(mail_background::without(&doc, Some(page), &drawn))).ok().flatten();
+                Some(Look { bare: bare.then(without).flatten().map(small), plain: small(drawn.sheet) })
             }
             // Only to choose by, so it need not be exact.
-            Err(_) => drawn_by_windows(file, page),
+            Err(_) => drawn_by_windows(file, page).map(|plain| Look { plain, bare: None }),
         };
-        if !show(page, thumb) {
+        if !show(page, look) {
             return;
         }
     }
@@ -252,17 +255,17 @@ pub fn keep_drawing(file: &Path, drawing: &Drawing) -> Result<PathBuf, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         read::{Drawn, draw_sheet, read_sheet},
         settings::Saving,
     };
 
-    const PAGE: &str = "0 1 0 0 k\n0 0 144 72 re\nf\n1 0 0 0 k\n10 10 30 30 re\nf\n0 0 1 0 k\n80 10 40 40 re\nf\n";
+    pub const PAGE: &str = "0 1 0 0 k\n0 0 144 72 re\nf\n1 0 0 0 k\n10 10 30 30 re\nf\n0 0 1 0 k\n80 10 40 40 re\nf\n";
 
     /// A pink page with a blue and a yellow block on it, and more pages if there should be.
-    fn pdf(name: &str, pages: &[&str]) -> PathBuf {
+    pub fn pdf(name: &str, pages: &[&str]) -> PathBuf {
         let mut doc = Document::with_version("1.4");
         let tree = doc.new_object_id();
         let kids: Vec<Object> = pages
@@ -298,11 +301,14 @@ mod tests {
         assert_eq!(count_pages(&file), 3);
         assert!(read_sheet(&file, false).is_err());
         let mut seen = Vec::new();
-        show_pages(&file, |page, thumb| {
-            seen.push((page, thumb.is_some()));
-            true
-        });
-        assert_eq!(seen, [(1, true), (2, true), (3, true)]);
+        // Only the first has something in front of its background.
+        for bare in [false, true] {
+            show_pages(&file, bare, |page, look| {
+                seen.push((page, look.unwrap().bare.is_some()));
+                true
+            });
+        }
+        assert_eq!(seen, [(1, false), (2, false), (3, false), (1, true), (2, false), (3, false)]);
         let made = take_pages(&file, &[2, 3]).unwrap();
         let left = made.iter().map(|file| read_sheet(file, false).unwrap().pixels[150 * 600 + 500]).collect::<Vec<_>>();
         assert_eq!(left, [[255, 0, 0, 0, 255], [0; 5]]);
