@@ -57,6 +57,11 @@ impl Size {
         format!("{} cm {}", short(self.cm), if self.tall { "tall" } else { "wide" })
     }
 
+    /// The same way round for something with this many pixels of the result.
+    pub fn of_pixels(&self, pixels: usize) -> Self {
+        Self { cm: ((pixels as f64 / DPI * 2.54) as f32).max(0.1), ..*self }
+    }
+
     /// In pixels of the result.
     fn pixels(&self) -> f64 {
         f64::from(self.cm) / 2.54 * DPI

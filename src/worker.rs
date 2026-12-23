@@ -436,7 +436,7 @@ fn save(todo: ToSave, bleed: f32, saving: &Saving, made: &mut Made) -> Result<Ve
     if pieces.len() > 1 && saving.apart_files {
         let original = output.original.then(|| opened().preview.sheet());
         let mut new = Vec::new();
-        save_each(&file, "", saving, output, made, sheet, &pieces, original, mask.as_deref().map(|mask| &mask[..]), parts.keep.as_ref(), &mut new)?;
+        save_each(&file, &|_| String::new(), saving, output, made, sheet, &pieces, original, mask.as_deref().map(|mask| &mask[..]), parts.keep.as_ref(), &mut new)?;
         return Ok(new);
     }
     let cropped;
@@ -521,11 +521,12 @@ fn only_marks(sheet: &Sheet, [left, top, right, bottom]: [usize; 4]) -> Sheet {
 }
 
 /// Saves each logo of a sheet in files of its own, numbered in reading order. `original` is
-/// of the same size, and the mask belongs to the sheet.
+/// of the same size, and the mask belongs to the sheet. `label` gives what comes after the
+/// name of the artwork for each, before its number.
 #[allow(clippy::too_many_arguments)]
 pub fn save_each(
     file: &Path,
-    label: &str,
+    label: &dyn Fn(&Piece) -> String,
     saving: &Saving,
     output: Output,
     made: &mut Made,
@@ -552,7 +553,7 @@ pub fn save_each(
             keep: keep.map(|keep| Keep { pieces: piece.parts.clone(), ..keep.clone() }),
         };
         let parts = Parts { art: parts.art, ..parts.cropped(area, output) };
-        save_files(file, &format!("{label} logo {}", number + 1), saving, output, made, parts, new)?;
+        save_files(file, &format!("{} logo {}", label(piece), number + 1), saving, output, made, parts, new)?;
     }
     Ok(())
 }
@@ -589,6 +590,16 @@ impl Piece {
 
     pub fn holds(&self, at: [usize; 2]) -> bool {
         self.part_at(at).is_some()
+    }
+
+    /// The box around its logos without their bleed, going by the mask path of the sheet.
+    pub fn without_bleed(&self, mask: &[Shape]) -> [usize; 4] {
+        // The path can lie a pixel outside of a logo without bleed.
+        let inside = |b: [usize; 4]| {
+            self.parts.iter().any(|&[left, top, right, bottom]| b[0] + 1 >= left && b[1] + 1 >= top && b[2] <= right + 1 && b[3] <= bottom + 1)
+        };
+        let own = mask.iter().filter_map(|shape| bounds(std::iter::once(shape))).filter(|b| inside(*b));
+        own.reduce(crate::single::around_both).unwrap_or(self.area)
     }
 
     /// Its pixels without the marks. A logo that is only in the box around it, and not

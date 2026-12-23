@@ -216,8 +216,10 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made, last: &mut Last)
     };
     // The files of each size, in the order the sizes were given.
     let mut each: Vec<(usize, Vec<PathBuf>)> = Vec::new();
+    // Those of all sizes, as logos of two sizes can round to the same name.
+    let mut new: Vec<PathBuf> = Vec::new();
     for (number, (size, fix, ready)) in order {
-        let mut new = Vec::new();
+        let earlier = new.len();
         let choices = Choices { size, fix, trim: output.trim, like: largest, extra: extra.key(), ring: crate::ring::of(&file) };
         let result = ready.filter(|ready| ready.choices == choices).map_or_else(|| last.make(&file, source.clone(), &choices, &extra), Ok)?;
         let original = match output.original {
@@ -255,8 +257,13 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made, last: &mut Last)
         if pieces.len() > 1 && saving.apart_single_files {
             let original = original.as_ref().filter(|original| (original.width, original.height) == (sheet.width, sheet.height));
             let mask = output.mask.then_some(&result.mask[..]);
+            // Each is called by its own size, not by that of all of them together.
+            let label = |piece: &worker::Piece| {
+                let [left, top, right, bottom] = piece.without_bleed(&result.mask);
+                format!(" {}", size.of_pixels(if size.tall { bottom - top } else { right - left }).name())
+            };
             worker::save_each(&file, &label, saving, output, made, sheet, &pieces, original, mask, keep.as_ref(), &mut new)?;
-            each.push((number, new));
+            each.push((number, new[earlier..].to_vec()));
             continue;
         }
         let group = (pieces.len() > 1).then(|| Group { sheet, pieces: worker::grouped(sheet, &pieces, [0, 0]) });
@@ -269,7 +276,7 @@ fn save(todo: ToSave, saving: &Saving, made: &mut worker::Made, last: &mut Last)
             keep,
         };
         save_files(&file, &label, saving, output, made, parts, &mut new)?;
-        each.push((number, new));
+        each.push((number, new[earlier..].to_vec()));
     }
     each.sort_by_key(|(number, _)| *number);
     Ok(each.into_iter().flat_map(|(_, new)| new).collect())
@@ -376,25 +383,40 @@ mod tests {
         let file = folder.join("Rad.png");
         picture.save(&file).unwrap();
         let mut made = worker::Made::new();
-        let mut counts = Vec::new();
-        for cm in [3.0, 10.0, 30.0] {
+        let mut all = Vec::new();
+        let small = Size { tall: false, cm: 3.0, bleed: 1.0 };
+        let sizes = [small, Size { cm: 10.0, ..small }, Size { cm: 30.0, ..small }, Size { tall: true, cm: 8.0, bleed: 0.0 }];
+        for (at, size) in sizes.into_iter().enumerate() {
             let saving = Saving {
-                folder: Some(folder.join(format!("out {cm}"))),
+                folder: Some(folder.join(format!("out {at}"))),
                 single: Output { bleed: true, mask: false, original: false, trim: true, ..Output::BOTH },
                 apart_single: true,
                 apart_single_files: true,
                 ..Saving::default()
             };
-            let sizes = vec![(Size { tall: false, cm: 3.0, bleed: 1.0 }, Fix::nothing(0), None), (Size { tall: false, cm, bleed: 1.0 }, Fix::nothing(0), None)];
+            let sizes = vec![(small, Fix::nothing(0), None), (size, Fix::nothing(0), None)];
             let todo = ToSave { file: file.clone(), source: None, sizes, new: NewLogos::default(), extra: Arc::new(Extra::default()) };
             let files = save(todo, &saving, &mut made, &mut Last::default()).unwrap();
-            let of = |name: &str| files.iter().filter(|to| crate::parts::file_name(to).contains(name)).count();
-            counts.push((of(" 3 cm "), of(&format!(" {} cm ", crate::single::short(cm)))));
+            // The name says how large what is in the file really is, without its bleed.
+            for (at, to) in files.iter().enumerate() {
+                let (sheet, size) = (read_sheet(to, false).unwrap(), if at < 2 { small } else { size });
+                let pixels = if size.tall { sheet.height } else { sheet.width };
+                let cm = pixels as f32 / 300.0 * 2.54 - size.bleed * 0.2;
+                let name = crate::parts::file_name(to);
+                let said: f32 = name.split(' ').nth(1).unwrap().parse().unwrap();
+                assert!((said - cm).abs() < 0.08, "{name} is {cm} cm");
+            }
+            all.push(files.iter().map(|to| crate::parts::file_name(to)).collect::<Vec<_>>());
         }
         std::fs::remove_dir_all(&folder).unwrap();
-        for (small, large) in &counts {
-            assert_eq!(small, large, "{counts:?}");
-        }
+        // The blocks are 760 of the 1180 pixels across, and the ring 240. Each is called by
+        // its own width without the bleed, and nothing is saved over another.
+        let small = ["Rad 1.9 cm wide logo 1 bleed.pdf", "Rad 0.6 cm wide logo 2 bleed.pdf"];
+        assert_eq!(all[0], [small[0], small[1], "Rad 1.9 cm wide logo 1 bleed 2.pdf", "Rad 0.6 cm wide logo 2 bleed 2.pdf"]);
+        assert_eq!(all[1], [small[0], small[1], "Rad 6.4 cm wide logo 1 bleed.pdf", "Rad 2 cm wide logo 2 bleed.pdf"]);
+        assert_eq!(all[2], [small[0], small[1], "Rad 19.3 cm wide logo 1 bleed.pdf", "Rad 6.1 cm wide logo 2 bleed.pdf"]);
+        // Also when it is the height that is given, and without any bleed.
+        assert_eq!(all[3], [small[0], small[1], "Rad 6 cm tall logo 1 bleed.pdf", "Rad 8 cm tall logo 2 bleed.pdf"]);
     }
 
     #[test]

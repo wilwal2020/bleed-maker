@@ -30,6 +30,18 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.17.4",
+        hero: "Elongated Man",
+        date: "23 December 2026",
+        changes: &[change(
+            "Logos saved as separate files are named after their own size",
+            "In Single logo, when a file with several logos is saved with each logo as its own file, the names used to \
+             give the size of all of them together. Now each file is called by the width or height of its own logo, \
+             without the bleed. The logos themselves were always the right size. Files saved before keep their old \
+             names, so saving again makes new ones beside them.",
+        )],
+    },
+    Release {
         version: "1.17.3",
         hero: "The Atom",
         date: "22 December 2026",
