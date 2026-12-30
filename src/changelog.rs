@@ -30,6 +30,28 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.18.1",
+        hero: "Hourman",
+        date: "31 December 2026",
+        changes: &[
+            change(
+                "Large sheets can be made without a mail",
+                "The date in the names was only filled in from a mail, and without one the sheets couldn't be made until \
+                 a date was typed. Now it is taken from the name of the files, the zip file or the folder they are in, \
+                 and else it is the date of today. The window says where it is from, so change it if the order has \
+                 another. It can also be left empty, for names without a date.",
+            ),
+            change(
+                "Each file has its own words for the AI",
+                "What you write for the AI in Touch-up, and what the text should read, now belong to the file on the \
+                 screen. Before, the same words went along with every file. With Own instructions, Send all sends the \
+                 files that have some, each with its own. A file the AI made starts with the words it was made with.",
+            ),
+            plain("A folder can be dropped on the window, or pasted, to add the files in it"),
+            plain("The window for the Google key also tells what is sent for the summary of a mail"),
+        ],
+    },
+    Release {
         version: "1.18.0",
         hero: "Giant-Man",
         date: "30 December 2026",

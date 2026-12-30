@@ -40,7 +40,7 @@ pub fn paste() -> Result<Pasted, String> {
     if let Ok(files) = clipboard.get().file_list()
         && !files.is_empty()
     {
-        return Ok(Pasted::Files(files));
+        return Ok(Pasted::Files(files.into_iter().flat_map(incoming::in_folder).collect()));
     }
     let files = incoming::from_clipboard();
     if !files.is_empty() {

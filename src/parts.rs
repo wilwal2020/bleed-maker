@@ -1237,14 +1237,16 @@ fn about_drop(files: &[PathBuf]) -> (String, String, bool) {
         // A browser only tells once it is let go.
         return ("Drop to add this file".into(), String::new(), true);
     }
-    let usable: Vec<&PathBuf> = files.iter().filter(|file| is_usable(file) || crate::zip::is_zip(file)).collect();
+    let usable: Vec<&PathBuf> = files.iter().filter(|file| is_usable(file) || crate::zip::is_zip(file) || file.is_dir()).collect();
     let mails = usable.iter().filter(|file| crate::mail::is_mail(file)).count();
     let zips = usable.iter().filter(|file| crate::zip::is_zip(file)).count();
     let title = match usable.len() {
-        0 => return ("This can't be added".into(), "Only PDFs, images, mails and zip files".into(), false),
+        0 => return ("This can't be added".into(), "Only PDFs, images, mails, zip files and folders".into(), false),
+        1 if usable[0].is_dir() => "Drop to add what is in this folder".into(),
         1 if mails == 1 => "Drop to see what is in this mail".into(),
         1 if zips == 1 => "Drop to add what is in this zip file".into(),
         1 => "Drop to add this file".into(),
+        n if usable.iter().any(|file| file.is_dir()) => format!("Drop to add these {n}"),
         n => format!("Drop to add {n} files"),
     };
     let mut names = usable.iter().take(NAMES).map(|file| file_name(file)).collect::<Vec<_>>().join(", ");

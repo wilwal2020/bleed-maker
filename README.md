@@ -37,7 +37,7 @@ Files go to the right list by themselves. Right-click one to move it to the othe
 
 ## Add bleed
 
-Drop in PDFs, images, zip files or whole mails, and press **Save**. Each file gets a
+Drop in PDFs, images, folders, zip files or whole mails, and press **Save**. Each file gets a
 copy with bleed and a file with the mask path, or both in one PDF with the mask as a layer on top.
 The bleed carries the colour of the artwork's own edge outwards, and registration marks get none.
 If a PDF has more pages, you choose which of them to add.

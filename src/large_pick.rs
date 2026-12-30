@@ -33,15 +33,25 @@ struct Sheet {
     own: Option<u32>,
 }
 
+/// Where the date in the names is from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source {
+    Mail,
+    /// The name of a file, or of the zip file or folder it is in.
+    Name,
+    /// There was no other.
+    Today,
+    Typed,
+}
+
 struct Open {
     found: Found,
     to: To,
     counts: Vec<Option<u32>>,
     sheets: Vec<Sheet>,
+    /// Can be empty, and is left out of the names then.
     date: String,
-    /// The date is the one of the mail, and wasn't changed.
-    from_mail: bool,
-    typed: bool,
+    source: Source,
     /// The small sheet that was clicked: its large sheet and the side.
     picked: Option<[usize; 2]>,
     making: bool,
@@ -76,7 +86,9 @@ impl Open {
         found.small.sort_by_key(|small| file_name(&small.file).to_lowercase());
         let counts: Vec<Option<u32>> = found.small.iter().map(|small| small.count).collect();
         let sheets = large::pairs(&counts).into_iter().map(|pair| Sheet { pair, own: None }).collect();
-        Self { found, to, counts, sheets, date: String::new(), from_mail: false, typed: false, picked: None, making: false, problem: None }
+        let files: Vec<PathBuf> = found.small.iter().map(|small| small.file.clone()).collect();
+        let (date, source) = transfer::date_in_names(&files).map_or_else(|| (transfer::today(), Source::Today), |date| (date, Source::Name));
+        Self { found, to, counts, sheets, date, source, picked: None, making: false, problem: None }
     }
 
     fn count(&self, at: usize) -> Option<u32> {
@@ -86,8 +98,12 @@ impl Open {
 
     fn name(&self, at: usize) -> String {
         let count = self.count(at).map_or("?".into(), |count| count.to_string());
-        let date = if transfer::is_date(&self.date) { &self.date } else { "…" };
-        format!("{date} - Ark {} - {count} stk", at + 1)
+        let date = match () {
+            () if self.date.is_empty() => String::new(),
+            () if transfer::is_date(&self.date) => format!("{} - ", self.date),
+            () => "… - ".into(),
+        };
+        format!("{date}Ark {} - {count} stk", at + 1)
     }
 
     /// What is on a sheet, and whether something is odd about it.
@@ -122,7 +138,7 @@ impl Open {
     /// What has to be done before the sheets can be made.
     fn missing(&self) -> Option<&'static str> {
         match () {
-            () if !transfer::is_date(&self.date) => Some("Type the date first, such as 23122026"),
+            () if !self.date.is_empty() && !transfer::is_date(&self.date) => Some("Type a whole date, such as 23122026, or none"),
             () if (0..self.sheets.len()).any(|at| self.count(at).is_none()) => Some("Choose how many are needed of each sheet first"),
             () => None,
         }
@@ -140,11 +156,10 @@ impl Open {
 
     fn show(&mut self, ui: &mut Ui, high: f32, backdrop: Backdrop) -> Option<Done> {
         // The mail can be read after the files.
-        if !self.typed
-            && self.date.is_empty()
+        if matches!(self.source, Source::Name | Source::Today)
             && let Some(date) = transfer::date_for(&self.all())
         {
-            (self.date, self.from_mail) = (date, true);
+            (self.date, self.source) = (date, Source::Mail);
         }
         let mut done = None;
         let look = look(ui);
@@ -161,12 +176,15 @@ impl Open {
                 let changed = ui.add(field).labelled_by(label.id).changed();
                 if changed {
                     self.date.retain(|c| c.is_ascii_digit());
-                    (self.typed, self.from_mail) = (true, false);
+                    self.source = Source::Typed;
                 }
-                match () {
-                    () if self.from_mail => _ = ui.label(RichText::new("From the mail").weak()),
-                    () if self.date.len() == 8 && !transfer::is_date(&self.date) => _ = ui.label(RichText::new("This isn't a date").color(look.streak)),
-                    () => {}
+                match self.source {
+                    Source::Mail => _ = ui.label(RichText::new("From the mail").weak()),
+                    Source::Name => _ = ui.label(RichText::new("From the name of the files").weak()),
+                    Source::Today => _ = ui.label("Today's date. Change it if the order has another"),
+                    Source::Typed if self.date.is_empty() => _ = ui.label(RichText::new("The names get no date").weak()),
+                    Source::Typed if self.date.len() == 8 && !transfer::is_date(&self.date) => _ = ui.label(RichText::new("This isn't a date").color(look.streak)),
+                    Source::Typed => {}
                 }
             });
             ui.add_space(12.0);
@@ -357,7 +375,13 @@ mod tests {
     #[test]
     fn sheets_are_swapped_and_counted() {
         let mut all = open(&[("Torden", Some(15)), ("fjell", Some(15)), ("Havet", Some(15)), ("Kometen", Some(15)), ("Nordlys", Some(15))]);
-        assert_eq!(all.missing(), Some("Type the date first, such as 23122026"));
+        // Without a mail it is today, so that they can be made.
+        assert_eq!((all.source, all.missing()), (Source::Today, None));
+        assert_eq!(all.name(0), format!("{} - Ark 1 - 15 stk", transfer::today()));
+        all.date = "2312".into();
+        assert_eq!(all.missing(), Some("Type a whole date, such as 23122026, or none"));
+        all.date.clear();
+        assert_eq!((all.name(0).as_str(), all.missing()), ("Ark 1 - 15 stk", None));
         all.date = "23122026".into();
         assert_eq!(names(&all), ["23122026 - Ark 1 - 15 stk", "23122026 - Ark 2 - 15 stk", "23122026 - Ark 3 - 8 stk"]);
         assert_eq!(all.about(0), ("fjell + Havet, 15 sheets each".into(), false));

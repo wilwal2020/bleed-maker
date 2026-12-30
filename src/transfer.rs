@@ -81,6 +81,27 @@ pub fn date_for(files: &[PathBuf]) -> Option<String> {
     all.iter().rev().find(|(text, _)| text.lines().any(|line| names.iter().any(|name| line.trim() == name))).map(|(_, date)| date.clone())
 }
 
+/// The date in the names of these files, or else of the zip file or the folder they are in.
+/// None if there is more than one, as it isn't known which of them it is then.
+pub fn date_in_names(files: &[PathBuf]) -> Option<String> {
+    let in_name = |file: &Path| {
+        let name = crate::parts::file_name(file);
+        name.split(|c: char| !c.is_ascii_digit()).find(|part| is_date(part)).map(str::to_owned)
+    };
+    let only = |dates: Vec<String>| dates.first().filter(|first| dates.iter().all(|date| date == *first)).cloned();
+    let home = |file: &PathBuf| zip::taken_from(file).unwrap_or_else(|| file.clone());
+    let files_say = only(files.iter().filter_map(|file| in_name(file)).collect());
+    let zips_say = || only(files.iter().filter_map(|file| in_name(&home(file))).collect());
+    let folders_say = || only(files.iter().filter_map(|file| in_name(home(file).parent()?)).collect());
+    files_say.or_else(zips_say).or_else(folders_say)
+}
+
+/// Today, such as 23122026.
+pub fn today() -> String {
+    let today = crate::ai_mode::today();
+    today.split('-').rev().collect()
+}
+
 // ------------------------------------------------------------------ the folder
 
 /// Where the browser puts what it downloads.
@@ -191,6 +212,16 @@ mod tests {
         remember(&mail);
         assert_eq!(date_for(&[PathBuf::from("x/other for dato.ai"), PathBuf::from("x/Havet for dato.ai")]).as_deref(), Some("24122026"));
         assert_eq!(date_for(&[PathBuf::from("x/dato.ai")]), None);
+    }
+
+    #[test]
+    fn dates_are_found_in_names() {
+        let date = |files: &[&str]| date_in_names(&files.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert_eq!(date(&["C:/art/24122026 Fjell.ai", "C:/art/Havet.ai"]).as_deref(), Some("24122026"));
+        assert_eq!(date(&["C:/Skolen 24122026/Fjell.ai", "C:/Skolen 24122026/Havet.ai"]).as_deref(), Some("24122026"));
+        assert_eq!(date(&["C:/art/24122026 Fjell.ai", "C:/art/25122026 Havet.ai"]), None);
+        assert_eq!(date(&["C:/art/order 1241220261.ai", "C:/art/99999999.ai"]), None);
+        assert!(is_date(&today()));
     }
 
     #[test]

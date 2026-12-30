@@ -60,6 +60,17 @@ enum State {
 /// An outline as it is shown: for which file, outline and copy of the picture, and where.
 type RingShown = ((PathBuf, crate::ring::Ring, usize), egui::TextureHandle, [f32; 4]);
 
+/// What was written for the AI about one file. Each file has its own, as they seldom need
+/// the same.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Words {
+    /// What the text in the picture says.
+    reads: String,
+    /// Added to what each task asks for, and the whole instruction for Own instructions.
+    extra: String,
+    own: String,
+}
+
 struct Item {
     path: PathBuf,
     /// The original, for a file that was made here.
@@ -77,6 +88,7 @@ struct Item {
     changed: Option<f32>,
     /// What it is being sent for.
     sent_as: Option<Task>,
+    words: Words,
     opening: bool,
     used: u64,
 }
@@ -99,6 +111,7 @@ impl Item {
             cost: None,
             changed: None,
             sent_as: None,
+            words: Words::default(),
             opening: false,
             used: 0,
         }
@@ -130,9 +143,6 @@ struct Prefs {
     /// Kroner for a dollar, and the day that was found out.
     rate: f64,
     rate_day: String,
-    /// Added to what each task asks for, and the whole instruction for Own instructions.
-    extra: String,
-    own: String,
 }
 
 impl Default for Prefs {
@@ -147,8 +157,6 @@ impl Default for Prefs {
             spent: 0.0,
             rate: RATE,
             rate_day: String::new(),
-            extra: String::new(),
-            own: String::new(),
         }
     }
 }
@@ -174,8 +182,6 @@ impl Prefs {
                 "spent" => me.spent = number().unwrap_or(0.0),
                 "rate" => me.rate = number().filter(|v| (2.0..50.0).contains(v)).unwrap_or(me.rate),
                 "rate day" => me.rate_day = value.into(),
-                "extra" => me.extra = value.into(),
-                "own" => me.own = value.into(),
                 _ => {}
             }
         }
@@ -194,9 +200,6 @@ impl Prefs {
             ("spent", self.spent.to_string()),
             ("rate", self.rate.to_string()),
             ("rate day", self.rate_day.clone()),
-            // On one line each.
-            ("extra", one_line(&self.extra)),
-            ("own", one_line(&self.own)),
         ];
         for (key, value) in lines {
             let _ = writeln!(text, "{key}={value}");
@@ -238,7 +241,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// Today's date here, as 2026-12-15.
-fn today() -> String {
+pub fn today() -> String {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     // SAFETY: Windows fills in the whole struct.
     let time = unsafe {
@@ -279,8 +282,6 @@ pub struct AiMode {
     prefs: Prefs,
     /// Where those are kept.
     prefs_at: PathBuf,
-    /// The words the logo should have, if they were typed.
-    text: String,
     /// Something to say for a moment.
     pub message: Option<String>,
     has_key: bool,
@@ -335,7 +336,6 @@ impl AiMode {
             selected: None,
             prefs: Prefs::load(&prefs_at),
             prefs_at,
-            text: String::new(),
             message: None,
             has_key,
             photocraft: ai_key::photocraft_has_one(),
@@ -449,7 +449,9 @@ impl AiMode {
         let has_it = |item: &Item| self.items.iter().any(|made| made.of.as_ref() == Some(&item.path) && made.task == Some(task));
         // Not the reference picture, which goes along with the others.
         let is_reference = |item: &Item| self.reference.as_ref().is_some_and(|(path, _)| *path == item.path);
-        let waiting = self.items.iter().filter(|item| item.of.is_none() && item.can_send() && !has_it(item) && !is_reference(item));
+        // Own instructions are only for the files they were written for.
+        let is_written = |item: &Item| task != Task::Own || !item.words.own.trim().is_empty();
+        let waiting = self.items.iter().filter(|item| item.of.is_none() && item.can_send() && !has_it(item) && !is_reference(item) && is_written(item));
         waiting.map(|item| item.path.clone()).collect()
     }
 
@@ -535,9 +537,15 @@ impl AiMode {
         }
     }
 
-    fn ask(&self) -> Ask {
-        let extra = if self.prefs.task == Task::Own { &self.prefs.own } else { &self.prefs.extra };
-        let (task, size, text) = (self.prefs.task, self.prefs.size, self.text.trim().to_string());
+    fn words_of(&self, path: &Path) -> Words {
+        self.items.iter().find(|item| item.path == path).map(|item| item.words.clone()).unwrap_or_default()
+    }
+
+    /// What is asked for this file.
+    fn ask(&self, path: &Path) -> Ask {
+        let words = self.words_of(path);
+        let extra = if self.prefs.task == Task::Own { &words.own } else { &words.extra };
+        let (task, size, text) = (self.prefs.task, self.prefs.size, words.reads.trim().to_string());
         Ask { task, size, text, see_through: false, extra: one_line(extra), keep_size: self.prefs.keep_size, reference: self.reference.as_ref().map(|(path, _)| path.clone()) }
     }
 
@@ -615,6 +623,8 @@ impl AiMode {
                 let task = original.sent_as.take().unwrap_or(self.prefs.task);
                 (original.state, original.made) = (State::Done, Some(made.file.clone()));
                 let mut new = Item::new(made.file.clone());
+                // The same logo, so what was asked can be seen and changed.
+                new.words = original.words.clone();
                 new.of = Some(path.clone());
                 new.state = State::Ready;
                 new.thumb = Some(Thumb::new(&*made.opened.photo));
@@ -783,7 +793,7 @@ impl AiMode {
             self.asking.clear();
             return;
         }
-        let ask = self.ask();
+        let ask = self.ask(&path);
         let round = self.stop.round();
         if let Some(item) = self.find(&path) {
             (item.state, item.sent_as) = (State::Queued, Some(ask.task));
@@ -917,8 +927,10 @@ impl AiMode {
         let shown = notice.show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(bold("What is sent to Google", 13.5));
-            let text = "Each image you choose to send goes to Google's servers in the USA, and nothing else does. \
-                        Bleed Maker asks Google not to keep it. On a paid key, Google says it doesn't use your \
+            let text = "Each image you choose to send goes to Google's servers in the USA. So does the text of each mail \
+                        you drop in, with its subject, sender, date and the names of its files, for the summary. That can be \
+                        turned off in the mail window, under What to show. \
+                        Bleed Maker asks Google not to keep the images. On a paid key, Google says it doesn't use your \
                         images to improve its products. Only send artwork the customer is happy for you to send. \
                         What comes back has Google's invisible SynthID watermark.";
             ui.add(Label::new(text).wrap());
@@ -1137,6 +1149,8 @@ impl AiMode {
         let busy = self.busy();
         let before = self.prefs.clone();
         let rate = self.prefs.rate;
+        let selected = self.selected.clone().filter(|path| self.has(path));
+        let mut words = selected.as_deref().map(|path| self.words_of(path)).unwrap_or_default();
         let bottom = 206.0;
         let top = ui.available_rect_before_wrap();
         let upper = Rect::from_min_max(top.min, egui::pos2(top.max.x, (top.max.y - bottom).max(top.min.y + 60.0)));
@@ -1169,23 +1183,25 @@ impl AiMode {
                     });
                     ui.add_space(8.0);
                     ui.label(RichText::new("The text should read (optional)").small().weak());
-                    let field = TextEdit::singleline(&mut self.text).hint_text("Leave empty if there is no text").desired_width(f32::INFINITY);
-                    ui.add(field).on_hover_text("Helps the AI spell blurry letters right");
+                    // A field of its own for each file, so that Ctrl+Z doesn't bring back what another had.
+                    let field = TextEdit::singleline(&mut words.reads).id_salt((&selected, "reads"));
+                    let field = field.hint_text("Leave empty if there is no text").desired_width(f32::INFINITY);
+                    ui.add_enabled(selected.is_some(), field).on_hover_text("Helps the AI spell blurry letters right");
                     ui.add_space(8.0);
                     let own = self.prefs.task == Task::Own;
-                    let (name, words, hint, rows) = match own {
+                    let (name, written, hint, rows) = match own {
                         true => (
-                            "What should the AI do?",
-                            &mut self.prefs.own,
+                            "What should the AI do with this file?",
+                            &mut words.own,
                             "For example: Make the black outline smooth and the same thickness all the way round. Keep everything else the same.",
                             5,
                         ),
-                        false => ("Anything else? (optional)", &mut self.prefs.extra, "For example: Make the outline smooth and even", 2),
+                        false => ("Anything else for this file? (optional)", &mut words.extra, "For example: Make the outline smooth and even", 2),
                     };
                     ui.label(RichText::new(name).small().weak());
-                    let field = TextEdit::multiline(words).hint_text(hint).desired_rows(rows).desired_width(f32::INFINITY);
-                    let about = "In English works best. Sent to Google with the picture";
-                    ui.add(field).on_hover_text(about);
+                    let field = TextEdit::multiline(written).id_salt((&selected, own)).hint_text(hint).desired_rows(rows).desired_width(f32::INFINITY);
+                    let about = "Only for the file on the screen. In English works best. Sent to Google with the picture";
+                    ui.add_enabled(selected.is_some(), field).on_hover_text(about);
                     self.reference_controls(ui);
                     ui.add_space(8.0);
                     tick(ui, &mut self.prefs.ask_each, "Ask before each file is sent");
@@ -1203,6 +1219,12 @@ impl AiMode {
                 });
             });
         });
+
+        let own = self.prefs.task == Task::Own;
+        let written = !own || !words.own.trim().is_empty();
+        if let Some(item) = selected.as_deref().and_then(|path| self.find(path)) {
+            item.words = words;
+        }
 
         // At the bottom: what it costs, and the button.
         let lower = Rect::from_min_max(egui::pos2(top.min.x, top.max.y - bottom + 8.0), top.max);
@@ -1246,7 +1268,6 @@ impl AiMode {
                 }
             } else {
                 // The file on screen, and only that one.
-                let written = self.prefs.task != Task::Own || !self.prefs.own.trim().is_empty();
                 let current = self.selected.clone().filter(|path| self.items.iter().any(|item| &item.path == path && item.can_send()));
                 let current = current.filter(|_| written);
                 let about = format!("Sends only the file you are looking at. About {}", gemini::kroner(each));
@@ -1259,13 +1280,18 @@ impl AiMode {
                 }
                 ui.add_space(2.0);
                 let text = match count {
+                    0 if own => "Send all with instructions".to_string(),
                     0 => "All are done".to_string(),
                     n => format!("Send all {n} · about {}", gemini::kroner(each * n as f64)),
                 };
-                let all = ui.add_enabled(count > 1 && written, Button::new(text).min_size(vec2(size.x, 28.0)));
+                let all = ui.add_enabled(count > 1, Button::new(text).min_size(vec2(size.x, 28.0)));
                 let task = self.prefs.task.name().to_lowercase();
-                let about = format!("Sends every file in the list that hasn't had {task} done yet");
+                let about = match own {
+                    true => "Sends every file that has instructions, each with its own, unless that was done already".to_string(),
+                    false => format!("Sends every file in the list that hasn't had {task} done yet"),
+                };
                 let done = match count {
+                    0 if own => "Write what the AI should do with each file first".to_string(),
                     0 => format!("Every file has had {task} done. Use the button above to send one again"),
                     _ => "Only one file is waiting. Use the button above".to_string(),
                 };
@@ -1674,7 +1700,7 @@ mod tests {
 
     #[test]
     fn prefs_survive_a_round_trip() {
-        let prefs = Prefs { task: Task::Own, size: Size::Four, ask_each: false, limit: 35.0, spent: 1.23, own: "Make it = even".into(), ..Prefs::default() };
+        let prefs = Prefs { task: Task::Own, size: Size::Four, ask_each: false, limit: 35.0, spent: 1.23, ..Prefs::default() };
         assert_eq!(Prefs::parse(&prefs.to_text()), prefs);
         assert!(!prefs.to_text().to_lowercase().contains("key="));
         assert_eq!(Prefs::parse("rate=nonsense\nlimit=-3"), Prefs::default());
@@ -1760,6 +1786,52 @@ mod tests {
         let data = base64::engine::general_purpose::STANDARD.decode(sent["input"][1]["data"].as_str().unwrap()).unwrap();
         assert_eq!(image::load_from_memory(&data).unwrap().width(), 1024);
         drop(asked);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn each_file_has_its_own_instructions() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-ai-words-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let [one, two, bare] = ["one.png", "two.png", "bare.png"].map(|name| folder.join(name));
+        [&one, &two, &bare].into_iter().for_each(|file| made_up_logo(file, (240, 160)));
+        let back = image::RgbaImage::from_pixel(480, 320, image::Rgba([20, 30, 210, 255]));
+        let google = pretend(vec![(200, answer_with(&back)), (200, answer_with(&back))], Duration::from_millis(20));
+        let ctx = egui::Context::default();
+        let setup = Setup { server: google.server.clone(), key: Some("made-up-key-for-tests-0000000000".into()) };
+        // What older versions kept for every file is left alone.
+        std::fs::write(folder.join("ai.txt"), "task=own\nown=Paint it green\nextra=Paint it green").unwrap();
+        let mut mode = AiMode::with(&ctx, setup, true, folder.join("ai.txt"));
+        mode.prefs = Prefs { ask_each: false, rate: 10.0, rate_day: today(), task: mode.prefs.task, ..Prefs::default() };
+        mode.add(vec![one.clone(), two.clone(), bare.clone()]);
+        let until = |mode: &mut AiMode, done: &dyn Fn(&AiMode) -> bool| {
+            for _ in 0..1000 {
+                mode.work();
+                if done(mode) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("it never finished");
+        };
+        until(&mut mode, &|mode| mode.items.iter().all(|item| item.state == State::Ready));
+        assert_eq!(mode.words_of(&one), Words::default());
+        assert!(mode.to_send().is_empty(), "nothing was written for them");
+        mode.find(&one).unwrap().words.own = "Make the outline black".into();
+        mode.find(&two).unwrap().words = Words { own: "Take the star away".into(), reads: "LUCKY".into(), ..Words::default() };
+        assert_eq!(mode.to_send(), vec![one.clone(), two.clone()]);
+        mode.send(mode.to_send());
+        until(&mut mode, &|mode| mode.items.len() == 5);
+        let asked = google.asked.lock().unwrap();
+        let holds = |at: usize, words: &str| asked[at].1.contains(words);
+        assert!(holds(0, "outline black") && !holds(0, "star away") && !holds(0, "LUCKY"));
+        assert!(holds(1, "star away") && holds(1, "LUCKY") && !holds(1, "outline black"));
+        drop(asked);
+        // What was made of a file goes on with its words, and the others don't get them.
+        let made = mode.items.iter().find(|item| item.of.as_ref() == Some(&one)).unwrap();
+        assert_eq!(made.words.own, "Make the outline black");
+        assert_eq!(mode.words_of(&bare), Words::default());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

@@ -4267,6 +4267,15 @@ mod tests {
         let made = ["24122026 - Ark 1 - 15 stk.pdf", "24122026 - Ark 2 - 8 stk.pdf"].map(|name| folder.join(name));
         assert_eq!(app.items.iter().map(|item| item.path.clone()).collect::<Vec<_>>(), made);
         assert!(made.iter().all(|file| file.exists()) && !app.pages.is_asking());
+        // A folder that no mail tells of works too, with the date of today.
+        let loose = folder.join("loose");
+        std::fs::create_dir_all(&loose).unwrap();
+        ["loose a.ai", "loose b.ai"].iter().zip(&sheets).for_each(|(name, sheet)| std::fs::write(loose.join(name), sheet).unwrap());
+        app.drop_files(incoming::in_folder(loose.clone()));
+        until(&mut app, false, &|app| app.pages.is_asking());
+        until(&mut app, true, &|app| app.items.len() == 3);
+        let made = loose.join(format!("{} - Ark 1 - 15 stk.pdf", transfer::today()));
+        assert!(made.exists() && app.items.iter().any(|item| item.path == made));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

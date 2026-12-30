@@ -213,7 +213,7 @@ fn names(object: &IDataObject) -> Option<Vec<PathBuf>> {
 fn fetch(object: &IDataObject) -> Vec<PathBuf> {
     let files = files_in(object);
     if !files.is_empty() {
-        return files.into_iter().map(hold_on_to).collect();
+        return files.into_iter().flat_map(in_folder).map(hold_on_to).collect();
     }
     let promised = promised(object);
     let count = promised.len();
@@ -227,6 +227,26 @@ fn fetch(object: &IDataObject) -> Vec<PathBuf> {
         keep_file(&file.name, &contents).ok()
     };
     promised.into_iter().filter_map(keep).collect()
+}
+
+/// What can be used in a folder, or else in the folders in it, as when a zip file was unzipped
+/// into one of its own. A file is given as it is, and so is a folder with nothing to use.
+pub fn in_folder(file: PathBuf) -> Vec<PathBuf> {
+    /// Folders in folders that are looked into.
+    const DEEP: usize = 3;
+    fn look(folder: &Path, deep: usize) -> Vec<PathBuf> {
+        let Ok(all) = std::fs::read_dir(folder) else { return Vec::new() };
+        let mut all: Vec<PathBuf> = all.flatten().map(|entry| entry.path()).collect();
+        all.sort();
+        let (folders, files): (Vec<_>, Vec<_>) = all.into_iter().partition(|path| path.is_dir());
+        let files: Vec<PathBuf> = files.into_iter().filter(|file| can_be_used(file)).collect();
+        match files.is_empty() && deep > 0 {
+            true => folders.iter().flat_map(|folder| look(folder, deep - 1)).collect(),
+            false => files,
+        }
+    }
+    let found = if file.is_dir() { look(&file, DEEP) } else { Vec::new() };
+    if found.is_empty() { vec![file] } else { found }
 }
 
 fn can_be_used(file: &Path) -> bool {
@@ -569,6 +589,21 @@ mod tests {
         assert!(matches!(next(), News::Left) && matches!(next(), News::Fetching));
         let News::Here(files) = next() else { panic!("no files") };
         (Some(names), files)
+    }
+
+    #[test]
+    fn a_folder_gives_what_is_in_it() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-folder-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("inside/deeper")).unwrap();
+        let put = |name: &str| std::fs::write(folder.join(name), b"x").unwrap();
+        put("notes.txt");
+        assert_eq!(in_folder(folder.clone()), [folder.clone()], "nothing to use");
+        put("inside/deeper/c.png");
+        assert_eq!(in_folder(folder.clone()), [folder.join("inside").join("deeper").join("c.png")]);
+        ["b.pdf", "a.ai", "d.zip"].into_iter().for_each(put);
+        assert_eq!(in_folder(folder.clone()), ["a.ai", "b.pdf", "d.zip"].map(|name| folder.join(name)));
+        assert_eq!(in_folder(folder.join("a.ai")), [folder.join("a.ai")]);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
