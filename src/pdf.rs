@@ -66,6 +66,34 @@ fn is_readable(file: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The size of the only page in points, if it has one page and can be read.
+pub fn page_size(file: &Path) -> Option<[f64; 2]> {
+    if crate::eps::is_eps(file) || !crate::image_file::is_pdf(file) {
+        return None;
+    }
+    let mut source = Source::open(file)?;
+    let root = source.read(source.root?)?;
+    let mut id = root.as_dict().ok()?.get(b"Pages").ok()?.as_reference().ok()?;
+    let mut edges = None;
+    for _ in 0..DEEPEST {
+        let node = source.read(id)?;
+        let node = node.as_dict().ok()?;
+        if let Ok(own) = node.get(b"MediaBox") {
+            let own = own.as_reference().map_or(Some(own.clone()), |id| source.read(id))?;
+            edges = Some(own.as_array().ok()?.iter().filter_map(crate::read::number).collect::<Vec<_>>());
+        }
+        let Ok(kids) = node.get(b"Kids") else {
+            let [a, b, c, d] = edges?[..] else { return None };
+            let unit = node.get(b"UserUnit").ok().and_then(crate::read::number).unwrap_or(1.0);
+            return Some([(c - a).abs() * unit, (d - b).abs() * unit]);
+        };
+        let kids = kids.as_reference().map_or(Some(kids.clone()), |id| source.read(id))?;
+        let [only] = &kids.as_array().ok()?[..] else { return None };
+        id = only.as_reference().ok()?;
+    }
+    None
+}
+
 /// How many pages there are, if it can be read.
 pub fn count_pages(file: &Path) -> Option<u32> {
     if crate::eps::is_eps(file) || is_postscript_ai(file) {

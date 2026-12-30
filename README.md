@@ -6,7 +6,7 @@
 
 <p align="center">
   Adds bleed to print artwork, makes the mask path, and turns images into vectors.<br>
-  It all works on your own computer. An optional AI tab can clean up logos with Google's image AI.
+  It works on your own computer. With a Google key of your own, it can also clean up logos and sum up mails with Google's AI.
 </p>
 
 <p align="center">
@@ -21,29 +21,44 @@
 
 ![Bleed Maker with a sheet of logos, and the bad bleed bar on the right](docs/screenshot.png)
 
+<sub>The pictures on this page are from an earlier version, so some tabs and buttons have moved.</sub>
+
 > **The first time you open it,** Windows may say that it protected your PC, because the program
 > isn't signed. Press **More info**, then **Run anyway**.
 
-## Four tabs
+## Two tabs
 
 | Tab | For |
 |---|---|
-| **Add bleed** | Sheets and logos that need bleed and a mask path. |
-| **Single logo** | One logo printed in more than one size, each with its own bleed. |
-| **Image to vector** | Turning an image into shapes with a few colours. |
-| **AI clean-up** | Optional. Removing a background, upscaling or cleaning up a poor logo with Google's image AI. Needs your own key. |
+| **Add bleed** | Sheets and logos that need bleed and a mask path. Sheets with alignment marks are in the list on the left. Single logos, which can be printed in more than one size, are in the list on the right. |
+| **Touch-up** | Turning an image into shapes with a few colours, and giving a logo an outline. With your own Google key also removing a background, upscaling or cleaning up a poor logo with AI. |
 
-A file can be moved from one tab to another: right-click it in the list.
+Files go to the right list by themselves. Right-click one to move it to the other list or tab, or drag it onto a tab.
 
 ## Add bleed
 
-Drop in PDFs or images, from a folder or straight from a mail, and press **Save**. Each file gets a
+Drop in PDFs, images, zip files or whole mails, and press **Save**. Each file gets a
 copy with bleed and a file with the mask path, or both in one PDF with the mask as a layer on top.
 The bleed carries the colour of the artwork's own edge outwards, and registration marks get none.
 If a PDF has more pages, you choose which of them to add.
 
+Sheets of 45 x 31.7 cm that say how many are needed, such as "15 ark", can go on sheets of 70 x 50 cm.
+Drop them in, or the zip file they came in: a window shows them two and two, where they can be swapped
+and counted, and **Make sheets** makes the large ones, without the small marks and background and with
+marks of their own. A mail with a WeTransfer link opens the download page, and the files come in once
+they are downloaded.
+
 Right-click a file in the list to save only that one, to move it to another tab, or to remove its background.
 Tick **Close files when saved** to have saved files taken off the list.
+
+### Mails
+
+Drag a mail out of Outlook or another mail program, or drop in a saved .eml or .msg file. A window shows
+the attachments and the pictures in it, and you tick what to bring in, with background layers of PDFs
+taken away if you like.
+
+With a Google key, Gemini also sums up the order: the customer, sizes, print, delivery and so on, and
+suggests what to do with each file. See [what is sent to Google](#what-is-sent-to-google).
 
 ### Fix a logo
 
@@ -83,12 +98,15 @@ The tool bar left of the sheet has these tools:
 
 ![A logo on white paper, with the white removed](docs/background.png)
 
-## Single logo
+### Single logos in more sizes
 
 For one logo printed in more than one size. Type how tall or wide it should be, such as 15 cm, and press
 **Add second size** for the next one. Every size has its own bleed. Compare them in separate pictures
 that move and zoom together, or in one picture divided by a line you can drag. Click a size to fix its
 bleed.
+
+A logo with more than one part can be fixed part by part: click a part to give it its own bleed fix at
+every size, or click beside the parts to fix all of it.
 
 Each size is saved as its own files: the bleed, the mask path and, if you like, the original without
 bleed. All in one PDF they are layers, with the original at the bottom, or the original stays a separate
@@ -96,16 +114,17 @@ file. Which sizes a new logo starts with is under **Settings**.
 
 ![One logo in two sizes with different bleed, divided by a line](docs/single-logo.png)
 
-## Image to vector
+## Touch-up
 
-Choose how many colours, make some of them see-through, add bleed, and save it as shapes or as an image.
-Right-click a file to send the finished vector to another tab.
+**Make vector** traces the image on the screen. Choose how many colours, make some of them see-through,
+and save it as shapes or as an image. **Outline** puts an outline around a logo, white unless you pick
+another colour, that grows with the size it is printed in. Neither needs a key or the internet.
 
-## AI clean-up (optional)
+### AI clean-up (optional)
 
-This tab sends the images you choose to **Nano Banana 3**, Google's image model, and puts what comes
-back next to the original as a new file. Nothing in the other tabs ever uses it, and nothing is sent
-until you have added a key and pressed **Send**.
+This sends the images you choose to **Nano Banana 3**, Google's image model, and puts what comes back
+next to the original as a new file. No image is sent until you have added a key and pressed **Send**. In
+Add bleed, **Clean up with AI** does the same for one logo you clicked, and puts it back where it was.
 
 | Task | What you get | Saved as |
 |---|---|---|
@@ -130,7 +149,7 @@ logo into its own file before you send it. What goes to Google is the picture as
 
 ### Getting a key
 
-The first time you open the tab, it shows you how:
+**Touch-up** shows you how:
 
 1. Open [Google AI Studio](https://aistudio.google.com/apikey) and sign in with a Google account.
 2. Press **Create API key**.
@@ -153,23 +172,26 @@ It stops for the day at a limit you choose (20 kr to start with).
 
 ### What is sent to Google
 
-- Only the images you send, to Google's servers in the USA. No file names or other details are sent.
-- Bleed Maker asks Google not to keep them. On a paid key, Google says it doesn't use them to improve
-  its products.
-- What comes back carries Google's invisible SynthID watermark.
-- By default Bleed Maker asks before each file is sent. Only send artwork the customer is happy for you
+- The images you send, to Google's servers in the USA, without their file names.
+- With a key saved, the text of each mail you drop in, with its subject, sender, date and the names of
+  its attachments, for the summary. The attachments themselves are not sent. To turn it off, untick
+  **Summarise every mail** under **What to show** in the mail window.
+- Bleed Maker asks Google not to keep the images. On a paid key, Google says it doesn't use them to
+  improve its products.
+- An image that comes back carries Google's invisible SynthID watermark.
+- By default Bleed Maker asks before each image is sent. Only send artwork the customer is happy for you
   to send.
 
 ## Saving
 
-Every tab has the same choices and remembers its own: the bleed, the mask, the original, all in one
+Sheets with marks and single logos each remember their own choices: the bleed, the mask, the original, all in one
 PDF, a path around the bleed that cuts off everything outside it, and no empty space around the artwork.
 Files are saved next to the original, which is never changed. The folder and the names can be changed
 under **Settings**.
 
 ## Good to know
 
-- Opens PDF, Illustrator (AI), SVG, PNG, JPG, TIFF, WebP, BMP and GIF. Paste an image with Ctrl+V.
+- Opens PDF, Illustrator (AI), EPS, SVG, PNG, JPG, TIFF, WebP, HEIC, BMP and GIF, and zip files and mails with those in them. Paste an image with Ctrl+V.
   What comes from the clipboard or a mail is saved in the folder Bleed Maker in your Pictures.
 - Gradients, spot colours and other kinds of colour, and blend modes such as Multiply are drawn the
   way they print. An Illustrator file needs to be saved with **Create PDF Compatible File** ticked.
@@ -178,7 +200,10 @@ under **Settings**.
 - The mask can get tiny dots in two corners, an empty frame, or both, so that it is as large as the
   artwork and easy to line up. That is for **Add bleed** only, and can be limited to artwork with
   registration marks.
-- Apart from AI clean-up, everything happens on your own computer and nothing is uploaded.
+- Apart from AI clean-up and mail summaries, which need your own Google key, your files and mails stay
+  on your own computer.
+- When it starts, it asks GitHub whether there is a newer version, and an **Update** button shows if there
+  is. Nothing about you or your files is sent, and it can be turned off under **Settings**.
 - The slider at the top sets how bright the see-through background is, or tick the box beside it for
   one colour. It is never saved in a file.
 - Choose between twelve colour themes under **Settings**, or make your own.

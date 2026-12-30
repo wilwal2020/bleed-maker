@@ -1048,6 +1048,17 @@ mod tests {
         }
     }
 
+    /// Set SAVE_IN to a file to save its bleed and mask next to it, without any fixes.
+    #[test]
+    #[ignore = "needs a real file"]
+    fn save_a_real_file() {
+        let file = PathBuf::from(std::env::var("SAVE_IN").unwrap());
+        let todo = ToSave { file, own: None, fixes: Vec::new(), lassos: Vec::new(), before: None, after: None, mask: None };
+        let start = std::time::Instant::now();
+        let made = save(todo, 1.0, &Saving::default(), &mut Made::new()).unwrap();
+        println!("{made:?} in {:.2?}", start.elapsed());
+    }
+
     #[test]
     fn each_logo_on_a_sheet_is_found_on_its_own() {
         let mut sheet = Sheet::new(400, 300);

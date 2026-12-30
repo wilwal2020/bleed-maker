@@ -24,6 +24,11 @@ pub fn is_image(file: &Path) -> bool {
     file.extension().is_some_and(|kind| KINDS.iter().any(|known| kind.eq_ignore_ascii_case(known)))
 }
 
+/// Whether a file of this name can be brought in.
+pub fn is_usable(name: &Path) -> bool {
+    is_image(name) || is_pdf(name) || crate::mail::is_mail(name)
+}
+
 /// PDFs, and Illustrator files, which have a PDF inside.
 pub fn is_pdf(file: &Path) -> bool {
     file.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("pdf") || kind.eq_ignore_ascii_case("ai")) || crate::eps::is_eps(file)

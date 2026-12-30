@@ -25,6 +25,7 @@ use crate::{
     parts::primary,
     paste::keep_file,
     settings::{Backdrop, Settings},
+    transfer::{self, Transfer},
     worker::unless_it_breaks,
 };
 
@@ -104,6 +105,8 @@ struct Open {
     refer_now: Vec<PathBuf>,
     /// The mail says that PMS 100 is white.
     says_white: bool,
+    /// A download it tells of.
+    transfer: Option<Transfer>,
 }
 
 impl Drop for Open {
@@ -192,12 +195,16 @@ pub struct MailPick {
     /// mail they go with: none while the mail is open, as they are shown at once, and if
     /// it is closed without bringing anything in.
     pub references: Vec<(PathBuf, Vec<PathBuf>)>,
+    /// Downloads that mails without files tell of, with what those mails are about.
+    offers: VecDeque<(String, Transfer)>,
+    /// Those whose page should be opened.
+    pub wanted: Vec<Transfer>,
 }
 
 impl MailPick {
     pub fn new(ctx: &egui::Context) -> Self {
         let (tell, news) = channel();
-        Self { left_out: LeftOut::load(), tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), reading: 0, summarise: false, no_background: false, tabs: Vec::new(), go_to: None, references: Vec::new() }
+        Self { left_out: LeftOut::load(), tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), reading: 0, summarise: false, no_background: false, tabs: Vec::new(), go_to: None, references: Vec::new(), offers: VecDeque::new(), wanted: Vec::new() }
     }
 
     /// Reads the mail, and asks what to bring in once it is read.
@@ -225,7 +232,48 @@ impl MailPick {
     }
 
     pub fn is_asking(&self) -> bool {
-        !self.waiting.is_empty()
+        !self.waiting.is_empty() || !self.offers.is_empty()
+    }
+
+    /// Files that are here already needn't be downloaded.
+    pub fn has_come(&mut self, files: &[PathBuf]) {
+        let names: Vec<String> = files.iter().map(|file| crate::parts::file_name(file)).collect();
+        self.offers.retain(|(_, transfer)| !transfer.names.iter().any(|name| names.contains(name)));
+    }
+
+    /// Asks whether to open the page of a download.
+    fn offer(&mut self, ui: &Ui) {
+        let Some((subject, transfer)) = self.offers.front() else { return };
+        let frame = Frame::new().fill(look(ui).panel).stroke(Stroke::new(1.0, look(ui).edge)).inner_margin(Margin::same(20));
+        let shown = Modal::new(egui::Id::unique("transfer")).frame(frame).show(ui.ctx(), |ui| {
+            ui.set_width((ui.ctx().content_rect().width() - 160.0).clamp(360.0, 520.0));
+            ui.label(bold("This mail has a WeTransfer link", 19.0));
+            if !subject.is_empty() {
+                ui.add(egui::Label::new(RichText::new(format!("“{subject}”")).weak()).wrap());
+            }
+            ui.add_space(10.0);
+            let about = about_transfer(transfer);
+            if !about.is_empty() {
+                ui.label(about);
+            }
+            let hint = "Download the files on the page that opens. They come in here by themselves once they are in your Downloads folder.";
+            ui.add(egui::Label::new(RichText::new(hint).weak()).wrap());
+            ui.add_space(14.0);
+            let row = vec2(ui.available_width(), 36.0);
+            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                let open = ui.add(primary(ui, "Open download page").min_size(vec2(170.0, 36.0))).clicked();
+                let cancel = ui.add(Button::new("Cancel").min_size(vec2(90.0, 36.0))).clicked();
+                (open || cancel).then_some(open)
+            })
+            .inner
+        });
+        let done = if shown.should_close() { shown.inner.or(Some(false)) } else { shown.inner };
+        if let Some(open) = done
+            && let Some((_, transfer)) = self.offers.pop_front()
+            && open
+        {
+            self.wanted.push(transfer);
+        }
     }
 
     /// Problems with mails that couldn't be read.
@@ -235,6 +283,15 @@ impl MailPick {
             match news {
                 News::Read(file, read) => {
                     self.reading = self.reading.saturating_sub(1);
+                    if let Ok(mail) = &read {
+                        transfer::remember(mail);
+                        // Pictures in the text are only logos then.
+                        let is_empty = !mail.parts.iter().any(|part| can_be_used(&part.name) && !part.inline);
+                        if let Some(found) = is_empty.then(|| transfer::find(&mail.text)).flatten() {
+                            self.offers.push_back((mail.subject.trim().to_owned(), found));
+                            continue;
+                        }
+                    }
                     match read {
                         Ok(mail) if mail.parts.iter().any(|part| can_be_used(&part.name)) => self.open(file, mail),
                         Ok(mail) if mail.parts.is_empty() => problems.push("There is nothing attached to that mail".into()),
@@ -286,7 +343,8 @@ impl MailPick {
                 ctx.request_repaint();
             }
         });
-        let mut open = Open { file, mail, chosen, pictures, wanted, summing: Summing::Off, followed: Vec::new(), refer: Vec::new(), refer_now: Vec::new(), says_white: false };
+        let mut open = Open { file, mail, chosen, pictures, wanted, summing: Summing::Off, followed: Vec::new(), refer: Vec::new(), refer_now: Vec::new(), says_white: false, transfer: None };
+        open.transfer = transfer::find(&open.mail.text);
         open.says_white = says_pms_100_white(&open.mail.text);
         if self.summarise {
             self.summarise_mail(&mut open);
@@ -319,12 +377,15 @@ impl MailPick {
         let nothing = (Vec::new(), Target::Here);
         self.summarise = settings.mail_summary;
         let more = self.waiting.len().saturating_sub(1);
+        if self.waiting.is_empty() {
+            self.offer(ui);
+        }
         let Some(open) = self.waiting.front_mut() else { return nothing };
         let room = ui.ctx().content_rect().size();
         let frame = Frame::new().fill(look(ui).panel).stroke(Stroke::new(1.0, look(ui).edge)).inner_margin(Margin::same(20));
         let shown = Modal::new(egui::Id::unique("mail")).frame(frame).show(ui.ctx(), |ui| {
             ui.set_width((room.x - 160.0).clamp(400.0, 780.0));
-            open.show(ui, room.y - 280.0, more, backdrop, settings, &self.tabs, &mut self.go_to)
+            open.show(ui, room.y - 280.0, more, backdrop, settings, &self.tabs, &mut self.go_to, &mut self.wanted)
         });
         self.set_no_background(settings.mail_no_background);
         if let Some(open) = self.waiting.front_mut() {
@@ -418,6 +479,13 @@ fn picture_of(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<TextureHa
     let size = [pixels.width() as usize, pixels.height() as usize];
     let image = egui::ColorImage::from_rgba_unmultiplied(size, pixels.as_raw());
     Some(ctx.load_texture(format!("mail {name}"), image, egui::TextureOptions::LINEAR))
+}
+
+/// How many files there are to download, and the date that was written with them.
+fn about_transfer(transfer: &Transfer) -> String {
+    let date = transfer.date.as_ref().map(|date| format!("The date is {date}"));
+    let about = (!transfer.about.is_empty()).then(|| transfer.about.clone());
+    about.into_iter().chain(date).collect::<Vec<_>>().join(". ")
 }
 
 const PICTURE: Vec2 = vec2(146.0, 120.0);
@@ -565,7 +633,7 @@ impl Open {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn show(&mut self, ui: &mut Ui, high: f32, more: usize, backdrop: Backdrop, settings: &mut Settings, tabs: &[(&str, bool)], go_to: &mut Option<usize>) -> Option<Done> {
+    fn show(&mut self, ui: &mut Ui, high: f32, more: usize, backdrop: Backdrop, settings: &mut Settings, tabs: &[(&str, bool)], go_to: &mut Option<usize>, wanted: &mut Vec<Transfer>) -> Option<Done> {
         let mut done = None;
         // Where Bring in puts the files, and it can be changed here.
         ui.horizontal(|ui| {
@@ -586,6 +654,16 @@ impl Open {
             more => format!(". {more} more mails after this"),
         };
         ui.label(RichText::new(format!("{subject}{from}{others}")).weak());
+        if let Some(transfer) = &self.transfer {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.label(format!("This mail has a WeTransfer link. {}", about_transfer(transfer)).trim());
+                let hint = "Opens the page in your browser. The files come in here once they are in your Downloads folder";
+                if ui.button("Open download page").on_hover_text(hint).clicked() {
+                    wanted.push(transfer.clone());
+                }
+            });
+        }
         if self.says_white {
             ui.add_space(6.0);
             ui.horizontal(|ui| {

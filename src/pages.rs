@@ -10,6 +10,7 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
     thread,
+    time::{Duration, Instant},
 };
 
 use eframe::egui::{
@@ -20,6 +21,8 @@ use eframe::egui::{
 use crate::{
     Mode,
     image_file::is_pdf,
+    large,
+    large_pick::{Done, Found, LargePick},
     mail_background::{self, Look},
     mail_sum::Wish,
     look::{self, bold, look},
@@ -28,6 +31,7 @@ use crate::{
     settings::Backdrop,
     thumb::Thumb,
     worker::unless_it_breaks,
+    zip,
 };
 
 /// Where files go: a mode, and for single logos the sizes a mail asked for each, if any.
@@ -49,12 +53,17 @@ impl To {
 /// What can happen to files that are brought in.
 pub enum Ready {
     Add(Vec<PathBuf>, To),
+    /// What was in zip files, and whether those came from a mail.
+    Unzipped(Vec<PathBuf>, bool),
     Problem(String),
 }
 
 enum News {
     /// Files that can be added right away, and PDFs with this many pages.
-    Counted { files: Vec<PathBuf>, many: Vec<(PathBuf, u32)>, to: To },
+    Counted { files: Vec<PathBuf>, many: Vec<(PathBuf, u32)>, to: To, small: Option<Found> },
+    Unzipped(Vec<PathBuf>, Vec<String>, bool),
+    /// Large sheets.
+    Made(Result<Vec<PathBuf>, String>, To),
     /// Nothing if it can't be drawn.
     Page(PathBuf, u32, Option<Look>),
     Taken(Result<Vec<PathBuf>, String>, To),
@@ -83,14 +92,19 @@ pub struct Pages {
     news: Receiver<News>,
     ctx: egui::Context,
     waiting: VecDeque<Chooser>,
+    large: LargePick,
+    /// What was decided in a window, to pass on.
+    ready: Vec<Ready>,
     /// How many are being looked into or taken out.
     pub busy: usize,
+    /// When that started.
+    since: Instant,
 }
 
 impl Pages {
     pub fn new(ctx: &egui::Context) -> Self {
         let (tell, news) = channel();
-        Self { tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), busy: 0 }
+        Self { tell, news, ctx: ctx.clone(), waiting: VecDeque::new(), large: LargePick::default(), ready: Vec::new(), busy: 0, since: Instant::now() }
     }
 
     /// Does this next to the window, and tells what came out.
@@ -104,25 +118,61 @@ impl Pages {
         });
     }
 
+    fn begin(&mut self) {
+        if self.busy == 0 {
+            self.since = Instant::now();
+        }
+        self.busy += 1;
+    }
+
+    /// Whether files are being read for so long that it should be told.
+    pub fn is_slow(&self) -> bool {
+        const LONG: Duration = Duration::from_millis(700);
+        if self.busy > 0 {
+            self.ctx.request_repaint_after(LONG);
+        }
+        self.busy > 0 && !self.is_asking() && self.since.elapsed() > LONG
+    }
+
+    /// Takes out what is in zip files.
+    pub fn unzip(&mut self, zips: Vec<PathBuf>, from_mail: bool) {
+        self.begin();
+        self.start(move |_| {
+            let (mut files, mut problems) = (Vec::new(), Vec::new());
+            for file in zips {
+                match unless_it_breaks(|| zip::take_out(&file)) {
+                    Ok(inside) => files.extend(inside),
+                    Err(why) => problems.push(why),
+                }
+            }
+            Some(News::Unzipped(files, problems, from_mail))
+        });
+    }
+
     /// Looks into files before they are added to this mode.
     pub fn look_into(&mut self, files: Vec<PathBuf>, to: To) {
-        self.busy += 1;
+        self.begin();
         self.start(move |_| {
             let count = |file: &Path| if is_pdf(file) { pieces::count_pages(file) } else { 1 };
             let counted = files.into_iter().map(|file| (count(&file), file));
             let (many, files): (Vec<_>, Vec<_>) = counted.partition(|(count, _)| *count > 1);
             let many = many.into_iter().map(|(count, file)| (file, count)).collect();
-            Some(News::Counted { files: files.into_iter().map(|(_, file)| file).collect(), many, to })
+            let mut files: Vec<PathBuf> = files.into_iter().map(|(_, file)| file).collect();
+            let small = if to.mode == Mode::Bleed { take_small(&mut files) } else { None };
+            Some(News::Counted { files, many, to, small })
         });
     }
 
     /// What is finished.
     pub fn take(&mut self) -> Vec<Ready> {
-        let mut ready = Vec::new();
+        let mut ready = std::mem::take(&mut self.ready);
         while let Ok(news) = self.news.try_recv() {
             match news {
-                News::Counted { files, many, to } => {
+                News::Counted { files, many, to, small } => {
                     self.busy -= 1;
+                    if let Some(found) = small {
+                        self.large.ask(found, to.clone());
+                    }
                     if !files.is_empty() {
                         ready.push(Ready::Add(files, to.clone()));
                     }
@@ -130,6 +180,18 @@ impl Pages {
                         Chooser { file, to: to.clone(), count, chosen: (1..=count).collect(), looks: BTreeMap::new(), open: None }
                     };
                     self.waiting.extend(many.into_iter().map(chooser));
+                }
+                News::Unzipped(files, problems, from_mail) => {
+                    self.busy -= 1;
+                    ready.extend(problems.into_iter().map(Ready::Problem));
+                    if !files.is_empty() {
+                        ready.push(Ready::Unzipped(files, from_mail));
+                    }
+                }
+                News::Made(made, to) => {
+                    self.busy -= 1;
+                    self.large.made(made.as_ref().err().cloned());
+                    ready.extend(made.ok().map(|files| Ready::Add(files, to)));
                 }
                 News::Page(file, page, look) => {
                     if let Some(chooser) = self.waiting.front_mut().filter(|chooser| chooser.file == file) {
@@ -162,14 +224,17 @@ impl Pages {
     }
 
     pub fn is_asking(&self) -> bool {
-        !self.waiting.is_empty()
+        !self.waiting.is_empty() || self.large.is_asking()
     }
 
     /// Asks which pages to add, if there is something to ask. `no_background` is whether those
     /// of mails lose their background, which can be changed here.
     pub fn show(&mut self, ui: &Ui, backdrop: Backdrop, no_background: &mut bool) {
         let more = self.waiting.len().saturating_sub(1);
-        let Some(chooser) = self.waiting.front_mut() else { return };
+        let Some(chooser) = self.waiting.front_mut() else {
+            self.show_large(ui, backdrop);
+            return;
+        };
         let room = ui.ctx().content_rect().size();
         let frame = Frame::new().fill(look(ui).panel).stroke(Stroke::new(1.0, look(ui).edge)).inner_margin(Margin::same(20));
         let shown = Modal::new(egui::Id::unique("pages")).frame(frame).show(ui.ctx(), |ui| {
@@ -206,6 +271,50 @@ impl Pages {
             });
         }
     }
+}
+
+impl Pages {
+    /// Asks how small sheets go on large ones, if there are any.
+    fn show_large(&mut self, ui: &Ui, backdrop: Backdrop) {
+        match self.large.show(ui, backdrop) {
+            None | Some(Done::Cancel) => {}
+            Some(Done::Plain(files, to)) => {
+                self.ready.push(Ready::Add(files, to));
+                self.ctx.request_repaint();
+            }
+            Some(Done::Make(pairs, folder, to)) => {
+                self.busy += 1;
+                self.start(move |_| {
+                    let mut made: Vec<PathBuf> = Vec::new();
+                    for pair in pairs {
+                        match unless_it_breaks(|| large::make(&pair, &folder)) {
+                            Ok(file) => made.push(file),
+                            Err(why) => {
+                                // All of them or none.
+                                made.iter().for_each(|file| _ = std::fs::remove_file(file));
+                                return Some(News::Made(Err(why), to));
+                            }
+                        }
+                    }
+                    Some(News::Made(Ok(made), to))
+                });
+            }
+        }
+    }
+}
+
+/// Takes small sheets out of these files, if how many are needed is written on any of them,
+/// with the large sheets among them that are ready to print.
+fn take_small(files: &mut Vec<PathBuf>) -> Option<Found> {
+    let look = |file: &PathBuf| unless_it_breaks(|| large::look_at(file)).ok();
+    let small: Vec<large::Small> = files.iter().filter(|file| large::may_be_small(file)).filter_map(look).collect();
+    if small.iter().all(|small| small.count.is_none()) {
+        return None;
+    }
+    files.retain(|file| small.iter().all(|small| small.file != *file));
+    let ready: Vec<PathBuf> = files.iter().filter(|file| unless_it_breaks(|| Ok(large::is_ready(file))).unwrap_or(false)).cloned().collect();
+    files.retain(|file| !ready.contains(file));
+    Some(Found { small, ready })
 }
 
 /// Room for the picture of a page, and for that with its number.

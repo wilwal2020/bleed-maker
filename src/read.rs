@@ -237,7 +237,7 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
     let bytes = doc.get_page_content(page_id);
     let matrix = Matrix([scale, 0.0, 0.0, -scale, -left * scale, top * scale]);
     // Also tells whether there was anything with red, green and blue.
-    let draw_with = |rgb: bool, meanwhile: &Scope<'a>| -> Result<(Drawn, bool)> {
+    let draw_with = |rgb: bool, meanwhile: &Scope<'a>| -> Result<(Drawn, Vec<(usize, Pixel)>, bool)> {
         let mut sheet = Sheet::new(width, height);
         (sheet.rgb, sheet.profile) = (rgb, resources.and_then(|r| profile(doc, r, rgb)));
         // Without where each one is, unless that is asked for, as that takes a lot of memory.
@@ -266,6 +266,8 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
             known_shades: HashMap::new(),
             recolour: edits.recolour.clone(),
             white: edits.white,
+            is_apart: false,
+            apart: Vec::new(),
             tally: HashMap::new(),
         };
         painter.find_pictures(&bytes, resources, 0);
@@ -277,23 +279,24 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
         colours.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let colours = edit::Colours { all: colours, rgb: painter.sheet.rgb };
         let drawn = Drawn { sheet: painter.sheet, shapes: painter.shapes, picture_dpi, parts: painter.parts, found_marks: false, colours };
-        Ok((drawn, painter.was_rgb))
+        Ok((drawn, painter.apart, painter.was_rgb))
     };
     let draw = |rgb: bool| rayon::in_place_scope(|meanwhile| draw_with(rgb, meanwhile));
     if keep_rgb {
         match draw(true) {
-            Ok((mut drawn, true)) => {
+            Ok((mut drawn, apart, true)) => {
                 drawn.found_marks = !drawn.sheet.marks.is_empty();
                 if edits.no_marks {
                     drawn.sheet.marks.clear();
                 }
+                drawn.sheet.marks.extend(apart);
                 return Ok(drawn);
             }
             Err(why) if why != HAS_INKS => return Err(why),
             _ => {}
         }
     }
-    let (mut drawn, _) = draw(false)?;
+    let (mut drawn, apart, _) = draw(false)?;
     if drawn.sheet.marks.is_empty() && dpi == DPI {
         crate::marks::set_apart(&mut drawn.sheet);
     }
@@ -301,6 +304,7 @@ pub fn draw_page<'a>(doc: &'a Document, number_of_page: Option<u32>, keep_rgb: b
     if edits.no_marks {
         drawn.sheet.marks.clear();
     }
+    drawn.sheet.marks.extend(apart);
     Ok(drawn)
 }
 
@@ -365,7 +369,7 @@ fn profile(doc: &Document, resources: &Dictionary, rgb: bool) -> Option<Vec<u8>>
     stream.get_plain_content().ok()
 }
 
-fn hidden_layers(doc: &Document) -> HashSet<ObjectId> {
+pub fn hidden_layers(doc: &Document) -> HashSet<ObjectId> {
     let find = || -> Option<HashSet<ObjectId>> {
         let all = get(doc, doc.catalog().ok()?, b"OCProperties")?.as_dict().ok()?;
         let default = get(doc, all, b"D")?.as_dict().ok()?;
@@ -576,6 +580,10 @@ struct Painter<'a, 's> {
     recolour: Vec<([u8; 4], [u8; 4])>,
     /// Everything but the marks is painted white.
     white: bool,
+    /// What is painted now gets no bleed, and what that was so far. Kept apart like marks, but
+    /// it stays when those are left out.
+    is_apart: bool,
+    apart: Vec<(usize, Pixel)>,
     /// How many pixels each colour of a shape covers, as it was in the file.
     tally: HashMap<[u8; 4], usize>,
 }
@@ -676,8 +684,11 @@ impl<'a> Painter<'a, '_> {
         let mut new_clip: Option<FillRule> = None;
         // One entry per open marked section, true if it hides its contents.
         let mut sections: Vec<bool> = Vec::new();
+        // Which of them hold something that gets no bleed.
+        let mut labels: Vec<bool> = Vec::new();
 
         for op in &content.operations {
+            self.is_apart = labels.contains(&true);
             let args = &op.operands;
             let n = |i: usize| {
                 args.get(i)
@@ -810,8 +821,12 @@ impl<'a> Painter<'a, '_> {
                 }
 
                 // Layers.
-                "BMC" => sections.push(false),
+                "BMC" => {
+                    sections.push(false);
+                    labels.push(name(0) == crate::large::NO_BLEED);
+                }
                 "BDC" => {
+                    labels.push(false);
                     let layer = (name(0) == b"OC")
                         .then(|| resource(self.doc, resources, b"Properties", name(1)))
                         .flatten();
@@ -819,6 +834,7 @@ impl<'a> Painter<'a, '_> {
                 }
                 "EMC" => {
                     sections.pop();
+                    labels.pop();
                 }
 
                 "Do" if visible => {
@@ -1168,7 +1184,7 @@ impl<'a> Painter<'a, '_> {
         let (across, down) = (b.width() / w, b.height() / h);
         let edge_line = lighter && (b.height() <= max && across > 0.5 || b.width() <= max && down > 0.5);
         let small = b.width() <= max && b.height() <= max;
-        let is_mark = paint.shade.is_none() && (small || edge_line) && k > 250.0 && black;
+        let is_mark = paint.shade.is_none() && (self.is_apart || (small || edge_line) && k > 250.0 && black);
         self.shapes |= !is_mark && !is_hole;
         let area = [left as usize, top as usize, right as usize, bottom as usize];
         let all_white = self.white && !is_mark && !is_hole;
@@ -1201,7 +1217,8 @@ impl<'a> Painter<'a, '_> {
                 let opacity = opacity_at(row, x);
                 if opacity > 0.0 {
                     let mark: Pixel = [c, m, y, k, (opacity * 255.0 + 0.5) as u8];
-                    self.sheet.marks.push(((start + row) * width + first + x, mark));
+                    let list = if self.is_apart { &mut self.apart } else { &mut self.sheet.marks };
+                    list.push(((start + row) * width + first + x, mark));
                 }
             }
         }

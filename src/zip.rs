@@ -1,17 +1,16 @@
 //! Zip files: what in them can be brought in is taken out, as if it was dropped.
 
 use std::{
+    collections::BTreeMap,
     io::Read,
     path::{Path, PathBuf},
+    sync::Mutex,
 };
+
+use crate::image_file::is_usable;
 
 pub fn is_zip(file: &Path) -> bool {
     file.extension().is_some_and(|kind| kind.eq_ignore_ascii_case("zip"))
-}
-
-/// Whether a file of this name can be brought in.
-fn is_usable(name: &Path) -> bool {
-    crate::image_file::is_image(name) || crate::image_file::is_pdf(name) || crate::mail::is_mail(name)
 }
 
 /// The files in a zip file that can be brought in, kept until the app closes. Folders in it
@@ -19,15 +18,26 @@ fn is_usable(name: &Path) -> bool {
 pub fn take_out(file: &Path) -> Result<Vec<PathBuf>, String> {
     let bytes = std::fs::read(file).map_err(|why| format!("Can't open this zip file ({why})"))?;
     let mut kept = Vec::new();
-    for (name, contents) in files_in(&bytes)? {
+    // One at a time, as together they can be larger than the memory that is free.
+    each_file(&bytes, |name, contents| {
         let to = crate::paste::keep_file(&name, &contents).map_err(|why| format!("Couldn't take {name} out of the zip file ({why})"))?;
+        FROM.lock().unwrap_or_else(|broken| broken.into_inner()).insert(to.clone(), file.to_owned());
         kept.push(to);
-    }
+        Ok(())
+    })?;
     Ok(kept)
 }
 
-/// The names and contents of the files in a zip file that can be brought in.
-fn files_in(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+/// The zip files that files were taken out of.
+static FROM: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
+
+/// The zip file this was taken out of, if it was.
+pub fn taken_from(file: &Path) -> Option<PathBuf> {
+    FROM.lock().unwrap_or_else(|broken| broken.into_inner()).get(file).cloned()
+}
+
+/// Gives the name and contents of every file in a zip file that can be brought in.
+fn each_file(bytes: &[u8], mut give: impl FnMut(String, Vec<u8>) -> Result<(), String>) -> Result<(), String> {
     const BROKEN: &str = "This zip file is broken";
     let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
     let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
@@ -39,7 +49,7 @@ fn files_in(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
     if count == 0xFFFF || at == 0xFFFF_FFFF {
         return Err("This zip file is too large to open here. Unzip it first".into());
     }
-    let mut found = Vec::new();
+    let mut found = false;
     let mut locked = false;
     for _ in 0..count {
         if u32_at(at) != Some(0x0201_4b50) {
@@ -78,15 +88,16 @@ fn files_in(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
             }
             _ => return Err("This zip file is packed in a way that can't be opened here. Unzip it first".into()),
         };
-        found.push((name, contents));
+        give(name, contents)?;
+        found = true;
     }
-    if found.is_empty() {
+    if !found {
         return Err(match locked {
             true => "This zip file has a password. Unzip it first".into(),
             false => "There are no images, PDFs, Illustrator files or mails in this zip file".into(),
         });
     }
-    Ok(found)
+    Ok(())
 }
 
 /// A letter of a name from a zip file made on Windows, which has the letters of old Western
@@ -100,12 +111,12 @@ fn old_letter(byte: u8) -> char {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use std::io::Write;
 
     /// A zip file with these files, packed or not.
-    fn zipped(files: &[(&[u8], &[u8], bool, u16)]) -> Vec<u8> {
+    pub fn zipped(files: &[(&[u8], &[u8], bool, u16)]) -> Vec<u8> {
         let (mut out, mut central) = (Vec::new(), Vec::new());
         for &(name, contents, packed, flags) in files {
             let data = match packed {
@@ -151,6 +162,15 @@ mod tests {
         out.extend(start.to_le_bytes());
         out.extend([0, 0]);
         out
+    }
+
+    fn files_in(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+        let mut found = Vec::new();
+        each_file(bytes, |name, contents| {
+            found.push((name, contents));
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     #[test]

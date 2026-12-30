@@ -40,7 +40,7 @@ use windows::{
 };
 
 use crate::{
-    image_file::{is_image, is_pdf},
+    image_file::is_usable,
     paste::keep_file,
 };
 
@@ -230,7 +230,7 @@ fn fetch(object: &IDataObject) -> Vec<PathBuf> {
 }
 
 fn can_be_used(file: &Path) -> bool {
-    is_image(file) || is_pdf(file) || crate::mail::is_mail(file)
+    is_usable(file) || crate::zip::is_zip(file)
 }
 
 /// Other programs clean up their temporary files, so it takes a copy of those.
@@ -575,17 +575,17 @@ mod tests {
     fn files_come_out_of_a_mail() {
         let marker = std::process::id();
         let contents = |what: &str| format!("{what} {marker}").repeat(40_000).into_bytes();
-        let mail = vec![("logo: new?.png", contents("a")), ("in\\folder\\print.pdf", contents("b")), ("notes.docx", contents("c"))];
+        let mail = vec![("logo: new?.png", contents("a")), ("in\\folder\\print.pdf", contents("b")), ("Logos.ZIP", contents("e")), ("notes.docx", contents("c"))];
         let object: IDataObject = Fake { mail: mail.clone(), download: None, started: AtomicBool::new(false) }.into();
         let (names, files) = drag(&object);
-        assert_eq!(names.unwrap(), ["logo new.png", "print.pdf", "notes.docx"].map(PathBuf::from));
-        assert_eq!(files.len(), 3);
-        for (file, (_, contents)) in files.iter().zip(&mail).take(2) {
+        assert_eq!(names.unwrap(), ["logo new.png", "print.pdf", "Logos.ZIP", "notes.docx"].map(PathBuf::from));
+        assert_eq!(files.len(), 4);
+        for (file, (_, contents)) in files.iter().zip(&mail).take(3) {
             assert!(is_pasted(file) && std::fs::read(file).unwrap() == *contents, "{file:?}");
         }
         assert_eq!(files[0].file_name().unwrap(), "logo new.png");
         // Nothing is kept of what can't be used anyway.
-        assert_eq!(files[2], Path::new("notes.docx"));
+        assert_eq!(files[3], Path::new("notes.docx"));
         // Once more it is the same file.
         assert_eq!(drag(&object).1, files);
         // Another one with the same name leaves the first alone.
@@ -595,7 +595,7 @@ mod tests {
         assert_ne!(others[0], files[1]);
         assert_eq!(others[0].file_name(), files[1].file_name());
         assert!(std::fs::read(&files[1]).unwrap() == mail[1].1);
-        for file in files[..2].iter().chain(&others) {
+        for file in files[..3].iter().chain(&others) {
             crate::paste::throw_away(file);
             assert!(!file.exists());
         }

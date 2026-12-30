@@ -34,6 +34,8 @@ mod incoming;
 mod inset;
 mod judge;
 mod keep;
+mod large;
+mod large_pick;
 mod lasso;
 mod logos;
 mod look;
@@ -63,6 +65,7 @@ mod space;
 mod theme;
 mod thumb;
 mod trace;
+mod transfer;
 #[cfg(test)]
 mod vector_bench;
 mod twins;
@@ -81,6 +84,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
     sync::{
         Arc,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender},
     },
 };
@@ -624,6 +628,8 @@ struct App {
     is_single_bar: bool,
     /// One of the last files that were saved and closed.
     closed: Option<PathBuf>,
+    /// Downloads in the browser that are waited for.
+    downloading: Vec<Downloading>,
     vectors: VectorMode,
     single: SingleMode,
     ai: AiMode,
@@ -685,6 +691,21 @@ impl Mode {
             Self::Vector => Self::Ai,
             mode => mode,
         }
+    }
+}
+
+/// Shown while large files are looked through.
+const READING: &str = "Reading the files…";
+
+/// A download in the browser that is waited for, until this is dropped.
+struct Downloading {
+    come: Receiver<Vec<PathBuf>>,
+    wanted: Arc<AtomicBool>,
+}
+
+impl Drop for Downloading {
+    fn drop(&mut self) {
+        self.wanted.store(false, Ordering::Relaxed);
     }
 }
 
@@ -792,6 +813,7 @@ impl App {
             single_bar: single_bar::SingleBar::default(),
             is_single_bar: false,
             closed: None,
+            downloading: Vec::new(),
             vectors: VectorMode::new(ctx, DEFAULT_BLEED, smallest, files_that_fit() * 3),
             single: SingleMode::new(ctx),
             ai: AiMode::new(ctx),
@@ -820,12 +842,12 @@ impl App {
     /// Adds files to the list on screen, once it is known how many pages they have.
     fn bring_in(&mut self, files: Vec<PathBuf>, from_mail: bool) {
         // What is in zip files comes in as if it was dropped.
-        let (zips, mut files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|file| zip::is_zip(file));
-        for zip in zips {
-            match zip::take_out(&zip) {
-                Ok(inside) => files.extend(inside),
-                Err(why) => self.message = Some((why, Instant::now())),
-            }
+        let (zips, files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|file| zip::is_zip(file));
+        if !zips.is_empty() {
+            // The download that was waited for can be one of them.
+            self.downloading.clear();
+            self.pasted.extend(zips.iter().filter(|file| paste::is_pasted(file)).cloned());
+            self.pages.unzip(zips, from_mail);
         }
         // Mails ask what in them to bring in.
         let (mails, files): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|file| mail::is_mail(file));
@@ -1492,7 +1514,7 @@ impl App {
     }
 
     /// Adds what was looked into, and passes on what the other modes have to say.
-    fn take_pages(&mut self) {
+    fn take_pages(&mut self, ctx: &egui::Context) {
         // Also for a mail that is opened before the mail window was first shown.
         self.mails.summarise = self.settings.mail_summary;
         self.mails.set_no_background(self.settings.mail_no_background);
@@ -1513,8 +1535,22 @@ impl App {
                         self.add_to(to.mode, files);
                     }
                 }
+                Ready::Unzipped(files, from_mail) => {
+                    self.mails.has_come(&files);
+                    self.bring_in(files, from_mail);
+                }
                 Ready::Problem(why) => self.message = Some((why, Instant::now())),
             }
+        }
+        for transfer in std::mem::take(&mut self.mails.wanted) {
+            self.download(ctx, &transfer);
+        }
+        let come: Vec<Vec<PathBuf>> = self.downloading.iter().filter_map(|waiting| waiting.come.try_recv().ok()).collect();
+        for files in come.into_iter().filter(|files| !files.is_empty()) {
+            self.message = None;
+            self.downloading.clear();
+            self.go_to_tab(Mode::Bleed);
+            self.drop_files(files);
         }
         if let Some(sent) = self.vectors.sent.take() {
             self.message = None;
@@ -1524,6 +1560,21 @@ impl App {
         if let Some(text) = said.or_else(|| self.ai.message.take()) {
             self.message = Some((text, Instant::now()));
         }
+    }
+
+    /// Opens the page of a download in the browser, and adds the files once they are there.
+    fn download(&mut self, ctx: &egui::Context, transfer: &transfer::Transfer) {
+        let watch = transfer::Watch::new(transfer::downloads(), transfer);
+        let (tell, come) = std::sync::mpsc::channel();
+        let wanted = Arc::new(AtomicBool::new(true));
+        self.downloading.push(Downloading { come, wanted: wanted.clone() });
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tell.send(watch.wait(|| wanted.load(Ordering::Relaxed)));
+            ctx.request_repaint();
+        });
+        ai_mode::open_web_page(&transfer.link);
+        self.message = Some(("The page opens in your browser. The files come in here once they are downloaded".into(), Instant::now()));
     }
 
     /// Adds what is on the clipboard and shows it.
@@ -1573,6 +1624,10 @@ impl App {
             self.message = Some(("Getting the file…".into(), Instant::now()));
         } else if self.mails.reading > 0 {
             self.message = Some(("Reading the mail…".into(), Instant::now()));
+        } else if self.pages.is_slow() {
+            self.message = Some((READING.into(), Instant::now()));
+        } else if self.message.as_ref().is_some_and(|(text, _)| text == READING) {
+            self.message = None;
         }
         if let Some(files) = &self.held {
             let modes: Vec<(&str, bool)> = Mode::TABS.iter().map(|&(mode, name)| (name, mode == self.mode.tab())).collect();
@@ -3171,7 +3226,7 @@ impl eframe::App for App {
         self.ai.work();
         self.follow_touch_up();
         self.clean_parts(ui);
-        self.take_pages();
+        self.take_pages(ui.ctx());
         self.close_saved(saving);
         self.use_tools(ui);
         self.make_card();
@@ -4159,7 +4214,7 @@ mod tests {
             let start = Instant::now();
             while app.single.is_empty() {
                 assert!(start.elapsed().as_secs() < 30);
-                app.take_pages();
+                app.take_pages(&ctx);
                 let key = Input::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
                 let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0)));
                 let input = egui::RawInput { screen_rect, events: vec![key], focused: true, ..Default::default() };
@@ -4175,6 +4230,44 @@ mod tests {
             made.push(first);
         }
         made.iter().chain([&file]).for_each(|file| _ = std::fs::remove_file(file));
+    }
+
+    #[test]
+    fn small_sheets_in_a_zip_file_come_in_as_large_ones() {
+        let folder = std::env::temp_dir().join(format!("bleed-maker-zip-sheets-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let names = ["zip b.ai", "zip a.ai", "zip c.ai"];
+        let sheets = names.map(|name| std::fs::read(large::tests::small_sheet(name, 15, true)).unwrap());
+        let inside: Vec<(&[u8], &[u8], bool, u16)> = names.iter().zip(&sheets).map(|(name, sheet)| (name.as_bytes(), &sheet[..], true, 0)).collect();
+        let zip = folder.join("wetransfer_made-up.zip");
+        std::fs::write(&zip, zip::tests::zipped(&inside)).unwrap();
+        let text = "https://we.tl/t-abc\n24122026 - Skolen\nzip a\u{200B}.ai".to_owned();
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx);
+        app.settings = Settings::default();
+        transfer::remember(&mail::Mail { text, ..Default::default() });
+        app.drop_files(vec![zip.clone()]);
+        let until = |app: &mut App, press: bool, done: &dyn Fn(&App) -> bool| {
+            let start = Instant::now();
+            while !done(app) {
+                assert!(start.elapsed().as_secs() < 30);
+                app.take_pages(&ctx);
+                let key = Input::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+                let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 800.0)));
+                let events = if press { vec![key] } else { Vec::new() };
+                let input = egui::RawInput { screen_rect, events, focused: true, ..Default::default() };
+                ctx.run_ui(input, |ui| app.pages.show(ui, app.settings.backdrop, &mut false)).textures_delta.clear();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        until(&mut app, false, &|app| app.pages.is_asking());
+        assert!(app.items.is_empty() && app.single.is_empty());
+        until(&mut app, true, &|app| !app.items.is_empty());
+        // Next to the zip file, with the date of the mail, and in the list with marks.
+        let made = ["24122026 - Ark 1 - 15 stk.pdf", "24122026 - Ark 2 - 8 stk.pdf"].map(|name| folder.join(name));
+        assert_eq!(app.items.iter().map(|item| item.path.clone()).collect::<Vec<_>>(), made);
+        assert!(made.iter().all(|file| file.exists()) && !app.pages.is_asking());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

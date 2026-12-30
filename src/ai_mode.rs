@@ -249,7 +249,7 @@ fn today() -> String {
     format!("{:04}-{:02}-{:02}", time.wYear, time.wMonth, time.wDay)
 }
 
-fn open_web_page(url: &str) {
+pub fn open_web_page(url: &str) {
     use windows_sys::Win32::{UI::Shell::ShellExecuteW, UI::WindowsAndMessaging::SW_SHOWNORMAL};
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
     let (open, url) = (wide("open"), wide(url));

@@ -30,6 +30,32 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.18.0",
+        hero: "Giant-Man",
+        date: "30 December 2026",
+        changes: &[
+            change(
+                "Small sheets go on large ones by themselves",
+                "Drop in the zip file, or the files, with sheets of 45 x 31.7 cm that say how many are needed, such as \
+                 15 ark. A window shows them two and two on sheets of 70 x 50 cm: those that are needed as often go \
+                 together, and one that is left over goes on twice, with half as many sheets. Click two small sheets to \
+                 swap them, and use - and + to change how many. The small marks and the background are taken away, and \
+                 the marks of the large sheet are added in IHT BLACK. The artwork keeps its full quality. The new \
+                 sheets are called something like 23122026 - Ark 1 - 15 stk, are saved next to the zip file or the \
+                 files, and go into Add bleed. Large sheets in one colour that came with them are left as they are.",
+            ),
+            change(
+                "Mails with a WeTransfer link",
+                "Drop in the mail and click Open download page. Download the files in your browser, and they come in by \
+                 themselves once they are in your Downloads folder. A date written in the mail, such as 23122026, is \
+                 filled in for the large sheets.",
+            ),
+            plain("How many are needed, such as 15 ark, stays thin on those sheets: it gets no bleed, but it is in the mask"),
+            plain("A zip file held over the window is shown as one that can be added, and can be dragged straight out of a mail"),
+            plain("Large zip files no longer hold up the window, and take less memory"),
+        ],
+    },
+    Release {
         version: "1.17.4",
         hero: "Elongated Man",
         date: "23 December 2026",

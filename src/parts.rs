@@ -13,7 +13,7 @@ use eframe::egui::{
 
 use crate::{
     Mode,
-    image_file::{KINDS, is_image, is_pdf},
+    image_file::{KINDS, is_image, is_pdf, is_usable},
     look::{self, AROUND, bold, look, number, slide, tick},
     settings::{Backdrop, Hold, Output, Settings, WIDEST},
     thumb::Thumb,
@@ -1237,11 +1237,13 @@ fn about_drop(files: &[PathBuf]) -> (String, String, bool) {
         // A browser only tells once it is let go.
         return ("Drop to add this file".into(), String::new(), true);
     }
-    let usable: Vec<&PathBuf> = files.iter().filter(|file| is_image(file) || is_pdf(file) || crate::mail::is_mail(file)).collect();
+    let usable: Vec<&PathBuf> = files.iter().filter(|file| is_usable(file) || crate::zip::is_zip(file)).collect();
     let mails = usable.iter().filter(|file| crate::mail::is_mail(file)).count();
+    let zips = usable.iter().filter(|file| crate::zip::is_zip(file)).count();
     let title = match usable.len() {
-        0 => return ("This can't be added".into(), "Only PDFs, images and mails".into(), false),
+        0 => return ("This can't be added".into(), "Only PDFs, images, mails and zip files".into(), false),
         1 if mails == 1 => "Drop to see what is in this mail".into(),
+        1 if zips == 1 => "Drop to add what is in this zip file".into(),
         1 => "Drop to add this file".into(),
         n => format!("Drop to add {n} files"),
     };
@@ -1684,6 +1686,8 @@ mod tests {
         assert_eq!(about(&["a/cat.PDF"]), ("Drop to add this file".into(), "cat.PDF".into(), true));
         let many = about(&["1.png", "notes.txt", "2.pdf", "3.jpg", "4.tif", "5.png"]);
         assert_eq!(many, ("Drop to add 5 files".into(), "1.png, 2.pdf, 3.jpg and 2 more".into(), true));
+        assert_eq!(about(&["logos.ZIP"]), ("Drop to add what is in this zip file".into(), "logos.ZIP".into(), true));
+        assert_eq!(about(&["logos.zip", "1.png"]).0, "Drop to add 2 files");
         assert!(!about(&["notes.txt", "folder"]).2);
         assert!(about(&[]).2);
     }

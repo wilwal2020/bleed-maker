@@ -368,8 +368,22 @@ fn glyph_name(code: u8) -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::glyph_name;
+    use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+
+    /// Arial as a font in this PDF.
+    pub fn embedded(doc: &mut Document) -> lopdf::ObjectId {
+        let windows = std::env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into());
+        let arial = std::fs::read(format!(r"{windows}\Fonts\arial.ttf")).expect("Windows has Arial");
+        let file = doc.add_object(Stream::new(Dictionary::new(), arial));
+        let about = doc.add_object(dictionary! { "Type" => "FontDescriptor", "FontName" => "ArialMT", "FontFile2" => file });
+        let widths = Object::Array((32..=126).map(|_| 600.into()).collect());
+        doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "TrueType", "BaseFont" => "ArialMT", "Encoding" => "WinAnsiEncoding",
+            "FirstChar" => 32, "LastChar" => 126, "Widths" => widths, "FontDescriptor" => about,
+        })
+    }
 
     #[test]
     fn glyph_names_line_up() {
