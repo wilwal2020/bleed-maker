@@ -69,6 +69,8 @@ struct Words {
     /// Added to what each task asks for, and the whole instruction for Own instructions.
     extra: String,
     own: String,
+    /// A picture sent along with it, to show what is wanted.
+    reference: Option<PathBuf>,
 }
 
 struct Item {
@@ -143,7 +145,13 @@ struct Prefs {
     /// Kroner for a dollar, and the day that was found out.
     rate: f64,
     rate_day: String,
+    /// What was asked for lately, the newest first, to use again: added to a task, and as
+    /// Own instructions.
+    recent: [Vec<String>; 2],
 }
+
+/// As many as are kept of each.
+const RECENT: usize = 8;
 
 impl Default for Prefs {
     fn default() -> Self {
@@ -157,6 +165,7 @@ impl Default for Prefs {
             spent: 0.0,
             rate: RATE,
             rate_day: String::new(),
+            recent: Default::default(),
         }
     }
 }
@@ -182,6 +191,8 @@ impl Prefs {
                 "spent" => me.spent = number().unwrap_or(0.0),
                 "rate" => me.rate = number().filter(|v| (2.0..50.0).contains(v)).unwrap_or(me.rate),
                 "rate day" => me.rate_day = value.into(),
+                "recent extra" => me.recent[0].push(value.into()),
+                "recent own" => me.recent[1].push(value.into()),
                 _ => {}
             }
         }
@@ -204,7 +215,23 @@ impl Prefs {
         for (key, value) in lines {
             let _ = writeln!(text, "{key}={value}");
         }
+        for (key, all) in ["recent extra", "recent own"].into_iter().zip(&self.recent) {
+            for words in all {
+                let _ = writeln!(text, "{key}={words}");
+            }
+        }
         text
+    }
+
+    /// Keeps what was asked for, on one line, as the newest.
+    fn remember(&mut self, own: bool, words: &str) {
+        let words = one_line(words);
+        if !words.is_empty() {
+            let all = &mut self.recent[usize::from(own)];
+            all.retain(|old| *old != words);
+            all.insert(0, words);
+            all.truncate(RECENT);
+        }
     }
 
     fn load(file: &Path) -> Self {
@@ -309,8 +336,8 @@ pub struct AiMode {
     turned: Vec<PathBuf>,
     /// Pictures that are being turned.
     turning: Vec<PathBuf>,
-    /// A picture sent along with each one, to show what is wanted, and a small picture of it.
-    reference: Option<(PathBuf, Option<Thumb>)>,
+    /// Small pictures of the references that files have.
+    references: Vec<(PathBuf, Option<Thumb>)>,
     /// Pictures to show in the window beside the work.
     pub to_show: Vec<(PathBuf, Vec<PathBuf>)>,
 }
@@ -353,7 +380,7 @@ impl AiMode {
             parts_done: Vec::new(),
             turned: Vec::new(),
             turning: Vec::new(),
-            reference: None,
+            references: Vec::new(),
             to_show: Vec::new(),
         }
     }
@@ -447,8 +474,8 @@ impl AiMode {
     fn to_send(&self) -> Vec<PathBuf> {
         let task = self.prefs.task;
         let has_it = |item: &Item| self.items.iter().any(|made| made.of.as_ref() == Some(&item.path) && made.task == Some(task));
-        // Not the reference picture, which goes along with the others.
-        let is_reference = |item: &Item| self.reference.as_ref().is_some_and(|(path, _)| *path == item.path);
+        // Not a reference picture, which goes along with another.
+        let is_reference = |item: &Item| self.items.iter().any(|other| other.words.reference.as_ref() == Some(&item.path));
         // Own instructions are only for the files they were written for.
         let is_written = |item: &Item| task != Task::Own || !item.words.own.trim().is_empty();
         let waiting = self.items.iter().filter(|item| item.of.is_none() && item.can_send() && !has_it(item) && !is_reference(item) && is_written(item));
@@ -546,7 +573,7 @@ impl AiMode {
         let words = self.words_of(path);
         let extra = if self.prefs.task == Task::Own { &words.own } else { &words.extra };
         let (task, size, text) = (self.prefs.task, self.prefs.size, words.reads.trim().to_string());
-        Ask { task, size, text, see_through: false, extra: one_line(extra), keep_size: self.prefs.keep_size, reference: self.reference.as_ref().map(|(path, _)| path.clone()) }
+        Ask { task, size, text, see_through: false, extra: one_line(extra), keep_size: self.prefs.keep_size, reference: words.reference }
     }
 
     // ---------------------------------------------------------------- work
@@ -586,9 +613,7 @@ impl AiMode {
     fn take(&mut self, event: Event) {
         match event {
             Event::Opened(path, opened) => {
-                if let Some((reference, thumb)) = &mut self.reference
-                    && *reference == path
-                {
+                if let Some((_, thumb)) = self.references.iter_mut().find(|(reference, _)| *reference == path) {
                     *thumb = Some(Thumb::new(&*opened.photo));
                 }
                 let Some(item) = self.find(&path) else { return };
@@ -692,24 +717,39 @@ impl AiMode {
     }
 
     /// Sends this picture along with each one from now on, to show what is wanted.
-    fn use_as_reference(&mut self, path: PathBuf) {
+    /// Opens a picture for its small picture. Gives it if it can be a reference.
+    fn as_reference(&mut self, path: PathBuf) -> Option<PathBuf> {
         if !is_image(&path) && !is_pdf(&path) {
             self.message = Some("Only a picture or a PDF can be a reference".into());
-            return;
+            return None;
         }
         let _ = self.opener.send(Command::Open(path.clone()));
-        self.reference = Some((path, None));
+        self.references.retain(|(old, _)| *old != path);
+        self.references.push((path.clone(), None));
+        Some(path)
+    }
+
+    /// Sends this picture along with the file on the screen, and with no other.
+    fn use_as_reference(&mut self, path: PathBuf) {
+        let Some(on) = self.selected.clone().filter(|on| *on != path) else { return };
+        let reference = self.as_reference(path);
+        if reference.is_some()
+            && let Some(item) = self.find(&on)
+        {
+            item.words.reference = reference;
+        }
     }
 
     /// The place to give a reference picture, below the words for the AI.
-    fn reference_controls(&mut self, ui: &mut Ui) {
+    fn reference_controls(&mut self, ui: &mut Ui, reference: &mut Option<PathBuf>) {
         ui.add_space(8.0);
         let about = "A picture that shows what the customer wants, such as a font or how the logo should look. \
-                     It is sent along with each picture. Say above how the AI should use it";
+                     It is sent along with the file on the screen. Say above how the AI should use it";
         ui.label(RichText::new("Reference picture (optional)").small().weak()).on_hover_text(about);
         let mut remove = false;
-        match &self.reference {
-            Some((path, thumb)) => {
+        match reference.as_ref() {
+            Some(path) => {
+                let thumb = self.references.iter().find(|(known, _)| known == path).and_then(|(_, thumb)| thumb.as_ref());
                 ui.horizontal(|ui| {
                     let (place, _) = ui.allocate_exact_size(vec2(48.0, 36.0), Sense::hover());
                     if let Some(thumb) = thumb {
@@ -719,7 +759,7 @@ impl AiMode {
                         ui.painter().image(thumb.texture(ui.ctx()).id(), place, whole, egui::Color32::WHITE);
                     }
                     ui.painter().rect_stroke(place, 0.0, Stroke::new(1.0, look(ui).edge), egui::StrokeKind::Outside);
-                    remove = ui.small_button("Remove").on_hover_text("Sends no reference picture any more").clicked();
+                    remove = ui.small_button("Remove").on_hover_text("Sends no reference picture with this file").clicked();
                     ui.add(Label::new(RichText::new(file_name(path)).small()).truncate());
                 });
             }
@@ -740,12 +780,12 @@ impl AiMode {
                 });
                 ui.label(RichText::new("Or right-click a picture in the list").small().weak());
                 if let Some(path) = chosen {
-                    self.use_as_reference(path);
+                    *reference = self.as_reference(path);
                 }
             }
         }
         if remove {
-            self.reference = None;
+            *reference = None;
         }
     }
 
@@ -768,6 +808,14 @@ impl AiMode {
             if item.made.as_deref() == Some(old) {
                 item.made = Some(new.clone());
             }
+            if item.words.reference.as_deref() == Some(old) {
+                item.words.reference = Some(new.clone());
+            }
+        }
+        if self.references.iter().any(|(path, _)| path == old) {
+            self.references.retain(|(path, _)| path != old && *path != new);
+            // Its picture comes with the file, which is opened again.
+            self.references.push((new.clone(), None));
         }
         if self.selected.as_deref() == Some(old) {
             self.selected = Some(new);
@@ -794,6 +842,8 @@ impl AiMode {
             return;
         }
         let ask = self.ask(&path);
+        self.prefs.remember(ask.task == Task::Own, &ask.extra);
+        self.prefs.save_to(&self.prefs_at);
         let round = self.stop.round();
         if let Some(item) = self.find(&path) {
             (item.state, item.sent_as) = (State::Queued, Some(ask.task));
@@ -1095,7 +1145,7 @@ impl AiMode {
                 if row.clicked() {
                     picked = Some(item.path.clone());
                 }
-                row.context_menu(|ui| menu = file_menu(ui, item, self.busy()).or(menu.take()));
+                row.context_menu(|ui| menu = file_menu(ui, item, self.busy(), self.selected.as_deref()).or(menu.take()));
                 // Dragged to another tab, it is used there.
                 if row.drag_started() && !matches!(item.state, State::Unreadable(_) | State::Opening) {
                     crate::parts::start_dragging(ui, vec![item.path.clone()], Mode::Ai);
@@ -1198,11 +1248,21 @@ impl AiMode {
                         ),
                         false => ("Anything else for this file? (optional)", &mut words.extra, "For example: Make the outline smooth and even", 2),
                     };
-                    ui.label(RichText::new(name).small().weak());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(name).small().weak());
+                        let recent = &mut self.prefs.recent[usize::from(own)];
+                        if !recent.is_empty() && selected.is_some() {
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.menu_button(RichText::new("Recent").small(), |ui| recent_menu(ui, recent, written))
+                                    .response
+                                    .on_hover_text("What you asked for lately, to use again");
+                            });
+                        }
+                    });
                     let field = TextEdit::multiline(written).id_salt((&selected, own)).hint_text(hint).desired_rows(rows).desired_width(f32::INFINITY);
                     let about = "Only for the file on the screen. In English works best. Sent to Google with the picture";
                     ui.add_enabled(selected.is_some(), field).on_hover_text(about);
-                    self.reference_controls(ui);
+                    ui.add_enabled_ui(selected.is_some(), |ui| self.reference_controls(ui, &mut words.reference));
                     ui.add_space(8.0);
                     tick(ui, &mut self.prefs.ask_each, "Ask before each file is sent");
                     ui.horizontal(|ui| {
@@ -1529,7 +1589,28 @@ enum Menu {
     ShowBeside(PathBuf),
 }
 
-fn file_menu(ui: &mut Ui, item: &Item, busy: bool) -> Option<Menu> {
+/// What was asked for lately. Clicking one writes it for the file on the screen.
+fn recent_menu(ui: &mut Ui, recent: &mut Vec<String>, written: &mut String) {
+    const LONGEST: usize = 46;
+    ui.set_min_width(260.0);
+    for words in recent.iter() {
+        let short = match words.chars().count() > LONGEST {
+            true => format!("{}…", words.chars().take(LONGEST).collect::<String>().trim_end()),
+            false => words.clone(),
+        };
+        if ui.button(short).on_hover_text(words).clicked() {
+            written.clone_from(words);
+            ui.close();
+        }
+    }
+    ui.separator();
+    if ui.button("Forget these").clicked() {
+        recent.clear();
+        ui.close();
+    }
+}
+
+fn file_menu(ui: &mut Ui, item: &Item, busy: bool, on_screen: Option<&Path>) -> Option<Menu> {
     ui.set_min_width(200.0);
     let mut picked = None;
     let usable = !matches!(item.state, State::Unreadable(_) | State::Opening);
@@ -1550,7 +1631,10 @@ fn file_menu(ui: &mut Ui, item: &Item, busy: bool) -> Option<Menu> {
             picked = Some(Menu::Turn(item.path.clone(), how));
         }
     }
-    if ui.add_enabled(usable, Button::new("Use as reference picture")).on_hover_text("Sent along with each picture, to show what is wanted").clicked() {
+    let other = on_screen.filter(|path| *path != item.path);
+    let button = ui.add_enabled(usable && other.is_some(), Button::new("Use as reference picture"));
+    let about = format!("Sent along with {}, the file on the screen, to show what is wanted", other.map(file_name).unwrap_or_default());
+    if button.on_hover_text(about).on_disabled_hover_text("Click the file it is for first, then right-click this one").clicked() {
         picked = Some(Menu::Reference(item.path.clone()));
     }
     if ui.add_enabled(usable, Button::new("Show as a reference")).on_hover_text("In a window beside your work, while this file or one made from it is on screen").clicked() {
@@ -1700,10 +1784,17 @@ mod tests {
 
     #[test]
     fn prefs_survive_a_round_trip() {
-        let prefs = Prefs { task: Task::Own, size: Size::Four, ask_each: false, limit: 35.0, spent: 1.23, ..Prefs::default() };
+        let prefs = Prefs { task: Task::Own, size: Size::Four, ask_each: false, limit: 35.0, spent: 1.23, recent: [vec![], vec!["Make it = even".into(), "b".into()]], ..Prefs::default() };
         assert_eq!(Prefs::parse(&prefs.to_text()), prefs);
         assert!(!prefs.to_text().to_lowercase().contains("key="));
         assert_eq!(Prefs::parse("rate=nonsense\nlimit=-3"), Prefs::default());
+        // The newest is first, once, and there are never too many.
+        let mut prefs = prefs;
+        prefs.remember(true, " b ");
+        prefs.remember(true, "  ");
+        assert_eq!(prefs.recent[1], ["b", "Make it = even"]);
+        (0..20).for_each(|n| prefs.remember(false, &format!("line {n}\nand more")));
+        assert_eq!((prefs.recent[0].len(), prefs.recent[0][0].as_str()), (RECENT, "line 19 and more"));
     }
 
     #[test]
@@ -1751,29 +1842,35 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("bleed-maker-ai-reference-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         std::fs::create_dir_all(&folder).unwrap();
-        let (file, reference) = (folder.join("logo.png"), folder.join("old sign.png"));
+        let [file, other, reference] = ["logo.png", "other.png", "old sign.png"].map(|name| folder.join(name));
         made_up_logo(&file, (240, 160));
+        made_up_logo(&other, (240, 160));
         made_up_logo(&reference, (2400, 1600));
         let back = image::RgbaImage::from_pixel(480, 320, image::Rgba([20, 30, 210, 255]));
-        let google = pretend(vec![(200, answer_with(&back))], Duration::from_millis(20));
+        let google = pretend(vec![(200, answer_with(&back)), (200, answer_with(&back))], Duration::from_millis(20));
         let ctx = egui::Context::default();
         let setup = Setup { server: google.server.clone(), key: Some("made-up-key-for-tests-0000000000".into()) };
         let mut mode = AiMode::with(&ctx, setup, true, folder.join("ai.txt"));
         mode.prefs = Prefs { ask_each: false, rate: 10.0, rate_day: today(), ..Prefs::default() };
-        mode.add(vec![file.clone(), reference.clone()]);
+        mode.add(vec![file.clone(), other.clone(), reference.clone()]);
+        assert_eq!(mode.selected(), Some(&*file));
+        // It can't be the one of itself.
+        mode.use_as_reference(file.clone());
+        assert_eq!(mode.words_of(&file), Words::default());
         mode.use_as_reference(reference.clone());
         for _ in 0..1000 {
             mode.work();
-            if mode.items.iter().all(|item| item.state == State::Ready) && mode.reference.as_ref().is_some_and(|(_, thumb)| thumb.is_some()) {
+            if mode.items.iter().all(|item| item.state == State::Ready) && mode.references.iter().all(|(_, thumb)| thumb.is_some()) {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        assert_eq!(mode.to_send(), vec![file.clone()], "the reference is not sent on its own");
+        assert_eq!(mode.references.len(), 1);
+        assert_eq!(mode.to_send(), vec![file.clone(), other.clone()], "the reference is not sent on its own");
         mode.send(mode.to_send());
         for _ in 0..1000 {
             mode.work();
-            if mode.items.len() == 3 {
+            if mode.items.len() == 5 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(10));
@@ -1781,6 +1878,9 @@ mod tests {
         let asked = google.asked.lock().unwrap();
         let sent: serde_json::Value = serde_json::from_str(&asked[0].1).unwrap();
         assert_eq!(sent["input"][1]["type"], "image", "the reference goes second");
+        // Only along with the file it is for.
+        let without: serde_json::Value = serde_json::from_str(&asked[1].1).unwrap();
+        assert_eq!(without["input"].as_array().unwrap().iter().filter(|part| part["type"] == "image").count(), 1);
         // Made small, as it only shows what is wanted.
         use base64::Engine as _;
         let data = base64::engine::general_purpose::STANDARD.decode(sent["input"][1]["data"].as_str().unwrap()).unwrap();
@@ -1831,6 +1931,8 @@ mod tests {
         // What was made of a file goes on with its words, and the others don't get them.
         let made = mode.items.iter().find(|item| item.of.as_ref() == Some(&one)).unwrap();
         assert_eq!(made.words.own, "Make the outline black");
+        assert_eq!(mode.prefs.recent[1], ["Take the star away", "Make the outline black"]);
+        assert_eq!(Prefs::load(&folder.join("ai.txt")).recent, mode.prefs.recent);
         assert_eq!(mode.words_of(&bare), Words::default());
         std::fs::remove_dir_all(&folder).unwrap();
     }

@@ -517,6 +517,8 @@ pub fn put_after<T>(items: &mut Vec<T>, files: &[PathBuf], source: &Path, path: 
 /// Room for the picture of a file, and where the text beside it starts.
 const THUMB: Vec2 = vec2(48.0, 40.0);
 const TEXT: f32 = 62.0;
+/// Words beside the picture need this much room, or else they go below it.
+const WORDS: f32 = 84.0;
 
 fn draw_row(ui: &mut Ui, item: &Row, marked: bool, backdrop: Backdrop) -> (Response, Rect) {
     let fill = if item.chosen || marked { ui.visuals().faint_bg_color } else { Color32::TRANSPARENT };
@@ -528,9 +530,36 @@ fn draw_row(ui: &mut Ui, item: &Row, marked: bool, backdrop: Backdrop) -> (Respo
         Status::NotSaved(why) => Some(("Not saved", why)),
         _ => None,
     };
+    let say = |ui: &mut Ui, narrow: bool| match item.status {
+        Status::Waiting | Status::Saving => {
+            let text = match item.progress {
+                Some(progress) => progress.step,
+                None if !item.ready => "Waiting to open",
+                None => "Ready to save",
+            };
+            let label = Label::new(RichText::new(text).weak());
+            ui.add(if narrow { label.truncate() } else { label });
+        }
+        Status::Saved(made) => {
+            let names: Vec<String> = made.iter().map(|to| file_name(to)).collect();
+            let text = match names.len() {
+                0 | 1 if narrow => "Saved".into(),
+                many if narrow => format!("{many} files saved"),
+                ..=3 => format!("Saved as {}", names.join(" and ")),
+                many => format!("Saved as {many} files"),
+            };
+            let text = RichText::new(text);
+            ui.add(Label::new(text.color(good_colour(ui))).wrap());
+        }
+        Status::Unreadable(_) | Status::NotSaved(_) => {
+            ui.colored_label(warning_colour(ui), problem.map_or("", |(short, _)| short));
+        }
+    };
     let row = frame.show(ui, |ui| {
         ui.set_width(ui.available_width());
         let top = ui.cursor().top();
+        // With two lists side by side there is no room for words beside the picture.
+        let narrow = ui.available_width() - TEXT - 20.0 < WORDS;
         let mut name_place = Rect::NOTHING;
         let middle = ui
             .horizontal_top(|ui| {
@@ -542,39 +571,26 @@ fn draw_row(ui: &mut Ui, item: &Row, marked: bool, backdrop: Backdrop) -> (Respo
                     ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
                     // Leave room for the check mark.
                     let room = vec2(ui.available_width() - 20.0, 0.0);
-                    let text = ui.allocate_ui(room, |ui| match item.status {
-                        Status::Waiting | Status::Saving => {
-                            let text = match item.progress {
-                                Some(progress) => progress.step,
-                                None if !item.ready => "Waiting to open",
-                                None => "Ready to save",
-                            };
-                            ui.label(RichText::new(text).weak());
-                        }
-                        Status::Saved(made) => {
-                            let names: Vec<String> = made.iter().map(|to| file_name(to)).collect();
-                            let text = match names.len() {
-                                ..=3 => format!("Saved as {}", names.join(" and ")),
-                                many => format!("Saved as {many} files"),
-                            };
-                            let text = RichText::new(text);
-                            ui.add(Label::new(text.color(good_colour(ui))).wrap());
-                        }
-                        Status::Unreadable(_) | Status::NotSaved(_) => {
-                            ui.colored_label(warning_colour(ui), problem.map_or("", |(short, _)| short));
-                        }
-                    });
+                    if narrow {
+                        return top + THUMB.y - 8.0;
+                    }
+                    let text = ui.allocate_ui(room, |ui| say(ui, false));
                     text.response.rect.center().y
                 })
                 .inner
             })
             .inner;
-        if let Some((_, why)) = problem {
+        if narrow || problem.is_some() {
             let below_picture = top + THUMB.y + 2.0;
             if ui.cursor().top() < below_picture {
                 ui.add_space(below_picture - ui.cursor().top());
             }
             ui.style_mut().override_text_style = Some(egui::TextStyle::Small);
+        }
+        if narrow {
+            say(ui, true);
+        }
+        if let Some((_, why)) = problem {
             ui.add(Label::new(RichText::new(why).color(warning_colour(ui))).wrap());
         }
         (middle, name_place)
@@ -596,6 +612,13 @@ fn draw_row(ui: &mut Ui, item: &Row, marked: bool, backdrop: Backdrop) -> (Respo
     let about = match crate::settings::save_name(item.path) {
         Some(_) => format!("{}\nSaved under the name you gave it. Double-click to change it", item.path.display()),
         None => format!("{}\nDouble-click to give what is saved another name", item.path.display()),
+    };
+    let about = match item.status {
+        Status::Saved(made) if !made.is_empty() => {
+            let names: Vec<String> = made.iter().map(|to| file_name(to)).collect();
+            format!("{about}\nSaved as {}", names.join(", "))
+        }
+        _ => about,
     };
     let row = row.response.interact(Sense::click_and_drag()).on_hover_text(about);
     row.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListItem, true, item.chosen || marked, shown_name(item.path)));
@@ -1681,6 +1704,26 @@ pub fn show_in_folder(file: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_in_a_narrow_list_isnt_a_tall_column_of_letters() {
+        let ctx = egui::Context::default();
+        let made = ["Lucky tiger bleed.pdf", "Lucky tiger mask.pdf"].map(PathBuf::from).to_vec();
+        for status in [Status::Waiting, Status::Saved(made)] {
+            for wide in [107.0, 160.0, 240.0] {
+                let mut high = 0.0;
+                ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_width(wide);
+                    ui.set_max_width(wide);
+                    let row = Row { path: Path::new("C:/art/Lucky tiger.png"), status: &status, progress: None, chosen: false, ready: true, thumb: None };
+                    high = draw_row(ui, &row, false, crate::settings::Settings::default().backdrop).0.rect.height();
+                })
+                .textures_delta
+                .clear();
+                assert!((40.0..100.0).contains(&high), "{high} at {wide}");
+            }
+        }
+    }
 
     #[test]
     fn files_held_over_the_window_are_named() {

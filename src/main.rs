@@ -165,7 +165,7 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     // Files can also be dropped on the program's icon.
-    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let files: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).flat_map(incoming::in_folder).collect();
     eframe::run_native(
         concat!("Bleed Maker ", env!("CARGO_PKG_VERSION")),
         options,

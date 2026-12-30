@@ -30,6 +30,26 @@ const fn plain(what: &'static str) -> Change {
 /// The newest first. The first is always this version.
 pub const ALL: &[Release] = &[
     Release {
+        version: "1.18.2",
+        hero: "Plastic Man",
+        date: "31 December 2026",
+        changes: &[
+            change(
+                "Use what you asked the AI for again",
+                "Recent, above the box for the AI in Touch-up, has the last eight things you asked for. Click one, and it \
+                 is written for the file on the screen, where you can change it. Own instructions and Anything else have a \
+                 list each. Forget these empties it.",
+            ),
+            change(
+                "Each file has its own reference picture",
+                "A reference picture went along with every file that was sent. Now it only goes with the file that is on \
+                 the screen when you choose it. Right-click another file in the list to use that one.",
+            ),
+            plain("The files in Add bleed's two lists are no longer tall, with a few letters on each line"),
+            plain("A folder can be dropped on the program's icon too"),
+        ],
+    },
+    Release {
         version: "1.18.1",
         hero: "Hourman",
         date: "31 December 2026",
